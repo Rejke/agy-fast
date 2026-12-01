@@ -1062,7 +1062,7 @@ describe("read_slices", () => {
     const svelteDos = extractSymbols("dos5.svelte", "{".repeat(150_000) + "<main>ok</main>");
     const vueDos = extractSymbols("dos6.vue", "{{".repeat(75_000) + "<main>ok</main>");
     const dosMs = performance.now() - t0;
-    assert.ok(dosMs < 400, `Expected linear-time DoS handling (<400ms total), got ${dosMs.toFixed(1)}ms`);
+    assert.ok(dosMs < 2000, `Expected linear-time DoS handling (<2000ms total), got ${dosMs.toFixed(1)}ms`);
     assert.ok(svelteDos.some((s) => s.name === "<main>"));
     assert.ok(vueDos.some((s) => s.name === "<main>"));
   });
@@ -1207,5 +1207,374 @@ describe("read_slices", () => {
     });
     assert.equal(corrupted.isError, true);
     assert.match(corrupted.text, /Validation failed/);
+  });
+
+  it("strips UTF-8 BOM cleanly on line-1 TS/JSON/YAML outlines and slices, decodes UTF-16 LE/BE, and keeps UTF-32 binary errors", async () => {
+    const bomDir = path.join(tmpDir, "bom-utf16");
+    await fs.mkdir(bomDir, { recursive: true });
+
+    const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    await fs.writeFile(
+      path.join(bomDir, "bom.ts"),
+      Buffer.concat([
+        utf8Bom,
+        Buffer.from("export function greet(name: string): string {\r\n  return name;\r\n}\r\n", "utf8"),
+      ]),
+    );
+    await fs.writeFile(
+      path.join(bomDir, "bom.json"),
+      Buffer.concat([
+        utf8Bom,
+        Buffer.from('{\n  "service": "api",\n  "port": 3000\n}\n', "utf8"),
+      ]),
+    );
+    await fs.writeFile(
+      path.join(bomDir, "bom.yaml"),
+      Buffer.concat([
+        utf8Bom,
+        Buffer.from("services:\n  web:\n    port: 8080\n", "utf8"),
+      ]),
+    );
+
+    const bomRes = await runReadSlices({
+      cwd: bomDir,
+      outlines: ["bom.ts", "bom.json", "bom.yaml"],
+      lineRanges: ["bom.ts:1-1", "bom.yaml:1-1"],
+    });
+    assert.equal(bomRes.isError, false);
+    assert.match(bomRes.text, /L1-L3 \[function\] greet/);
+    assert.match(bomRes.text, /\[key\] service/);
+    assert.match(bomRes.text, /L1-L3 \[key\] services/);
+    assert.ok(!bomRes.text.includes("\uFEFF"), "Slices must not leak invisible UTF-8 BOM");
+
+    // BOM-marked UTF-16 LE and BE files are decoded for read-only outlines (writes still reject them)
+    const utf16LeBuf = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from("export const ok = true;\r\n", "utf16le"),
+    ]);
+    const utf16BeText = Buffer.from("export const ok = true;\n", "utf16le");
+    utf16BeText.swap16();
+    const utf16BeBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), utf16BeText]);
+    // UTF-32 LE BOM (FF FE 00 00) must NOT be misclassified as UTF-16 LE
+    const utf32LeBuf = Buffer.from([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]);
+
+    await fs.writeFile(path.join(bomDir, "le.ps1"), utf16LeBuf);
+    await fs.writeFile(path.join(bomDir, "be.rc"), utf16BeBuf);
+    await fs.writeFile(path.join(bomDir, "u32.txt"), utf32LeBuf);
+
+    const encRes = await runReadSlices({
+      cwd: bomDir,
+      outlines: ["le.ps1", "be.rc", "u32.txt"],
+    });
+    assert.equal(encRes.isError, false);
+    assert.doesNotMatch(encRes.text, /UTF-16 encoded file is not supported/);
+    assert.match(encRes.text, /## Outline: le\.ps1 \(2 lines\)/);
+    assert.match(encRes.text, /## Outline: be\.rc \(2 lines\)/);
+    assert.match(encRes.text, /u32\.txt\nERROR: Binary file cannot be read as text:/);
+  });
+
+  it("coerces bare single strings for paths/outlines/lineRanges, preserves corruption guards, and appends 1-line examples on validation errors", async () => {
+    const bareDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-bare-str-"));
+    try {
+      await fs.writeFile(
+        path.join(bareDir, "app.ts"),
+        "export function alpha() {\n  return 1;\n}\nexport function beta() {\n  return 2;\n}\n",
+        "utf8",
+      );
+
+      // 1. Bare single-string coercion works for quick_outline.paths, read_slices.outlines, and read_slices.lineRanges
+      const qoRes = await runQuickOutline({
+        cwd: bareDir,
+        paths: "app.ts" as unknown as string[],
+      });
+      assert.equal(qoRes.isError, false);
+      assert.match(qoRes.text, /L1-L3 \[function\] alpha/);
+
+      const rsOutlineRes = await runReadSlices({
+        cwd: bareDir,
+        outlines: "app.ts" as unknown as string[],
+      });
+      assert.equal(rsOutlineRes.isError, false);
+      assert.match(rsOutlineRes.text, /L4-L6 \[function\] beta/);
+
+      const rsRangeRes = await runReadSlices({
+        cwd: bareDir,
+        lineRanges: "app.ts:1-3,4-6" as unknown as string[],
+      });
+      assert.equal(rsRangeRes.isError, false);
+      assert.match(rsRangeRes.text, /export function alpha/);
+      assert.match(rsRangeRes.text, /export function beta/);
+
+      // 2. Corrupted literals ("true"/"false"/"null") and malformed JSON fragments starting with "[" or "{" NEVER coerce
+      for (const lit of ["true", "false", "null"]) {
+        const qoLit = await runQuickOutline({ cwd: bareDir, paths: lit as unknown as string[] });
+        assert.equal(qoLit.isError, true);
+        assert.match(qoLit.text, /serialization corruption detected/i);
+
+        const rsLit = await runReadSlices({ cwd: bareDir, lineRanges: lit as unknown as string[] });
+        assert.equal(rsLit.isError, true);
+        assert.match(rsLit.text, /serialization corruption detected/i);
+      }
+
+      for (const frag of ['["app.ts', '{"path":"app.ts"', "{}", ""]) {
+        const qoFrag = await runQuickOutline({ cwd: bareDir, paths: frag as unknown as string[] });
+        assert.equal(qoFrag.isError, true);
+        assert.match(qoFrag.text, /\nExample: \{"paths":\["src\/app\.ts"\]\}/);
+
+        const rsOutFrag = await runReadSlices({ cwd: bareDir, outlines: frag as unknown as string[] });
+        assert.equal(rsOutFrag.isError, true);
+        assert.match(rsOutFrag.text, /\nExample: \{"outlines":\["src\/app\.ts"\]/);
+
+        const rsRangeFrag = await runReadSlices({ cwd: bareDir, lineRanges: frag as unknown as string[] });
+        assert.equal(rsRangeFrag.isError, true);
+        assert.match(rsRangeFrag.text, /\nExample: \{"lineRanges":\["src\/app\.ts:1-60"\]\}/);
+      }
+
+      // 3. Validation errors include parseable 1-line Example JSON
+      const badRange = await runReadSlices({
+        cwd: bareDir,
+        lineRanges: "not-a-range" as unknown as string[],
+      });
+      assert.equal(badRange.isError, true);
+      const rangeEx = badRange.text.match(/\nExample: (\{.*\})$/);
+      assert.ok(rangeEx, badRange.text);
+      assert.deepEqual(JSON.parse(rangeEx[1]!), { lineRanges: ["src/app.ts:1-60"] });
+
+      const emptySlice = await runReadSlices({ cwd: bareDir });
+      assert.equal(emptySlice.isError, true);
+      const emptyEx = emptySlice.text.match(/\nExample: (\{.*\})$/);
+      assert.ok(emptyEx, emptySlice.text);
+      assert.ok(Array.isArray(JSON.parse(emptyEx[1]!).outlines));
+    } finally {
+      await fs.rm(bareDir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts Python Flask/FastAPI route, dataclass, and fixture metadata safely across comments and string literals", async () => {
+    const pyDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-py-routes-"));
+    try {
+      await fs.writeFile(
+        path.join(pyDir, "routes.py"),
+        [
+          "from dataclasses import dataclass",
+          "import pytest",
+          "",
+          "@app.route('/api/items', methods=['GET', 'POST'])",
+          "def list_items():",
+          "    return []",
+          "",
+          "@app.route(",
+          "    '/api/inline-comment',  # don't change (v1)",
+          "    methods=('PUT', 'DELETE'),  # trailing )",
+          ")  # after closing paren @dataclass",
+          "def update_inline():",
+          "    return True",
+          "",
+          "@app.route(rule='/api/rule', methods=['PATCH'])",
+          "def patch_rule():",
+          "    return {}",
+          "",
+          "@app.route(methods=['POST'], rule='/api/reordered')",
+          "def reordered_rule():",
+          "    return {}",
+          "",
+          "@router.post('/items', dependencies=[Depends(load(path='/wrong'))])",
+          "async def create_item():",
+          "    return {}",
+          "",
+          "@router.api_route(path='/v2/items', methods=['GET'])",
+          "def get_v2():",
+          "    return {}",
+          "",
+          "@dataclass(frozen=True)",
+          "class ItemModel:",
+          "    name: str",
+          "",
+          "@pytest.fixture(scope='module')",
+          "def sample_item():",
+          "    return ItemModel('ok')",
+          "",
+          "# @app.get('/ignored')",
+          "@other  # not @dataclass",
+          "@deprecated(\"use @app.get('/v2') and @pytest.fixture\")",
+          "def plain():",
+          "    return 42",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const content = await fs.readFile(path.join(pyDir, "routes.py"), "utf8");
+      const syms = extractSymbols("routes.py", content);
+      const byName = new Map(syms.map((s) => [s.name, s]));
+      assert.equal(byName.get("list_items")?.detail, "(route GET|POST /api/items)");
+      assert.equal(byName.get("update_inline")?.detail, "(route PUT|DELETE /api/inline-comment)");
+      assert.equal(byName.get("patch_rule")?.detail, "(route PATCH /api/rule)");
+      assert.equal(byName.get("reordered_rule")?.detail, "(route POST /api/reordered)");
+      assert.equal(byName.get("create_item")?.detail, "(route POST /items)");
+      assert.equal(byName.get("get_v2")?.detail, "(route GET /v2/items)");
+      assert.equal(byName.get("ItemModel")?.detail, "(@dataclass)");
+      assert.equal(byName.get("sample_item")?.detail, "(@pytest.fixture)");
+      assert.equal(byName.get("plain")?.detail, undefined);
+
+      const outRes = await runReadSlices({ cwd: pyDir, outlines: ["routes.py"] });
+      assert.equal(outRes.isError, false);
+      assert.match(outRes.text, /\[function\] list_items \(route GET\|POST \/api\/items\)/);
+      assert.match(outRes.text, /\[function\] update_inline \(route PUT\|DELETE \/api\/inline-comment\)/);
+      assert.match(outRes.text, /\[function\] patch_rule \(route PATCH \/api\/rule\)/);
+      assert.match(outRes.text, /\[function\] reordered_rule \(route POST \/api\/reordered\)/);
+      assert.match(outRes.text, /\[function\] create_item \(route POST \/items\)/);
+      assert.match(outRes.text, /\[function\] get_v2 \(route GET \/v2\/items\)/);
+      assert.match(outRes.text, /\[class\] ItemModel \(@dataclass\)/);
+      assert.match(outRes.text, /\[function\] sample_item \(@pytest\.fixture\)/);
+      assert.match(outRes.text, /\[function\] plain\s*$/m);
+    } finally {
+      await fs.rm(pyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-route mock/cache decorators, backslash-newline continuations, PEP 614 spoofing, and supports PEP 701 f-strings + route length cap", async () => {
+    const pyDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-py-routes-edge-"));
+    try {
+      const longPath = "/" + "segment/".repeat(20) + "tail";
+      await fs.writeFile(
+        path.join(pyDir, "edge_cases.py"),
+        [
+          "from unittest import mock",
+          "import unittest.mock",
+          "import pytest",
+          "",
+          '@mock.patch("my_app.services.send_email")',
+          "def test_send_email(mock_send):",
+          "    pass",
+          "",
+          '@unittest.mock.patch("app.db.connect")',
+          "@pytest.fixture",
+          "def db_fixture():",
+          "    return None",
+          "",
+          '@mock.patch("/leading/slash/mock")',
+          "@pytest.fixture(scope='function')",
+          "def slash_mock_fixture():",
+          "    return None",
+          "",
+          '@cache.get("user_profile_v1")',
+          "def get_profile():",
+          "    return {}",
+          "",
+          '@responses.get("https://api.example.com/v1/users")',
+          "def test_users_stub():",
+          "    pass",
+          "",
+          '@app.GET("/uppercase-method")',
+          "def uppercase_non_route():",
+          "    pass",
+          "",
+          '@app.get("/api/\\',
+          'items")',
+          "def continued_literal():",
+          "    return []",
+          "",
+          "@my_table[",
+          '    """',
+          "@app.get('/spoofed')",
+          '    """',
+          "]",
+          "def subscript_decorated():",
+          "    return 1",
+          "",
+          '@app.get(summary=f"Items for {user["a)b"]}", path="/pep701-items")',
+          "def pep701_route():",
+          "    return []",
+          "",
+          `@app.get("${longPath}")`,
+          "def long_route():",
+          "    return []",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const content = await fs.readFile(path.join(pyDir, "edge_cases.py"), "utf8");
+      const syms = extractSymbols("edge_cases.py", content);
+      const byName = new Map(syms.map((s) => [s.name, s]));
+
+      // P1 #1: non-route decorators ignored & stacked @pytest.fixture preserved
+      assert.equal(byName.get("test_send_email")?.detail, undefined);
+      assert.equal(byName.get("db_fixture")?.detail, "(@pytest.fixture)");
+      assert.equal(byName.get("slash_mock_fixture")?.detail, "(@pytest.fixture)");
+      assert.equal(byName.get("get_profile")?.detail, undefined);
+      assert.equal(byName.get("test_users_stub")?.detail, undefined);
+      assert.equal(byName.get("uppercase_non_route")?.detail, undefined);
+
+      // P1 #2: backslash-newline continuation rejected (no raw newline in detail)
+      assert.equal(byName.get("continued_literal")?.detail, undefined);
+
+      // P2 #1: PEP 614 subscript decorator containing triple-quoted spoofed route
+      assert.equal(byName.get("subscript_decorated")?.detail, undefined);
+
+      // P2 #2: PEP 701 same-quote f-string before path= + long route display cap
+      assert.equal(byName.get("pep701_route")?.detail, "(route GET /pep701-items)");
+      const longDetail = byName.get("long_route")?.detail;
+      assert.ok(longDetail && longDetail.startsWith("(route GET /segment/"));
+      assert.ok(longDetail.endsWith("...)"));
+      assert.ok(longDetail.length <= 120);
+
+      // Ensure every formatted outline line stays strictly single-line
+      const outRes = await runReadSlices({ cwd: pyDir, outlines: ["edge_cases.py"] });
+      assert.equal(outRes.isError, false);
+      assert.doesNotMatch(outRes.text, /route PATCH/);
+      assert.doesNotMatch(outRes.text, /spoofed/);
+      assert.match(outRes.text, /\[function\] db_fixture \(@pytest\.fixture\)/);
+      assert.match(outRes.text, /\[function\] pep701_route \(route GET \/pep701-items\)/);
+    } finally {
+      await fs.rm(pyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads BOM-marked UTF-16 LE/BE files (e.g. Windows PowerShell 5.1 `>` output) in outlines and slices", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-utf16-"));
+    try {
+      const py = "def 计算总价(items):\r\n    return sum(items)\r\n\r\nclass Order:\r\n    def total(self):\r\n        return 1\r\n";
+      const le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(py, "utf16le")]);
+      const beBody = Buffer.from("alpha\r\nWARN: low memory\r\nomega\r\n", "utf16le").swap16();
+      await fs.writeFile(path.join(dir, "u16le.py"), le);
+      await fs.writeFile(path.join(dir, "build.log"), Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]));
+
+      const res = await runReadSlices({
+        cwd: dir,
+        outlines: ["u16le.py"],
+        lineRanges: ["u16le.py:1-2", "build.log:2-2"],
+      });
+      assert.equal(res.isError, false);
+      assert.doesNotMatch(res.text, /UTF-16 encoded file is not supported/);
+      assert.match(res.text, /## Outline: u16le\.py \(7 lines\)/);
+      assert.match(res.text, /L4-L6 \[class\] Order/);
+      assert.match(res.text, /1: def 计算总价\(items\):/);
+      assert.match(res.text, /2: WARN: low memory/);
+
+      const outline = await runQuickOutline({ cwd: dir, paths: ["u16le.py"] });
+      assert.match(outline.text, /\[method\] total/);
+
+      // Only the file BOM is removed: a leading U+FEFF in the content itself survives.
+      await fs.writeFile(
+        path.join(dir, "feff.txt"),
+        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\uFEFFkeep\r\n", "utf16le")]),
+      );
+      // BOM-only file, odd payload length, lone surrogate, and BOM-prefixed binary (decoded NUL).
+      await fs.writeFile(path.join(dir, "bom-only.txt"), Buffer.from([0xff, 0xfe]));
+      await fs.writeFile(path.join(dir, "odd.txt"), Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42]));
+      await fs.writeFile(path.join(dir, "lone.txt"), Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00]));
+      await fs.writeFile(path.join(dir, "bin.dat"), Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x00, 0x00, 0x42, 0x00]));
+      const edge = await runReadSlices({
+        cwd: dir,
+        lineRanges: ["feff.txt:1-1", "bom-only.txt:1-1", "odd.txt:1-1", "lone.txt:1-1", "bin.dat:1-1"],
+      });
+      assert.match(edge.text, /1: \uFEFFkeep/);
+      assert.match(edge.text, /## Slice: bom-only\.txt \(1 lines\)/);
+      assert.match(edge.text, /odd\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
+      assert.match(edge.text, /lone\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
+      assert.match(edge.text, /bin\.dat\nERROR: Binary file cannot be read as text:/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });

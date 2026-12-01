@@ -113,8 +113,10 @@ class McpTestClient {
   }
 
   async start() {
+    const spawnEnv = { ...this.env };
+    delete spawnEnv.AGY_FAST_TOOLS;
     this.child = spawn(process.execPath, [...this.nodeArgs, MCP_SERVER], {
-      env: this.env,
+      env: spawnEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.stderr.on("data", (chunk) => {
@@ -720,19 +722,25 @@ async function runScenario3ApplyEdits(client, workDir) {
   const newExists = await fs.access(path.join(dir, "brand_new_0.ts")).then(() => true).catch(() => false);
   assert.equal(newExists, false, "Atomic rollback failed: newly created file was not prevented/unlinked!");
 
-  // 3c. bestEffort: true with 40 valid + 10 failing (drifted line + missing hunk) -> verify <= 8800B
+  // 3c. bestEffort: true with 40 valid (including small <=50-line auto-shifted drift) + 10 failing (far >50-line drift + missing hunk) -> verify <= 8800B
   const bestEffortEdits = [];
   for (let i = 0; i < 50; i++) {
     if (i < 40) {
       bestEffortEdits.push({
         path: `file_${String(i).padStart(2, "0")}.ts`,
-        hunks: [{ target: `f${i}_v2 = "val_${i}_2"`, replacement: `f${i}_v2 = "best_effort_${i}"` }],
+        hunks: [
+          {
+            target: `f${i}_v2 = "val_${i}_2"`,
+            replacement: `f${i}_v2 = "best_effort_${i}"`,
+            ...(i === 39 ? { startLine: 10, endLine: 15 } : {}),
+          },
+        ],
       });
     } else if (i < 45) {
-      // Drifted line window (exact match is at line 3, window says 10-15)
+      // Far drifted line window (>50 lines: exact match is at line 3, window says 60-65)
       bestEffortEdits.push({
         path: `file_${String(i).padStart(2, "0")}.ts`,
-        hunks: [{ target: `f${i}_v2 = "val_${i}_2"`, replacement: "x", startLine: 10, endLine: 15 }],
+        hunks: [{ target: `f${i}_v2 = "val_${i}_2"`, replacement: "x", startLine: 60, endLine: 65 }],
       });
     } else {
       // Mismatched target -> closest-line hint
@@ -1407,10 +1415,18 @@ async function main() {
   await fs.mkdir(monoDir, { recursive: true });
 
   const client = new McpTestClient({ framing: "ndjson" });
-  // Empty PATH forces Node.js fallback (no rg binary discoverable)
+  // Empty PATH forces Node.js fallback (no rg binary discoverable); delete all
+  // case-insensitive PATH keys (e.g. Windows `Path`) so `rg.exe` cannot leak.
+  const nodeFallbackEnv = { ...process.env };
+  for (const key of Object.keys(nodeFallbackEnv)) {
+    if (key.toUpperCase() === "PATH") {
+      delete nodeFallbackEnv[key];
+    }
+  }
+  nodeFallbackEnv.PATH = "";
   const nodeFallbackClient = new McpTestClient({
     framing: "ndjson",
-    env: { ...process.env, PATH: "" },
+    env: nodeFallbackEnv,
   });
 
   try {

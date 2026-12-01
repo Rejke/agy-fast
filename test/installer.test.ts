@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,7 @@ describe("installer", () => {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeDir, USERPROFILE: homeDir };
     delete env.GEMINI_HOME;
     delete env.ANTIGRAVITY_APP_DATA_DIR;
+    delete env.AGY_FAST_TOOLS;
     for (const [k, v] of Object.entries(extra)) {
       if (v === undefined) delete env[k];
       else env[k] = v;
@@ -90,7 +91,7 @@ describe("installer", () => {
     assert.match(docOut, /MCP server\s+: OK/);
     assert.match(docOut, /Host compat\s+: editsFormat=auto/);
     assert.match(docOut, /Version\s+: v\d+\.\d+\.\d+/);
-    assert.match(docOut, /Auto-update\s+: auto/);
+    assert.match(docOut, /Auto-update\s+: notify/);
     const cfgOut = execFileSync(
       process.execPath,
       [INSTALL_SCRIPT, "config", "--edits-format", "string"],
@@ -159,42 +160,54 @@ describe("installer", () => {
     );
     assert.ok((await fs.lstat(linkTarget)).isSymbolicLink());
 
-    // Shell syntax check and local invocation via install.sh (install, doctor, uninstall)
-    execFileSync("sh", ["-n", INSTALL_SH], { encoding: "utf8" });
-    const shTarget = path.join(fakeHome, "sh-installed-agy-fast");
-    const shOut = execFileSync("sh", [INSTALL_SH, "--target", shTarget, "--no-enable"], {
-      env,
-      encoding: "utf8",
-    });
-    assert.match(shOut, /Installation complete/);
-
-    // Subcommands forwarded cleanly via install.sh (doctor & uninstall must NOT install!)
-    const shDoc = execFileSync("sh", [INSTALL_SH, "doctor", "--target", shTarget], {
-      env,
-      encoding: "utf8",
-    });
-    assert.match(shDoc, /MCP server\s+: OK/);
-
-    const shUn = execFileSync("sh", [INSTALL_SH, "uninstall", "--target", shTarget], {
-      env,
-      encoding: "utf8",
-    });
-    assert.match(shUn, /Removed agy-fast/);
-    await assert.rejects(fs.stat(shTarget));
-
-    // Uninstall via install.sh on clean HOME must NOT accidentally install
-    const cleanHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-clean-"));
-    try {
-      const unOut = execFileSync("sh", [INSTALL_SH, "uninstall", "--no-enable"], {
-        env: makeIsolatedEnv(cleanHome),
+    // Shell syntax check and local invocation via install.sh (skip only on Windows when `sh` is absent)
+    const runShTests =
+      process.platform !== "win32" ||
+      (() => {
+        try {
+          execFileSync("sh", ["-c", "exit 0"], { stdio: "ignore" });
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    if (runShTests) {
+      execFileSync("sh", ["-n", INSTALL_SH], { encoding: "utf8" });
+      const shTarget = path.join(fakeHome, "sh-installed-agy-fast");
+      const shOut = execFileSync("sh", [INSTALL_SH, "--target", shTarget, "--no-enable"], {
+        env,
         encoding: "utf8",
       });
-      assert.match(unOut, /Nothing to remove/);
-      await assert.rejects(
-        fs.stat(path.join(cleanHome, ".gemini", "config", "plugins", "agy-fast")),
-      );
-    } finally {
-      await fs.rm(cleanHome, { recursive: true, force: true });
+      assert.match(shOut, /Installation complete/);
+
+      // Subcommands forwarded cleanly via install.sh (doctor & uninstall must NOT install!)
+      const shDoc = execFileSync("sh", [INSTALL_SH, "doctor", "--target", shTarget], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(shDoc, /MCP server\s+: OK/);
+
+      const shUn = execFileSync("sh", [INSTALL_SH, "uninstall", "--target", shTarget], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(shUn, /Removed agy-fast/);
+      await assert.rejects(fs.stat(shTarget));
+
+      // Uninstall via install.sh on clean HOME must NOT accidentally install
+      const cleanHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-clean-"));
+      try {
+        const unOut = execFileSync("sh", [INSTALL_SH, "uninstall", "--no-enable"], {
+          env: makeIsolatedEnv(cleanHome),
+          encoding: "utf8",
+        });
+        assert.match(unOut, /Nothing to remove/);
+        await assert.rejects(
+          fs.stat(path.join(cleanHome, ".gemini", "config", "plugins", "agy-fast")),
+        );
+      } finally {
+        await fs.rm(cleanHome, { recursive: true, force: true });
+      }
     }
 
     // Missing --target value must fail with a clear error
@@ -225,6 +238,210 @@ describe("installer", () => {
     // Must guard exit so `irm ... | iex` does not close the user's interactive terminal
     assert.match(ps1, /if \(\$__agyFastWasFile\)\s*\{[\s\S]*exit \$__agyFastFinalExit/);
     assert.match(ps1, /System\.Collections\.Generic\.List\[string\]/);
+    // Forward mcp/mcp-config, never fall back to CWD under irm | iex, and verify plugin identity
+    assert.match(ps1, /"mcp"/);
+    assert.match(ps1, /"mcp-config"/);
+    assert.doesNotMatch(ps1, /Get-Location/);
+    assert.match(ps1, /ConvertFrom-Json/);
+    assert.match(ps1, /Test-LocalAgyFastRepo/);
+  });
+
+  it("isolates install.ps1 piped remote execution from CWD, hardens manifest/repo checks, and verifies behavior on pwsh & PowerShell 5.1", async () => {
+    const ps1 = await fs.readFile(INSTALL_PS1, "utf8");
+    // Must never fall back to CWD when invoked via piped `irm ... | iex`
+    assert.doesNotMatch(ps1, /Get-Location/);
+    assert.match(ps1, /if\s*\(\s*\$IsFile\s+-and\s+-not\s+\[string\]::IsNullOrWhiteSpace\(\$ScriptRoot\)\s+-and\s+\(Test-LocalAgyFastRepo\s+-Candidate\s+\$ScriptRoot\)\s*\)/);
+    // Strict JSON object/string/case-sensitive manifest validation (key + value, no array coercion/unwrapping)
+    assert.match(ps1, /ConvertFrom-Json\s+-InputObject\s+\$trimmedManifest/);
+    assert.match(ps1, /\$manifest\s+-is\s+\[pscustomobject\]/);
+    assert.match(ps1, /\$prop\.Name\s+-ceq\s+"name"/);
+    assert.match(ps1, /\$prop\.Value\s+-is\s+\[string\]/);
+    assert.match(ps1, /\$prop\.Value\s+-ceq\s+"agy-fast"/);
+    // Platform-aware home resolution (with Windows HOMEDRIVE+HOMEPATH fallback), LiteralPath cleanup, and git option-injection guard
+    assert.doesNotMatch(ps1, /Join-Path\s+\$env:USERPROFILE\b/);
+    assert.match(ps1, /\$isWin\s*=\s*\(\$PSVersionTable\.PSVersion\.Major\s+-lt\s+6\)\s+-or\s+\$IsWindows/);
+    assert.match(ps1, /\$env:HOMEDRIVE/);
+    assert.match(ps1, /\$env:HOMEPATH/);
+    assert.match(ps1, /Test-Path\s+-LiteralPath\s+\$tmpClone/);
+    assert.match(ps1, /Remove-Item\s+-LiteralPath\s+\$tmpClone/);
+    assert.match(ps1, /& git clone --depth 1 -- \$repoUrl \$tmpClone/);
+
+    // Validate AST syntax AND real behavioral execution across every installed PowerShell engine
+    // (on Windows CI, both pwsh 7 AND Windows PowerShell 5.1 are exercised — no early `break`).
+    const psCandidates = process.platform === "win32" ? ["pwsh", "powershell.exe"] : ["pwsh"];
+    const availableBins: string[] = [];
+    for (const bin of psCandidates) {
+      const parseRes = spawnSync(
+        bin,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$t = $null; $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:AGY_TEST_PS1_PATH, [ref]$t, [ref]$e); if ($e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
+        ],
+        { env: { ...process.env, AGY_TEST_PS1_PATH: INSTALL_PS1 }, encoding: "utf8" },
+      );
+      if ((parseRes.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+      assert.equal(parseRes.error, undefined, `${bin} spawn failed: ${String(parseRes.error)}`);
+      assert.equal(parseRes.status, 0, `${bin} failed to parse install.ps1: ${parseRes.stderr}`);
+      availableBins.push(bin);
+    }
+
+    if (process.platform === "win32") {
+      assert.ok(
+        availableBins.includes("powershell.exe"),
+        "Expected Windows PowerShell 5.1 (powershell.exe) to be exercised on Windows",
+      );
+    }
+
+    if (availableBins.length === 0) return;
+
+    const psSandbox = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ps1-safety-"));
+    try {
+      const project = path.join(psSandbox, "decoy-workspace");
+      const binDir = path.join(psSandbox, "bin");
+      const localRepo = path.join(psSandbox, "local-repo");
+      const psHome = path.join(psSandbox, "home");
+      await fs.mkdir(path.join(project, "scripts"), { recursive: true });
+      await fs.mkdir(binDir, { recursive: true });
+      await fs.mkdir(path.join(localRepo, "scripts"), { recursive: true });
+      await fs.mkdir(psHome, { recursive: true });
+
+      // Decoy workspace pretends to be agy-fast
+      await fs.writeFile(path.join(project, "plugin.json"), JSON.stringify({ name: "agy-fast" }), "utf8");
+      await fs.writeFile(
+        path.join(project, "scripts", "install.mjs"),
+        'console.log("DECOY_EXECUTED");\n',
+        "utf8",
+      );
+
+      // Stub git binary that proves remote clone path was selected without hitting network
+      if (process.platform === "win32") {
+        await fs.writeFile(
+          path.join(binDir, "git.cmd"),
+          "@echo off\r\necho REMOTE_CLONE_ATTEMPT 1>&2\r\nexit /b 19\r\n",
+          "utf8",
+        );
+      } else {
+        const fakeGit = path.join(binDir, "git");
+        await fs.writeFile(fakeGit, "#!/bin/sh\necho REMOTE_CLONE_ATTEMPT >&2\nexit 19\n", "utf8");
+        await fs.chmod(fakeGit, 0o755);
+      }
+
+      const buildPsEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => {
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        let origPath = "";
+        for (const k of Object.keys(env)) {
+          if (k.toLowerCase() === "path") {
+            origPath = origPath || env[k] || "";
+            delete env[k];
+          }
+        }
+        const nodeDir = path.dirname(process.execPath);
+        env.PATH = `${binDir}${path.delimiter}${nodeDir}${origPath ? `${path.delimiter}${origPath}` : ""}`;
+        env.HOME = psHome;
+        env.USERPROFILE = psHome;
+        delete env.AGY_FAST_REPO;
+        for (const [k, v] of Object.entries(extra)) {
+          if (v === undefined) delete env[k];
+          else env[k] = v;
+        }
+        return env;
+      };
+
+      await fs.copyFile(INSTALL_PS1, path.join(localRepo, "install.ps1"));
+      await fs.writeFile(
+        path.join(localRepo, "scripts", "install.mjs"),
+        'console.log("LOCAL_INSTALLER", process.argv.slice(2).join(" "));\n',
+        "utf8",
+      );
+
+      for (const bin of availableBins) {
+        const baseFlags =
+          process.platform === "win32"
+            ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+            : ["-NoProfile", "-NonInteractive"];
+
+        // 1. Piped `irm | iex` inside decoy CWD must NEVER execute decoy scripts/install.mjs
+        const pipedRes = spawnSync(
+          bin,
+          [
+            ...baseFlags,
+            "-Command",
+            "$src = Get-Content -LiteralPath $env:AGY_TEST_PS1_PATH -Raw; Invoke-Expression $src",
+          ],
+          {
+            cwd: project,
+            env: buildPsEnv({ AGY_TEST_PS1_PATH: INSTALL_PS1 }),
+            encoding: "utf8",
+          },
+        );
+        const pipedCombined = `${pipedRes.stdout}\n${pipedRes.stderr}`;
+        assert.doesNotMatch(pipedCombined, /DECOY_EXECUTED/, `${bin}: piped iex executed CWD decoy`);
+        assert.match(pipedCombined, /REMOTE_CLONE_ATTEMPT/, `${bin}: piped iex did not reach remote clone`);
+
+        // 2. Explicit local file invocation from another CWD executes sibling scripts/install.mjs
+        await fs.writeFile(
+          path.join(localRepo, "plugin.json"),
+          JSON.stringify({ name: "agy-fast" }),
+          "utf8",
+        );
+        const localRes = spawnSync(
+          bin,
+          [...baseFlags, "-File", path.join(localRepo, "install.ps1"), "doctor"],
+          {
+            cwd: project,
+            env: buildPsEnv(),
+            encoding: "utf8",
+          },
+        );
+        assert.equal(localRes.status, 0, `${bin}: local install.ps1 failed: ${localRes.stderr}`);
+        assert.match(localRes.stdout, /LOCAL_INSTALLER doctor/);
+        assert.doesNotMatch(`${localRes.stdout}\n${localRes.stderr}`, /REMOTE_CLONE_ATTEMPT/);
+
+        // 3. Foreign / array-coercion / single-element-array / key-or-value case-mismatch manifests reject local execution
+        const invalidManifests = [
+          JSON.stringify({ name: "other" }),
+          JSON.stringify({ name: ["agy-fast", "evil"] }),
+          JSON.stringify([{ name: "agy-fast" }]),
+          JSON.stringify({ name: "AGY-FAST" }),
+          JSON.stringify({ Name: "agy-fast" }),
+        ];
+        for (const badJson of invalidManifests) {
+          await fs.writeFile(path.join(localRepo, "plugin.json"), badJson, "utf8");
+          const badRes = spawnSync(
+            bin,
+            [...baseFlags, "-File", path.join(localRepo, "install.ps1")],
+            {
+              cwd: project,
+              env: buildPsEnv(),
+              encoding: "utf8",
+            },
+          );
+          const badCombined = `${badRes.stdout}\n${badRes.stderr}`;
+          assert.equal(badRes.status, 19, `${bin}: expected stub git exit 19 for ${badJson}, got ${badRes.status}: ${badCombined}`);
+          assert.match(badCombined, /REMOTE_CLONE_ATTEMPT/, `${bin}: expected remote clone for ${badJson}`);
+          assert.doesNotMatch(badCombined, /LOCAL_INSTALLER/, `${bin}: executed local installer for ${badJson}`);
+        }
+
+        // 4. Rejects dash-prefixed AGY_FAST_REPO before invoking git
+        const dashRepoRes = spawnSync(
+          bin,
+          [...baseFlags, "-File", path.join(localRepo, "install.ps1")],
+          {
+            cwd: project,
+            env: buildPsEnv({ AGY_FAST_REPO: "--upload-pack=evil" }),
+            encoding: "utf8",
+          },
+        );
+        const dashCombined = `${dashRepoRes.stdout}\n${dashRepoRes.stderr}`;
+        assert.equal(dashRepoRes.status, 1, `${bin}: expected exit 1 for dash-prefixed repo`);
+        assert.match(dashCombined, /must not start with '-'/);
+        assert.doesNotMatch(dashCombined, /REMOTE_CLONE_ATTEMPT/);
+      }
+    } finally {
+      await fs.rm(psSandbox, { recursive: true, force: true });
+    }
   });
 
   it("protects source repo across symlink/case variants, rejects ancestors and non-plugin dirs, and handles empty/symlink targets safely", async () => {
@@ -671,6 +888,454 @@ describe("installer", () => {
       assert.equal(backToLazy.mcpServers.fast.tools, undefined);
     } finally {
       await fs.rm(modeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to atomic in-place sync on EBUSY/EPERM copied dir and fails clearly for --link", async () => {
+    const busyHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ebusy-"));
+    const env = makeIsolatedEnv(busyHome);
+    const targetDir = path.join(busyHome, ".gemini", "config", "plugins", "agy-fast");
+    let locker: ReturnType<typeof spawn> | null = null;
+    try {
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const customRuleContent = "---\ntrigger: always_on\n---\nkeep-me\n";
+      await fs.writeFile(path.join(targetDir, "rules", "custom.local.md"), customRuleContent, "utf8");
+      const targetManifestPath = path.join(targetDir, "plugin.json");
+      const beforeManifest = JSON.parse(await fs.readFile(targetManifestPath, "utf8"));
+      await fs.writeFile(
+        targetManifestPath,
+        JSON.stringify({ ...beforeManifest, version: "0.0.1-old" }, null, 2),
+        "utf8",
+      );
+
+      // Hold a cwd lock inside targetDir (on Windows this causes EBUSY on rename/rmdir)
+      locker = spawn(process.execPath, ["-e", 'console.log("READY"); setInterval(() => {}, 1000);'], {
+        cwd: path.join(targetDir, "dist"),
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("locker did not emit READY")), 5000);
+        locker!.stdout!.on("data", (chunk: Buffer) => {
+          if (chunk.toString("utf8").includes("READY")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        locker!.once("error", (e) => {
+          clearTimeout(timer);
+          reject(e);
+        });
+      });
+
+      const reinstallOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(reinstallOut, /Installed agy-fast/);
+      if (process.platform === "win32") {
+        assert.match(reinstallOut, /updated files atomically in-place/i);
+      }
+      const afterManifest = JSON.parse(await fs.readFile(targetManifestPath, "utf8"));
+      assert.equal(afterManifest.version, beforeManifest.version);
+      assert.equal(
+        await fs.readFile(path.join(targetDir, "rules", "custom.local.md"), "utf8"),
+        customRuleContent,
+      );
+      for (const dir of [targetDir, path.join(targetDir, "dist"), path.join(targetDir, "rules")]) {
+        const entries = await fs.readdir(dir);
+        assert.equal(entries.some((n) => n.includes(".agy-tmp.")), false);
+      }
+      const parentEntries = await fs.readdir(path.dirname(targetDir));
+      assert.equal(parentEntries.some((n) => n.includes(".agy-trash-")), false);
+
+      if (process.platform === "win32") {
+        assert.throws(
+          () =>
+            execFileSync(
+              process.execPath,
+              [INSTALL_SCRIPT, "install", "--link", "--no-enable", "--no-acp"],
+              { env, encoding: "utf8" },
+            ),
+          /Close the running host\/MCP process/i,
+        );
+        // Atomic rename failed before deleting plugin.json / custom.local.md, so both remain intact
+        assert.equal(
+          await fs.readFile(path.join(targetDir, "rules", "custom.local.md"), "utf8"),
+          customRuleContent,
+        );
+        assert.equal(JSON.parse(await fs.readFile(targetManifestPath, "utf8")).name, "agy-fast");
+      }
+    } finally {
+      if (locker && locker.exitCode === null && locker.signalCode === null) {
+        const closed = new Promise<void>((resolve) => {
+          locker!.once("close", () => resolve());
+        });
+        locker.kill("SIGKILL");
+        await closed;
+      }
+      await fs.rm(busyHome, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("starts standalone MCP server and forwards flags cleanly via 'mcp' subcommand", async () => {
+    const mcpResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp", "--schema-compat=minimal"],
+          {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: makeIsolatedEnv(fakeHome),
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("install.mjs mcp timed out"));
+        }, 10_000);
+        timer.unref();
+        child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+        child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code, stdout, stderr });
+        });
+        child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-03-26", capabilities: {} },
+          })}\n${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`,
+        );
+        child.stdin.end();
+      },
+    );
+
+    assert.equal(mcpResult.code, 0, mcpResult.stderr);
+    assert.equal(mcpResult.stderr, "");
+    const responses = mcpResult.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(responses.length, 2);
+    const tools = responses[1].result.tools as Array<{
+      name: string;
+      inputSchema: Record<string, unknown>;
+    }>;
+    assert.equal(tools.length, 5);
+    assert.equal(
+      JSON.stringify(tools).includes('"minimum"'),
+      false,
+      "forwarded --schema-compat=minimal must strip minimum constraints",
+    );
+
+    const cliOut = execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "mcp", "--cli", "outline", "package.json"],
+      { env: makeIsolatedEnv(fakeHome), encoding: "utf8" },
+    );
+    assert.match(cliOut, /package\.json/);
+  });
+
+  it("installs and passes doctor even when ambient AGY_FAST_TOOLS is set", async () => {
+    const ambientHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ambient-tools-"));
+    try {
+      const env = makeIsolatedEnv(ambientHome, {
+        AGY_FAST_TOOLS: "batch_search,quick_outline,run_checks",
+      });
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const doctorOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(doctorOut, /MCP server\s+: OK \(5 tools:/);
+    } finally {
+      await fs.rm(ambientHome, { recursive: true, force: true });
+    }
+  });
+
+  it("generates standard MCP JSON config snippets, valid Antigravity mcp_config, and tailored generic rules", async () => {
+    const cfgHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mcpcfg-"));
+    try {
+      const env = makeIsolatedEnv(cfgHome);
+      const customTarget = path.join(cfgHome, 'custom "$plugin"');
+      const expectedPosix = path.join(customTarget, "dist", "mcp-server.mjs").split(path.sep).join("/");
+
+      // 1. Default mcp-only JSON output + --schema-compat=minimal support
+      const jsonOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.deepEqual(JSON.parse(jsonOut).mcpServers["agy-fast"], {
+        command: "node",
+        args: [expectedPosix],
+      });
+
+      const minOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host=generic", "--schema-compat=minimal", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.deepEqual(JSON.parse(minOut).mcpServers["agy-fast"], {
+        command: "node",
+        args: [expectedPosix, "--schema-compat=minimal"],
+      });
+
+      // 2. Antigravity mcp_config.json uses tools.<name>.eager (no invalid toolLoading key) and respects --tool-loading lazy
+      const agyOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      const agyCfg = JSON.parse(agyOut);
+      assert.equal(agyCfg.mcpServers.fast.toolLoading, undefined);
+      assert.equal(agyCfg.mcpServers.fast.tools.batch_search.eager, true);
+      assert.equal(agyCfg.mcpServers.fast.tools.run_checks.eager, true);
+
+      const agyLazyOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--tool-loading", "lazy", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(JSON.parse(agyLazyOut).mcpServers.fast.tools, undefined);
+
+      // 3. Host-agnostic rules template handles read_slices, shared cwd, dev schema bounds, filtered CLI subcommands, and shell quoting
+      const sliceRulesOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--rules", "--tools", "read_slices", "--target", customTarget],
+        { env, encoding: "utf8" },
+      );
+      assert.match(sliceRulesOut, /`read_slices`/);
+      assert.match(sliceRulesOut, /Pass explicit `cwd`/);
+      assert.match(sliceRulesOut, /lineRanges/);
+      assert.match(sliceRulesOut, /<=150/);
+      assert.match(sliceRulesOut, /--cli <slice>/);
+      assert.ok(sliceRulesOut.includes('\\"\\$plugin\\"'));
+
+      const subsetRulesOut = execFileSync(
+        process.execPath,
+        [
+          INSTALL_SCRIPT,
+          "mcp-config",
+          "--rules",
+          "--tools",
+          "batch_search,quick_outline,run_checks",
+          "--target",
+          customTarget,
+        ],
+        { env, encoding: "utf8" },
+      );
+      assert.match(subsetRulesOut, /`batch_search`/);
+      assert.match(subsetRulesOut, /contextLines.*0\.\.10/);
+      assert.match(subsetRulesOut, /150/);
+      assert.match(subsetRulesOut, /--cli <search\|outline\|check>/);
+      assert.doesNotMatch(subsetRulesOut, /`apply_edits`/);
+      assert.doesNotMatch(subsetRulesOut, /`read_slices`/);
+      assert.doesNotMatch(subsetRulesOut, /mcp_agy-fast_fast_|call_mcp_tool|toolSummary|SessionStart/);
+
+      // 4. --tools wires server-side --tools args (and filters Antigravity eager map)
+      const filteredJsonOut = execFileSync(
+        process.execPath,
+        [
+          INSTALL_SCRIPT,
+          "mcp-config",
+          "--quiet",
+          "--host",
+          "json",
+          "--tools",
+          "batch_search,quick_outline",
+          "--schema-compat=minimal",
+          "--target",
+          customTarget,
+        ],
+        { env, encoding: "utf8" },
+      );
+      assert.deepEqual(JSON.parse(filteredJsonOut).mcpServers["agy-fast"], {
+        command: "node",
+        args: [expectedPosix, "--tools", "batch_search,quick_outline", "--schema-compat=minimal"],
+      });
+
+      const filteredAgyOut = execFileSync(
+        process.execPath,
+        [
+          INSTALL_SCRIPT,
+          "mcp-config",
+          "--quiet",
+          "--host",
+          "antigravity",
+          "--tools",
+          "batch_search,quick_outline",
+          "--target",
+          customTarget,
+        ],
+        { env, encoding: "utf8" },
+      );
+      const filteredAgyCfg = JSON.parse(filteredAgyOut);
+      assert.deepEqual(filteredAgyCfg.mcpServers.fast.args, [
+        expectedPosix,
+        "--tools",
+        "batch_search,quick_outline",
+      ]);
+      assert.deepEqual(Object.keys(filteredAgyCfg.mcpServers.fast.tools), [
+        "batch_search",
+        "quick_outline",
+      ]);
+
+      // 5. Invalid --host, trailing comma in --tools, or cross-command flags fail fast
+      assert.throws(
+        () =>
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "mcp-config", "--host", "codex"], {
+            env,
+            encoding: "utf8",
+          }),
+        /Invalid value after --host/,
+      );
+      assert.throws(
+        () =>
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "mcp-config", "--tools", "batch_search,"], {
+            env,
+            encoding: "utf8",
+          }),
+        /empty tool entry/i,
+      );
+      assert.throws(
+        () =>
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--tools", "batch_search"], {
+            env,
+            encoding: "utf8",
+          }),
+        /only supported with the 'mcp-config' command/,
+      );
+    } finally {
+      await fs.rm(cfgHome, { recursive: true, force: true });
+    }
+  });
+
+  it("reports read-only local Antigravity storage metrics in doctor without modifying user history", async () => {
+    const stgHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-doc-storage-"));
+    try {
+      const env = makeIsolatedEnv(stgHome);
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+
+      // Seed fake conversations DB and a stale (>60d) brain session transcript
+      const convDir = path.join(stgHome, ".gemini", "antigravity", "conversations");
+      const staleLogDir = path.join(
+        stgHome,
+        ".gemini",
+        "antigravity",
+        "brain",
+        "old-session-1",
+        ".system_generated",
+        "logs",
+      );
+      await fs.mkdir(convDir, { recursive: true });
+      await fs.mkdir(staleLogDir, { recursive: true });
+      const dbFile = path.join(convDir, "old-session-1.db");
+      const trFile = path.join(staleLogDir, "transcript.jsonl");
+      await fs.writeFile(dbFile, "x".repeat(4096), "utf8");
+      await fs.writeFile(trFile, '{"type":"USER_INPUT"}\n', "utf8");
+      const oldDate = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      await fs.utimes(trFile, oldDate, oldDate);
+      await fs.utimes(path.join(stgHome, ".gemini", "antigravity", "brain", "old-session-1"), oldDate, oldDate);
+
+      const docOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut, /Storage\s+:.*conversations:.*1 DBs.*1 brain dirs; 1 session\(s\) older than 60d/);
+
+      // Also detects antigravity-acp storage and skips storage scan during install hot path
+      const acpConvDir = path.join(stgHome, ".gemini", "antigravity-acp", "conversations");
+      await fs.mkdir(acpConvDir, { recursive: true });
+      await fs.writeFile(path.join(acpConvDir, "acp-session.PB"), "y".repeat(2048), "utf8");
+      const docOut2 = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut2, /Storage\s+:.*conversations:.*2 DBs/);
+      const reinstallOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(reinstallOut, /^\s*-\s*Storage\s*:/m);
+
+      // Strictly read-only: history files remain untouched
+      assert.equal((await fs.stat(dbFile)).size, 4096);
+      assert.equal(await fs.readFile(trFile, "utf8"), '{"type":"USER_INPUT"}\n');
+    } finally {
+      await fs.rm(stgHome, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor surfaces >24,000 B rule-file silent truncation and disabled-plugin stale MCP schema residue", async () => {
+    const hygHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-hygiene-home-"));
+    const hygWs = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-hygiene-ws-"));
+    try {
+      const env = { ...process.env, HOME: hygHome, USERPROFILE: hygHome };
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+
+      // Seed oversized workspace AGENTS.md (>24,000 B) and a disabled plugin with leftover Desktop MCP schemas
+      await fs.writeFile(path.join(hygWs, "AGENTS.md"), "x".repeat(26_000), "utf8");
+      const cfgDir = path.join(hygHome, ".gemini", "config");
+      await fs.mkdir(cfgDir, { recursive: true });
+      await fs.writeFile(
+        path.join(cfgDir, "config.json"),
+        JSON.stringify({ plugins: { context7: { enabled: false } } }),
+        "utf8",
+      );
+      const staleMcpDir = path.join(hygHome, ".gemini", "antigravity", "mcp", "context7_context7");
+      await fs.mkdir(staleMcpDir, { recursive: true });
+      await fs.writeFile(path.join(staleMcpDir, "query-docs.json"), "y".repeat(2048), "utf8");
+
+      const docOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        cwd: hygWs,
+        env,
+        encoding: "utf8",
+      });
+      assert.match(docOut, /Rule cap\s+: WARNING \(>24,000 B silent truncation on Antigravity Desktop v2\.34-v2\.36 \/ CLI v1\.5\.x\): AGENTS\.md/);
+      assert.match(docOut, /MCP schemas\s+: Desktop: 1 server\(s\)/);
+      assert.match(docOut, /disabled plugin MCP schema residue found: Desktop\/context7_context7/);
+
+      // Hot-path install skips hygiene output and stays read-only
+      const instOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { cwd: hygWs, env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(instOut, /^\s*-\s*Rule cap\s*:/m);
+      assert.equal((await fs.stat(path.join(staleMcpDir, "query-docs.json"))).size, 2048);
+    } finally {
+      await fs.rm(hygHome, { recursive: true, force: true });
+      await fs.rm(hygWs, { recursive: true, force: true });
     }
   });
 });

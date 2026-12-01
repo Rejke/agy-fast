@@ -7,7 +7,12 @@ import {
   readSavedEditsFormat,
   resolveHostCompat,
 } from "./utils/host-compat.js";
-import { buildWorkspaceSnapshot } from "./utils/snapshot.js";
+import {
+  buildWorkspaceSnapshot,
+  detectOversizedWorkspaceRuleFiles,
+  formatRuleLimitNotice,
+} from "./utils/snapshot.js";
+import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
 import {
   consumeSnapshotUpdateNotice,
   readInstalledVersion,
@@ -34,16 +39,6 @@ interface SessionStartPayload {
   hook_event_name?: string;
 }
 
-function firstNonEmptyPath(list: unknown): string {
-  if (!Array.isArray(list)) return "";
-  for (const item of list) {
-    if (typeof item === "string" && item.trim()) {
-      return item.trim();
-    }
-  }
-  return "";
-}
-
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_BYTES = 1500;
 
@@ -52,6 +47,26 @@ async function readStdin(timeoutMs = 1500): Promise<string> {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let settled = false;
+
+    const endsWithCloseBrace = (buf: Buffer): boolean => {
+      for (let i = buf.length - 1; i >= 0; i--) {
+        const b = buf[i]!;
+        if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) continue;
+        return b === 0x7d;
+      }
+      return false;
+    };
+
+    const hasCompleteJsonObject = (): boolean => {
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (!text.startsWith("{") || !text.endsWith("}")) return false;
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+      } catch {
+        return false;
+      }
+    };
 
     const onData = (chunk: Buffer | string) => {
       if (settled) return;
@@ -68,6 +83,11 @@ async function readStdin(timeoutMs = 1500): Promise<string> {
       } else {
         chunks.push(buf);
         totalBytes += buf.length;
+        // Return immediately once a complete JSON object arrives instead of waiting
+        // the full readStdin timeout when a host keeps stdin open without EOF.
+        if (endsWithCloseBrace(buf) && hasCompleteJsonObject()) {
+          finish();
+        }
       }
     };
 
@@ -138,44 +158,49 @@ async function main(): Promise<void> {
       return;
     }
 
-    const workspaceDir =
-      (typeof payload.cwd === "string" && payload.cwd.trim()) ||
-      firstNonEmptyPath(payload.workspacePaths) ||
-      firstNonEmptyPath(payload.workspace_paths) ||
-      firstNonEmptyPath(payload.workspaceRoots) ||
-      firstNonEmptyPath(payload.workspace_roots);
+    const pluginDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+    );
+    const workspaceDir = await resolveSessionWorkspaceDir(
+      payload,
+      pluginDir,
+      process.env,
+    );
 
     if (!workspaceDir) {
       writeAndExit("{}\n");
       return;
     }
 
-    const snapshot = await buildWorkspaceSnapshot(workspaceDir, {
-      maxChars: MAX_SNAPSHOT_BYTES,
-      maxBytes: MAX_SNAPSHOT_BYTES,
-      gitTimeoutMs: 800,
-    });
+    const [snapshot, oversizedRuleFiles] = await Promise.all([
+      buildWorkspaceSnapshot(workspaceDir, {
+        maxChars: MAX_SNAPSHOT_BYTES,
+        maxBytes: MAX_SNAPSHOT_BYTES,
+        gitTimeoutMs: 800,
+      }),
+      detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => []),
+    ]);
 
     if (!snapshot) {
       writeAndExit("{}\n");
       return;
     }
 
+    const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
+
     let updateNotice: string | null = null;
     try {
-      const pluginDir = path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "..",
-      );
       const settings = await resolveUpdaterSettings();
       if (settings.mode !== "off") {
         const [currentVersion, state] = await Promise.all([
           readInstalledVersion(pluginDir),
-          readUpdateState(),
+          readUpdateState(process.env, pluginDir),
         ]);
         updateNotice = await consumeSnapshotUpdateNotice(
           pluginDir,
           currentVersion,
+          process.env,
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
           const updaterPath = path.join(pluginDir, "dist", "updater.mjs");
@@ -184,9 +209,13 @@ async function main(): Promise<void> {
             .then(() => true)
             .catch(() => false);
           if (hasUpdater) {
-            await writeUpdateState({
-              lastCheckAttemptAt: new Date().toISOString(),
-            }).catch(() => {});
+            await writeUpdateState(
+              {
+                lastCheckAttemptAt: new Date().toISOString(),
+              },
+              process.env,
+              pluginDir,
+            ).catch(() => {});
             spawnBackgroundUpdateCheck(pluginDir);
           }
         }
@@ -225,7 +254,7 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [compatNotice, updateNotice].filter(
+    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
       (n): n is string => Boolean(n),
     );
     let messageText = snapshot;

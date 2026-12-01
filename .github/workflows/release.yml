@@ -1,0 +1,218 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify and Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG_NAME: ${{ github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag is on main and versions match
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::Tag ${TAG_NAME} is not an ancestor of origin/main. Merge dev -> main first, then tag on main."
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG_NAME || "";
+            const expected = tag.replace(/^v/, "");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const lockRoot = lock.version;
+            const lockPkg = lock.packages && lock.packages[""] && lock.packages[""].version;
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
+            const serverSrc = fs.readFileSync("src/mcp-server-core.ts", "utf8");
+            const serverMatch = /const SERVER_VERSION\s*=\s*"([^"]+)"/.exec(serverSrc);
+            const serverVer = serverMatch ? serverMatch[1] : "";
+            if (
+              !expected ||
+              pkg !== expected ||
+              lockRoot !== expected ||
+              lockPkg !== expected ||
+              plugin !== expected ||
+              serverVer !== expected
+            ) {
+              console.error(
+                `Version mismatch: tag=${tag}, package.json=${pkg}, package-lock.json=${lockRoot}/${lockPkg}, plugin.json=${plugin}, SERVER_VERSION=${serverVer}`,
+              );
+              process.exit(1);
+            }
+            console.log(`Version verified: ${tag} === package.json === package-lock.json === plugin.json === SERVER_VERSION (${pkg})`);
+          '
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck, build, dist sync check, and test
+        run: |
+          npm run typecheck
+          npm run build
+          if ! git diff --exit-code -- dist/; then
+            echo "::error::dist/*.mjs bundles are out of sync with src/."
+            exit 1
+          fi
+          npm test
+
+      - name: Generate SHA256SUMS.txt for runtime release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMMIT_SHA="$(git rev-parse HEAD)"
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const files = [
+              "LICENSE",
+              "assets/logo.svg",
+              "dist/benchmark.mjs",
+              "dist/mcp-server.mjs",
+              "dist/session-start.mjs",
+              "dist/updater.mjs",
+              "hooks.json",
+              "mcp_config.json",
+              "package.json",
+              "plugin.json",
+              "rules/AGENTS.md",
+              "scripts/install.mjs",
+            ];
+            const lines = [
+              "# agy-fast release checksums",
+              `# tag: ${process.env.TAG_NAME}`,
+              `# commit: ${process.env.COMMIT_SHA}`,
+            ];
+            for (const rel of files) {
+              const digest = crypto.createHash("sha256").update(fs.readFileSync(rel)).digest("hex");
+              lines.push(`${digest}  ${rel}`);
+            }
+            fs.writeFileSync("/tmp/SHA256SUMS.txt", lines.join("\n") + "\n", "utf8");
+            console.log(fs.readFileSync("/tmp/SHA256SUMS.txt", "utf8"));
+          '
+
+      - name: Attest build provenance for runtime bundles and checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            /tmp/SHA256SUMS.txt
+            dist/mcp-server.mjs
+            dist/session-start.mjs
+            dist/benchmark.mjs
+            dist/updater.mjs
+            scripts/install.mjs
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG_NAME || "";
+            const ver = tag.replace(/^v/, "");
+            const isPrerelease = ver.includes("-");
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+            const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const headingRe = new RegExp(`^## \\[${escaped}\\][^\\n]*$`, "m");
+            const match = headingRe.exec(changelog);
+            if (!match) {
+              if (isPrerelease) {
+                console.log("No CHANGELOG.md section found for prerelease; will use GitHub auto-generated notes.");
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=false\nis_prerelease=true\n");
+                process.exit(0);
+              }
+              console.error(`Missing "## [${ver}]" section in CHANGELOG.md for stable release ${tag}.`);
+              process.exit(1);
+            }
+            const rest = changelog.slice(match.index + match[0].length);
+            const nextHeading = rest.search(/\n## \[/);
+            let body = (nextHeading === -1 ? rest : rest.slice(0, nextHeading)).trim();
+            body = body.replace(/(?:\n+---+\s*)+$/, "").trim();
+            if (!body) {
+              console.error(`CHANGELOG.md section "## [${ver}]" is empty.`);
+              process.exit(1);
+            }
+            fs.writeFileSync("/tmp/release-notes.md", body + "\n", "utf8");
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `has_notes=true\nis_prerelease=${isPrerelease ? "true" : "false"}\n`,
+            );
+            console.log(`Extracted ${body.length} chars of release notes for ${tag}.`);
+          '
+
+      - name: Create GitHub Release with SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; skipping modification to preserve immutability."
+            exit 0
+          fi
+
+          ARGS=(release create "${TAG_NAME}" /tmp/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG_NAME}")
+          if [ "${{ steps.notes.outputs.is_prerelease }}" = "true" ]; then
+            ARGS+=(--prerelease)
+          else
+            ARGS+=(--latest)
+          fi
+
+          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            ARGS+=(--notes-file /tmp/release-notes.md)
+          else
+            ARGS+=(--generate-notes)
+          fi
+
+          gh "${ARGS[@]}"
+
+  publish-npm:
+    name: Publish to npm with OIDC Provenance
+    needs: publish
+    if: vars.NPM_TRUSTED_PUBLISHING == 'true' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish with OIDC provenance
+        run: npm publish --provenance --access public

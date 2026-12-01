@@ -7,21 +7,61 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_REGEX, "");
 }
 
+// eslint-disable-next-line no-control-regex
+const LINE_ERASE_CSI_RE = /\x1B\[(?:2K|0?K)/;
+// eslint-disable-next-line no-control-regex
+const LEADING_CLEAR_TO_EOL_RE =
+  /^(?:\x1B\[(?:[0-9;]*m|[01]?G|\?[0-9;]*[hl]))*(?:\x1B\[0?K)+/;
+
 /**
- * Clean terminal carriage-return progress overwrites so only the final frame of
- * each line remains.
+ * Clean terminal carriage-return progress overwrites and ANSI line-erase sequences
+ * (`\x1b[2K`, `\x1b[K`, `\x1b[0K`) so cleared spinner frames never leak into output.
  */
 export function normalizeTerminalOutput(raw: string): string {
-  const clean = stripAnsi(raw).replace(/\r\n/g, "\n");
-  return clean
-    .split("\n")
-    .map((line) => {
-      if (!line.includes("\r")) return line;
-      const parts = line.split("\r").filter((p) => p.length > 0);
-      return parts[parts.length - 1] ?? "";
-    })
-    .join("\n")
-    .trimEnd();
+  const rawLines = raw.replace(/\r\n/g, "\n").split("\n");
+  const normalizedLines: string[] = [];
+
+  for (const rawLine of rawLines) {
+    if (rawLine.length === 0) {
+      normalizedLines.push("");
+      continue;
+    }
+
+    const hadLineErase = LINE_ERASE_CSI_RE.test(rawLine);
+    let working = rawLine;
+    const lastFullErase = working.lastIndexOf("\x1B[2K");
+    if (lastFullErase !== -1) {
+      working = working.slice(lastFullErase + 4);
+    }
+
+    if (!working.includes("\r") && !hadLineErase) {
+      normalizedLines.push(stripAnsi(working));
+      continue;
+    }
+
+    let currentFrame = "";
+    const crFrames = working.split("\r");
+    for (let idx = 0; idx < crFrames.length; idx++) {
+      let seg = crFrames[idx]!;
+      if (idx > 0 && LEADING_CLEAR_TO_EOL_RE.test(seg)) {
+        seg = seg.replace(LEADING_CLEAR_TO_EOL_RE, "");
+        currentFrame = stripAnsi(seg);
+        continue;
+      }
+      const cleanSeg = stripAnsi(seg);
+      if (cleanSeg.length > 0) {
+        currentFrame = cleanSeg;
+      }
+    }
+
+    if (hadLineErase && currentFrame.length === 0) {
+      // Transient progress/spinner line explicitly cleared before newline/EOF
+      continue;
+    }
+    normalizedLines.push(currentFrame);
+  }
+
+  return normalizedLines.join("\n").trimEnd();
 }
 
 /**
@@ -423,21 +463,32 @@ function stripBenignZeroCounts(line: string): string {
 }
 
 const ERROR_LINE_PATTERN =
-  /(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)/i;
+  /(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S|●\s+(?!Console\s*$|\((?:SSG|Static|Dynamic|ISR)\)(?:\s|$))\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)/i;
 
 const ROOT_CAUSE_HEADER_PATTERN =
-  /(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error)/i;
+  /(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$)/i;
+
+const PYTEST_ROOT_CAUSE_LINE_PATTERN =
+  /^E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b)/;
+
+function isRootCauseHeaderLine(line: string): boolean {
+  return (
+    ROOT_CAUSE_HEADER_PATTERN.test(line) ||
+    PYTEST_ROOT_CAUSE_LINE_PATTERN.test(line)
+  );
+}
 
 // Strict superset of ERROR_LINE_PATTERN plus warnings, crashes, and localized failure terms
 const FOLD_DANGER_TOKEN_PATTERN =
-  /(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|warns?|warnings?|exceptions?|tracebacks?|panics?|fatals?|assertions?|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined|compilation error|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)\b|\bexit\s+(?:status|code)\s+[1-9]\d*\b|caused by:|application failed to start|<<<\s*(?:failure|error)|[✖✘✗×]\s+|找不到符号|符号:|位置:|错误|失败|异常|警告)/i;
+  /(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|warns?|warnings?|exceptions?|tracebacks?|panics?|fatals?|assertions?|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined|compilation error|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)\b|\bexit\s+(?:status|code)\s+[1-9]\d*\b|caused by:|application failed to start|<<<\s*(?:failure|error)|[✖✕✘✗×]\s+|找不到符号|符号:|位置:|错误|失败|异常|警告)/i;
 
 function isErrorLine(line: string): boolean {
   return ERROR_LINE_PATTERN.test(stripBenignZeroCounts(line));
 }
 
 function hasFoldDangerToken(line: string): boolean {
-  return FOLD_DANGER_TOKEN_PATTERN.test(stripBenignZeroCounts(line));
+  const cleaned = stripBenignZeroCounts(line);
+  return ERROR_LINE_PATTERN.test(cleaned) || FOLD_DANGER_TOKEN_PATTERN.test(cleaned);
 }
 
 const JSON_INFO_LOG_PATTERNS: RegExp[] = [
@@ -462,11 +513,45 @@ function isFailureNoiseLine(line: string): boolean {
   return false;
 }
 
+const INVOCATION_BANNER_LINE_PATTERN =
+  /^(?:>\s+\S|\$\s+\S|yarn run v\d|(?:@[\w.-]+\/)?[\w./-]+\s+[A-Za-z][\w.-]*\$\s+\S|•\s+(?:Packages in scope:|Running\s+\S))/i;
+
+const INDIVIDUAL_TEST_LINE_PATTERN =
+  /^(?:test\s+\S+\s+\.\.\.\s+ok\b|---\s+PASS:\s+\S|ok\s+\d+\s+-\s+\S|PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b|running\s+\d+\s+tests?$|Ran all test suites\.?$)/i;
+
+const CHECKMARK_TEST_FILE_LINE_PATTERN =
+  /^[✓✔]\s+(?:\|[^|\r\n]+\|\s+)?\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt)(?:\s|$)/i;
+
+const CHECKMARK_SUMMARY_ALLOW_PATTERN =
+  /^[✓✔]\s+(?:built(?:\s|$)|build\s+(?:success(?:ful)?|succeeded|completed|finished|passed)\b|compiled\b|bundle\s+created\b|done\s+in\b|finished\b|(?:passed|succeeded|successful)(?:\s+in\s+\d|$|[.!])|all\s+(?:passed|succeeded|successful|ok|done|\d+\s+(?:tests?|specs?|suites?|checks?|files?|builds?|packages?|tasks?)|(?:tests?|specs?|suites?|checks?|files?|builds?|packages?|tasks?))\b|(?:0|no)\s+(?:warnings?|errors?|failures?|failed|issues?)\b|\d+\s+(?:tests?|specs?|suites?|files?|modules?|checks?|tasks?|packages?|passing|passed|warnings?|errors?)\b|(?:tests?|test\s+(?:files?|suites?)|specs?|suites?|checks?|tasks?|lint(?:ing)?|typecheck(?:ing)?|types?|format(?:ting)?|validation|verify|verification)(?:\s+(?:passed|succeeded|successful|completed|ok)\b|:))/i;
+
+const TIMING_BREAKDOWN_LINE_PATTERN = /^Duration[\s:]+\d/i;
+
+const SOURCE_FILE_PROGRESS_PATTERN =
+  /^\S+\.(?:py|[cm]?[jt]sx?|go|rs|rb|java|kt)\s/;
+
+const NODE_TEST_SUMMARY_LINE_PATTERN =
+  /^(?:ℹ|#)\s+(tests|suites|pass|fail|cancelled|skipped|todo|files|duration_ms)\s+(\S.*)$/;
+
 const SUMMARY_LINE_PATTERN =
-  /\b(passed|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished)\b/i;
+  /(?:^(?:\[INFO\]\s*)?(?:ok(?:\s+\S|$)|(?:[✓✔]\s*)?(?:built\b|build success(?:ful)?\b))|\b(?:passed|passing|succeeded|successful|compiled|done in|finished|built in)\b|\b(?:0|no)\s+(?:warnings?|errors?|failures?|failed)\b|\b\d+\s+(?:warnings?|errors?|tests?|specs?|suites?|pass|fail|skipped)\b|\b(?:warnings?|errors?|tests?|specs?|suites?|pass|fail|skipped)[\s:=]+\d+(?![\d.]|\s{0,2}(?:ms|s)\b))/i;
 
 const MONOREPO_PREFIX_PATTERN =
-  /^(?:@[\w.-]+\/)?[\w./-]+(?::[A-Za-z][\w.-]*|\s+[A-Za-z][\w.-]*):\s+/;
+  /^(?:(?:@[\w.-]+\/)?[A-Za-z0-9.][\w./-]*(?::[A-Za-z][\w.-]*){1,3}|(?:@[\w.-]+\/[\w./-]+|[A-Za-z0-9.][\w.-]*\/[\w./-]+|\.)\s+[A-Za-z][\w.-]*):\s+/;
+
+function stripMonorepoPrefix(line: string): { prefix: string; inner: string } {
+  const match = MONOREPO_PREFIX_PATTERN.exec(line);
+  if (!match) return { prefix: "", inner: line };
+  const inner = line.slice(match[0].length).trim();
+  if (!inner) return { prefix: "", inner: line };
+  return { prefix: `${match[0].trimEnd()} `, inner };
+}
+
+// Pytest verbose passing node lines (including spaced/single-nested `[...]` params)
+// and per-file passing dot-progress lines (no `F`/`E`/`x`/`s` failure markers)
+const PYTEST_VERBOSE_PASS_PATTERN =
+  /^(?:[A-Za-z]:)?[^\s:]+\.py::[^\s\[]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?\s+PASSED(?:\s+\[\s*\d+%\])?$/;
+const PYTEST_DOT_PASS_PATTERN = /^\S+\.py\s+\.+(?:\s+\[\s*\d+%\])?$/;
 
 const GREEN_BUILD_OR_PASS_PATTERNS: RegExp[] = [
   // Vite / Rollup / esbuild / Webpack / bundler banners & asset size lines
@@ -489,7 +574,7 @@ const GREEN_BUILD_OR_PASS_PATTERNS: RegExp[] = [
   /^cache hit,\s+replaying logs\b/i,
   /^Time:\s+\d+(?:\.\d+)?\s*(?:ms|s|m)\b/i,
   /^(?:yarn run v\d|•\s+Packages in scope:|•\s+Running\s+\S+\s+in\s+\d+\s+packages)/i,
-  // Test pass lines (Vitest / Jest / Mocha / Node / Go / Cargo / TAP)
+  // Test pass lines (Vitest / Jest / Mocha / Node / Go / Cargo / TAP / pytest)
   /^[✓✔]\s+\S/,
   /^PASS\s+\S/,
   /^(?:---\s+PASS:\s*|===\s+(?:RUN|PAUSE|CONT)\s+)\S/,
@@ -498,6 +583,8 @@ const GREEN_BUILD_OR_PASS_PATTERNS: RegExp[] = [
   /^ok\s+\d+\s+-\s+\S/,
   /^test\s+\S+\s+\.\.\.\s+ok\b/,
   /^running\s+\d+\s+tests?$/i,
+  PYTEST_VERBOSE_PASS_PATTERN,
+  PYTEST_DOT_PASS_PATTERN,
   /^(?:Test Files|Tests|Suites|Snapshots|Start at|Duration|test result:\s{0,4}ok\.)\s.*(?:\bpassed\b|\btotal\b|\b\d+(?:\.\d+)?(?:ms|s)\b|\bok\.)/i,
   // Rust / Go / Gradle / Maven progress (strictly scoped [INFO] whitelist)
   /^(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Locking|Packaging|Documenting|Finished)\s+\S/,
@@ -506,22 +593,42 @@ const GREEN_BUILD_OR_PASS_PATTERNS: RegExp[] = [
   /^\[INFO\]\s*(?:---\s+\S|Building\s+\S|Compiling\s+\S|Changes detected|Nothing to compile|Copying\s+\d+|Using\s+'[^']+'\s+encoding|Downloading\b|Downloaded\b|Installing\s+\S|Packaging\s+\S|Tests run:\s*\d+,\s*Failures:\s*0,\s*Errors:\s*0\b|Results:|Running\s+\S|Reactor Summary|BUILD SUCCESS|Total time:|Finished at:|-+\s*$|$)/i,
 ];
 
+// Explicit test-runner PASS verdicts whose trailing test description/path may
+// legitimately mention domain words like "error", "undefined", "timeout", or "invalid"
+const UNAMBIGUOUS_TEST_PASS_PATTERNS: RegExp[] = [
+  /^[✓✔]\s+(?!built\b|done\b|\d+\s+modules?\s+transformed\b)\S/,
+  /^---\s+PASS:\s+\S/,
+  /^ok\s+\d+\s+-\s+\S/,
+  /^ok\t\S/,
+  /^test\s+\S+\s+\.\.\.\s+ok\s*$/,
+  /^PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b/,
+  PYTEST_VERBOSE_PASS_PATTERN,
+  PYTEST_DOT_PASS_PATTERN,
+];
+
+function isUnambiguousTestPassLine(trimmed: string): boolean {
+  if (!trimmed || /[✖✕✘✗×]/.test(trimmed)) return false;
+  return UNAMBIGUOUS_TEST_PASS_PATTERNS.some((re) => re.test(trimmed));
+}
+
 const MIN_FOLD_RUN_LINES = 4;
 const PROTECTED_TAIL_LINES = 15;
 
 function isGreenBuildOrPassLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
+  if (isUnambiguousTestPassLine(trimmed)) return true;
+
+  const { prefix, inner } = stripMonorepoPrefix(trimmed);
+  if (prefix && isUnambiguousTestPassLine(inner)) return true;
+
   if (hasFoldDangerToken(trimmed)) return false;
 
   if (GREEN_BUILD_OR_PASS_PATTERNS.some((re) => re.test(trimmed))) {
     return true;
   }
 
-  const prefixMatch = MONOREPO_PREFIX_PATTERN.exec(trimmed);
-  if (prefixMatch) {
-    const inner = trimmed.slice(prefixMatch[0].length).trim();
-    if (!inner) return false;
+  if (prefix) {
     if (inner === "Done") return true;
     return GREEN_BUILD_OR_PASS_PATTERNS.some((re) => re.test(inner));
   }
@@ -740,12 +847,24 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (ROOT_CAUSE_HEADER_PATTERN.test(line)) {
+    const trimmed = line.trim();
+    const monoMatch = MONOREPO_PREFIX_PATTERN.exec(trimmed);
+    const monoInner = monoMatch ? trimmed.slice(monoMatch[0].length).trim() : "";
+    if (
+      isUnambiguousTestPassLine(trimmed) ||
+      (monoInner.length > 0 && isUnambiguousTestPassLine(monoInner))
+    ) {
+      continue;
+    }
+    if (isRootCauseHeaderLine(line)) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
       const to = Math.min(lines.length - 1, i + 8);
       for (let j = from; j <= to; j++) keepIndices.add(j);
-    } else if (isErrorLine(line)) {
+    } else if (
+      isErrorLine(line) ||
+      (monoInner.length > 0 && !/\s/.test(monoMatch![0].trimEnd()) && isErrorLine(monoInner))
+    ) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
       const to = Math.min(lines.length - 1, i + 3);
@@ -940,10 +1059,56 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
   return headText.length <= limit ? headText : sliceSafeChars(headText, limit);
 }
 
+function describeFatalExitCode(exitCode: number | null): string | null {
+  switch (exitCode) {
+    case 137:
+      return "exit 137 / SIGKILL - possible OOM";
+    case 139:
+      return "exit 139 / SIGSEGV - segmentation fault";
+    case 134:
+      return "exit 134 / SIGABRT - process aborted";
+    case 0xc0000005:
+    case -1073741819:
+      return "exit 0xC0000005 / STATUS_ACCESS_VIOLATION";
+    case 0xc00000fd:
+    case -1073741571:
+      return "exit 0xC00000FD / STATUS_STACK_OVERFLOW";
+    case 0xc0000409:
+    case -1073740791:
+      return "exit 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN";
+    default:
+      return null;
+  }
+}
+
+export function formatExitFailureLabel(
+  exitCode: number | null,
+  signal?: NodeJS.Signals | null,
+): string {
+  if (signal) {
+    switch (signal) {
+      case "SIGKILL":
+        return "SIGKILL - possible OOM";
+      case "SIGSEGV":
+        return "SIGSEGV - segmentation fault";
+      case "SIGABRT":
+        return "SIGABRT - process aborted";
+      case "SIGTERM":
+        return "SIGTERM";
+      default:
+        return String(signal);
+    }
+  }
+  const fatalExit = describeFatalExitCode(exitCode);
+  if (fatalExit) return fatalExit;
+  return `exit ${exitCode ?? "err"}`;
+}
+
 export interface FormatCompactCommandOutputParams {
   stdout: string;
   stderr: string;
   exitCode: number | null;
+  signal?: NodeJS.Signals | null;
   timedOut: boolean;
   error?: string;
   maxChars: number;
@@ -964,6 +1129,154 @@ export interface PreparedCompactCommandOutput {
   collapsedLines: number;
   rawLines: number;
   rawChars: number;
+}
+
+interface PassSummaryCandidate {
+  text: string;
+  isNodeTestSummary: boolean;
+}
+
+function isInvocationBannerLine(inner: string): boolean {
+  return INVOCATION_BANNER_LINE_PATTERN.test(inner);
+}
+
+function isIndividualTestCaseLine(inner: string): boolean {
+  if (INDIVIDUAL_TEST_LINE_PATTERN.test(inner)) return true;
+  if (SOURCE_FILE_PROGRESS_PATTERN.test(inner)) return true;
+  if (PYTEST_VERBOSE_PASS_PATTERN.test(inner)) return true;
+  if (CHECKMARK_TEST_FILE_LINE_PATTERN.test(inner)) return true;
+  if (/^[✓✔]\s+/.test(inner)) {
+    return !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner);
+  }
+  return false;
+}
+
+function formatNodeTestSummaryFields(fields: Map<string, string>): string {
+  const parts: string[] = [];
+  for (const key of ["tests", "pass", "fail"] as const) {
+    const val = fields.get(key);
+    if (val !== undefined) parts.push(`${key} ${val}`);
+  }
+  for (const key of ["skipped", "cancelled", "todo"] as const) {
+    const val = fields.get(key);
+    if (val !== undefined && val !== "0") {
+      parts.push(`${key} ${val}`);
+    }
+  }
+  return parts.join(" | ");
+}
+
+function collapseNodeTestSummaryBlocks(lines: string[]): PassSummaryCandidate[] {
+  const out: PassSummaryCandidate[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const { prefix, inner } = stripMonorepoPrefix(line);
+    const firstMatch = NODE_TEST_SUMMARY_LINE_PATTERN.exec(inner);
+    if (!firstMatch) {
+      out.push({ text: line, isNodeTestSummary: false });
+      i++;
+      continue;
+    }
+
+    const blockStart = i;
+    const fields = new Map<string, string>();
+    while (i < lines.length) {
+      const cur = lines[i]!;
+      const curSplit = stripMonorepoPrefix(cur);
+      if (curSplit.prefix !== prefix) break;
+      const m = NODE_TEST_SUMMARY_LINE_PATTERN.exec(curSplit.inner);
+      if (!m) break;
+      const key = m[1]!;
+      if (fields.has(key)) break;
+      fields.set(key, m[2]!.trim());
+      i++;
+    }
+
+    if (fields.has("tests") && (fields.has("pass") || fields.has("fail"))) {
+      const formatted = formatNodeTestSummaryFields(fields);
+      out.push({
+        text: prefix ? `${prefix}${formatted}` : formatted,
+        isNodeTestSummary: true,
+      });
+    } else {
+      for (let j = blockStart; j < i; j++) {
+        out.push({ text: lines[j]!, isNodeTestSummary: false });
+      }
+    }
+  }
+
+  return out;
+}
+
+function cleanPassSummaryLine(inner: string): string {
+  let start = 0;
+  while (start < inner.length && inner.charCodeAt(start) === 61) start++;
+  let end = inner.length;
+  while (end > start && inner.charCodeAt(end - 1) === 61) end--;
+  if (start < 3) start = 0;
+  if (inner.length - end < 3) end = inner.length;
+  const trimmed = inner.slice(start, end).trim();
+  return trimmed || inner;
+}
+
+function summarizePassingOutput(combined: string): {
+  kind: "pass-empty" | "pass-summary";
+  bodyText: string;
+} {
+  const lines = combined
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return { kind: "pass-empty", bodyText: "OK" };
+  }
+
+  const nonBannerLines = lines.filter(
+    (l) => !isInvocationBannerLine(stripMonorepoPrefix(l).inner),
+  );
+  if (nonBannerLines.length === 0) {
+    const picked = lines.length <= 2 ? lines : [lines[lines.length - 1]!];
+    return { kind: "pass-summary", bodyText: picked.join(" | ") };
+  }
+
+  const candidates = collapseNodeTestSummaryBlocks(nonBannerLines);
+  const summaryEntries = candidates.filter((c) => {
+    if (c.isNodeTestSummary) return true;
+    const { inner } = stripMonorepoPrefix(c.text);
+    return (
+      !TIMING_BREAKDOWN_LINE_PATTERN.test(inner) &&
+      !isIndividualTestCaseLine(inner) &&
+      SUMMARY_LINE_PATTERN.test(inner)
+    );
+  });
+
+  if (summaryEntries.length > 0) {
+    const last = summaryEntries[summaryEntries.length - 1]!;
+    if (last.isNodeTestSummary) {
+      const prev =
+        summaryEntries.length >= 2
+          ? summaryEntries[summaryEntries.length - 2]!
+          : null;
+      const picked =
+        prev && prev.isNodeTestSummary ? [prev.text, last.text] : [last.text];
+      return { kind: "pass-summary", bodyText: picked.join(" | ") };
+    }
+    const picked = summaryEntries.slice(-2).map((entry) => {
+      const { prefix, inner } = stripMonorepoPrefix(entry.text);
+      const cleaned = cleanPassSummaryLine(inner);
+      return prefix ? `${prefix}${cleaned}` : cleaned;
+    });
+    return { kind: "pass-summary", bodyText: picked.join(" | ") };
+  }
+
+  const fallbackLines = candidates.map((c) => c.text);
+  const picked =
+    fallbackLines.length <= 2
+      ? fallbackLines
+      : [fallbackLines[fallbackLines.length - 1]!];
+  return { kind: "pass-summary", bodyText: picked.join(" | ") };
 }
 
 export function prepareCompactCommandOutput(
@@ -1006,20 +1319,10 @@ export function prepareCompactCommandOutput(
         rawChars: 0,
       };
     }
-    const lines = combined
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const summaryLines = lines.filter((l) => SUMMARY_LINE_PATTERN.test(l));
-    const picked =
-      summaryLines.length > 0
-        ? summaryLines.slice(-2)
-        : lines.length <= 2
-          ? lines
-          : [lines[lines.length - 1]!];
+    const summarized = summarizePassingOutput(combined);
     return {
-      kind: "pass-summary",
-      bodyText: picked.join(" | "),
+      kind: summarized.kind,
+      bodyText: summarized.bodyText,
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1027,9 +1330,15 @@ export function prepareCompactCommandOutput(
   }
 
   if (!combined) {
+    const fatalExitLabel = params.signal ? null : describeFatalExitCode(params.exitCode);
+    const bodyText = params.signal
+      ? `Terminated by ${formatExitFailureLabel(params.exitCode, params.signal)}`
+      : fatalExitLabel
+        ? `Terminated (${fatalExitLabel})`
+        : `Exited with code ${params.exitCode ?? "unknown"}`;
     return {
       kind: "fail-empty",
-      bodyText: `Exited with code ${params.exitCode ?? "unknown"}`,
+      bodyText,
       collapsedLines: 0,
       rawLines: 0,
       rawChars: 0,
@@ -1090,11 +1399,23 @@ export function renderPreparedCompactCommandOutput(
 
   if (prepared.kind === "pass-summary") {
     const cap = Math.min(maxChars, 320);
-    const text = truncateWithNotice(prepared.bodyText, cap);
+    if (prepared.bodyText.length <= cap) {
+      return {
+        text: prepared.bodyText,
+        collapsedLines: 0,
+        truncated: false,
+        rawLines: prepared.rawLines,
+        rawChars: prepared.rawChars,
+      };
+    }
+    const text =
+      cap <= 3
+        ? sliceSafeChars(prepared.bodyText, cap)
+        : `${sliceSafeChars(prepared.bodyText, cap - 3)}...`;
     return {
       text,
       collapsedLines: 0,
-      truncated: text !== prepared.bodyText,
+      truncated: true,
       rawLines: prepared.rawLines,
       rawChars: prepared.rawChars,
     };

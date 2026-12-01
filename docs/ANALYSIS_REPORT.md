@@ -136,6 +136,24 @@ Across 5,024 adjacent turn transitions with valid elapsed-time deltas (from 5,06
 
 On short turns (<500 output tokens), a cache miss adds **+3.0 s** to median latency (10.0 s vs. 7.0 s). Long serial tool phases push inter-turn gaps past 60 s, compounding into higher next-turn prefill latency.
 
+#### Follow-Up Audit: Prompt Cache Prefix Alignment & Parallel Image + Text Behavior (628 Sessions)
+
+To verify whether MCP tool declarations, `SessionStart` snapshots, or parallel multimodal (`read_file(image)` + text tools) turns cause KV-cache misalignment, we audited **628 sanitized local sessions** (**27,423 continuous same-model non-compacted turns** with `gap <= 60 s` and prior context `>= 10k`). Here **Prefix Alignment** is `sum(cache_read_tokens) / sum(prev_total_ctx)` (isolating true prefix reuse from newly added turn tokens):
+
+| Scenario (`gap <= 60 s`, non-compacted) | Turns (`n`) | Prefix Align | Cache Hit | `>=95%` Aligned | Partial Break (`<90%`) | Zero-Cache Miss | Resp. P50 / P90 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| With `agy-fast` (all continuous) | 7,247 | **99.1%** | 96.8% | 95.7% | **0.4%** | **0.5%** | 14.0 s / 65.0 s |
+| Without `agy-fast` (all continuous) | 20,176 | **97.9%** | 95.2% | 73.8% | **5.1%** | **1.1%** | 10.0 s / 34.0 s |
+| With `agy-fast` · Parallel image + text | 74 | **100.0%** | 91.1% | **100.0%** | **0.0%** | **0.0%** | 17.0 s / 125.0 s |
+| Without `agy-fast` · Parallel image + text | 190 | **97.6%** | 93.9% | 96.3% | 0.5% | 2.1% | 23.0 s / 64.0 s |
+| Pure text (`<150k` / `>=150k`) | 10,746 / 10,218 | 97.2% / 98.9% | 90.9% / 97.3% | — | 8.9% / 0.2% | 0.8% / 0.7% | 8.0 s / 13.0 s *(P50)* |
+| Solo image entry (`<150k` / `>=150k`) | 323 / 50 | 99.8% / 96.4% | 89.7% / 91.3% | 98.1% / 98.0% | 0.6% / 0.0% | 0.0% / 2.0% | 9.0 s / 19.0 s *(P50)* |
+| Parallel image + text entry (`<150k` / `>=150k`) | 153 / 111 | 96.2% / 98.5% | 85.7% / 96.4% | 96.1% / 99.1% | 0.7% / 0.0% | 2.0% / 0.9% | 19.0 s / 26.0 s *(P50)* |
+| Next turn `T+1` after image (`<150k` / `>=150k`) | 157 / 99 | 96.2% / 98.2% | 90.4% / 96.9% | 70.7% / 99.0% *(>=98%)* | 4.5% / 0.0% | 1.3% / 1.0% | 18.0 s / 22.0 s *(P50)* |
+
+- **Deterministic intra-session alignment:** `agy-fast` registers its 5 tools in fixed order with zero dynamic fields, and `SessionStart` injects strictly once at `step_index: 1` (after `USER_INPUT`), achieving **99.1%** overall prefix alignment (**100.0%** on parallel image + text turns).
+- **Real backend multimodal tail & TTL compounding:** Parallel image + text entry doubles median turn time (`19–26 s`, `P90 74–125 s`), `T+1` occasionally drops a `2,048`-token KV quantization block (`4.5%` partial `<90%` breaks at `<150k`), and across *all* inter-turn gaps at `>=150k` context, post-image turns experience nearly **2×** the zero-cache miss rate of pure text (`6.0%` across `4,189` turns vs. `3.2%` across `12,233` turns), including multi-turn sustained `0`-cache collapse in bulk `>180k` media sessions. This data directly grounds Rule 3's tiered threshold (`<150k` allows 1–2 direct UI screenshots; `>150k` or bulk media delegates to text-only subagents, with `/compact` recommended before long coding).
+
 ---
 
 ## 4. Policy Boundaries and `agy-fast` Architecture
@@ -151,12 +169,12 @@ On short turns (<500 output tokens), a cache miss adds **+3.0 s** to median late
 
 | Finding | `agy-fast` Solution | Implementation Summary |
 | :--- | :--- | :--- |
-| Finding 4: 46.3% of shell calls are read-only searches and git checks | **`batch_search` (MCP tool 1)** | Runs up to 20 mixed `text`, `regex`, `glob`, and read-only `git` queries concurrently in one call. Uses `rg` (2.1 ms cold start) with automatic pure-Node.js fallback, strict read-only git allowlist/flag validation, and total output budgets. |
-| Findings 2, 3, 4: 52.5% of `edit_file` calls are same-file splits; edit and verify take separate turns | **`apply_edits` (MCP tool 2)** | Applies multiple non-contiguous edits across multiple files atomically (validates every file and edit in memory before touching disk; preserves CRLF, file permissions, and symlinks; supports line-range narrowing and optional inline `verify` command). |
-| Finding 5: `read_file` accounts for 81.9% of returned context bytes | **`read_slices` (MCP tool 3)** | Extracts multi-language symbol outlines (with line spans) and batch-reads exact line ranges across multiple files in one call under a strict character budget. Keeps built-in `read_file` for 1–4 small files (<300 lines) where the local allowlist is already ~7 ms. |
-| Findings 2, 4, 6: Sequential check commands and verbose pass logs | **`run_checks` (MCP tool 4)** | Executes multiple build/typecheck/lint/test commands concurrently with bounded concurrency, timeouts, ANSI stripping, 1-line pass summaries, and filtered error extraction on failure. |
+| Finding 4: 46.3% of shell calls are read-only searches and git checks | **`batch_search` (MCP tool 1)** | Runs up to 20 mixed `text`, `regex`, `glob`, `fuzzy`, and read-only `git` queries concurrently in one call. Uses `rg` (2.1 ms cold start) with automatic pure-Node.js fallback, strict read-only git allowlist/flag validation, and a hard `<=8.8 KB` UTF-8 inline cap. |
+| Findings 2, 3, 4: 52.5% of `edit_file` calls are same-file splits; edit and verify take separate turns | **`apply_edits` (MCP tool 2)** | Applies multiple non-contiguous edits across up to 50 files atomically (or per-file atomic via `bestEffort: true` with closest-line/drifted-line recovery hints; preserves CRLF, file permissions, and symlinks; supports line-range narrowing and optional inline `verify` command). |
+| Finding 5: `read_file` accounts for 81.9% of returned context bytes | **`quick_outline` & `read_slices` (MCP tools 3 & 4)** | Extracts multi-language symbol outlines across 15 formats (TS/JS, HTML/Vue/Svelte, CSS/SCSS/Less, Python, Godot GDScript, Go, Rust, C/C++/Java/Kotlin/C#/Swift, Shell, Markdown, JSON/YAML) for up to 40 files per call (`quick_outline` uses a flat `paths` array; `read_slices` also piggybacks tiny targeted slices under `<=8.8 KB`). Keeps parallel built-in `read_file` for `1–2` files (`<=800` lines) and known line ranges where the local allowlist is already ~7 ms (`46 KB/call`). |
+| Findings 2, 4, 6: Sequential check commands and verbose pass logs | **`run_checks` (MCP tool 5)** | Executes up to 12 independent build/typecheck/lint/test commands concurrently with bounded concurrency, shared timeout budgets, ANSI stripping, Windows wrapper unwrapping, 1-line pass summaries in `compact` mode, and Head-Tail error folding on failure. |
 | Finding 4: 49.2 s average cold-start exploration in turns 1–3 | **`SessionStart` snapshot hook** | Runs once at session start (~35–50 ms) to inject a <=1.5 KB repository snapshot (git branch, uncommitted changes, last 3 commits, 2-level layout, detected project scripts). Positioned at session start so prompt caching reuses it on every turn. Zero per-tool hooks (`PreToolUse`/`PostToolUse`). |
-| Findings 1, 4: Excess turns and lazy-loaded MCP schema-read overhead | **4 combined tools + inline schemas in `rules/AGENTS.md`** | Limits MCP registration to 4 compact tools (`agy-fast_fast`) and inlines their concise parameter signatures in `rules/AGENTS.md` (~2.2 KB) so the agent invokes `call_mcp_tool` directly without spending a turn reading `<tool>.json` files. |
+| Findings 1, 4: Excess turns and lazy-loaded MCP schema-read overhead | **5 compact tools + eager loading + inline schemas in `rules/AGENTS.md`** | Exposes 5 compact composite tools (`<=1280 B` per-tool schema under `agy-fast_fast` with `"eager": true` for zero-lookup direct calls on eager hosts) and inlines quick schemas in `rules/AGENTS.md` (`~6.2 KB`) so lazy hosts also skip spending a turn reading `<tool>.json` files. |
 
 ### 4.3 Runtime and Distribution Design
 
@@ -188,6 +206,7 @@ Relative to the 55-session single-agent baseline (mean 39.4 turns / 79.2 tool ca
 node dist/benchmark.mjs analyze /path/to/transcripts
 node dist/benchmark.mjs analyze --local
 node dist/benchmark.mjs analyze --local --recent 10
+node dist/benchmark.mjs analyze --local --since 2026-11-19T12:51:00+08:00 --split-usage
 
 # Compare before vs. after transcripts on the same benchmark tasks
 node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./after/transcript.jsonl
