@@ -8,6 +8,99 @@ import { sliceSafeChars, sliceUtf8Bytes, truncateWithByteNotice } from "./output
 
 export const DEFAULT_SCAN_TIMEOUT_MS = 250;
 
+/**
+ * Per-file rule byte cap enforced silently by Antigravity (`rules.go:736`).
+ * Verified on Antigravity Desktop v2.34-v2.36 and CLI v1.5.x.
+ */
+export const ANTIGRAVITY_RULE_FILE_MAX_BYTES = 24_000;
+
+export interface OversizedRuleFile {
+  relPath: string;
+  bytes: number;
+  truncatedBytes: number;
+}
+
+const WORKSPACE_RULE_FILES = ["AGENTS.md", "GEMINI.md", "CLAUDE.md"] as const;
+const WORKSPACE_RULE_DIRS = [
+  ".agent/rules",
+  ".agents/rules",
+  ".gemini/rules",
+] as const;
+
+export async function detectOversizedWorkspaceRuleFiles(
+  workspaceDir: string,
+  options: { limitBytes?: number; scanTimeoutMs?: number } = {},
+): Promise<OversizedRuleFile[]> {
+  const limitBytes =
+    typeof options.limitBytes === "number" &&
+    Number.isFinite(options.limitBytes) &&
+    options.limitBytes > 0
+      ? Math.trunc(options.limitBytes)
+      : ANTIGRAVITY_RULE_FILE_MAX_BYTES;
+  const scanTimeoutMs =
+    typeof options.scanTimeoutMs === "number" && Number.isFinite(options.scanTimeoutMs)
+      ? Math.max(1, Math.trunc(options.scanTimeoutMs))
+      : DEFAULT_SCAN_TIMEOUT_MS;
+  const deadlineMs = performance.now() + scanTimeoutMs;
+
+  if (await isHomeOrSystemRoot(workspaceDir, deadlineMs)) {
+    return [];
+  }
+
+  const candidateRelPaths: string[] = [...WORKSPACE_RULE_FILES];
+  const dirResults = await Promise.all(
+    WORKSPACE_RULE_DIRS.map(async (relDir) => {
+      const res = await raceWithDeadline(
+        fs.readdir(path.join(workspaceDir, relDir), { withFileTypes: true }),
+        deadlineMs,
+      );
+      if (!res.ok) return [] as string[];
+      return res.value
+        .filter((e) => e.isFile() && /\.md$/i.test(e.name))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 16)
+        .map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
+    }),
+  );
+  for (const list of dirResults) {
+    candidateRelPaths.push(...list);
+  }
+
+  const statResults = await Promise.all(
+    candidateRelPaths.map(async (relPath): Promise<OversizedRuleFile | null> => {
+      if (performance.now() >= deadlineMs) return null;
+      const res = await raceWithDeadline(
+        fs.stat(path.join(workspaceDir, relPath)),
+        deadlineMs,
+      );
+      if (!res.ok || !res.value.isFile() || res.value.size <= limitBytes) {
+        return null;
+      }
+      return {
+        relPath,
+        bytes: res.value.size,
+        truncatedBytes: res.value.size - limitBytes,
+      };
+    }),
+  );
+
+  return statResults
+    .filter((item): item is OversizedRuleFile => item !== null)
+    .sort((a, b) => b.bytes - a.bytes || a.relPath.localeCompare(b.relPath));
+}
+
+export function formatRuleLimitNotice(
+  oversized: OversizedRuleFile[],
+  limitBytes = ANTIGRAVITY_RULE_FILE_MAX_BYTES,
+): string | null {
+  if (oversized.length === 0) return null;
+  const top = oversized[0]!;
+  const sizeKb = (top.bytes / 1024).toFixed(1);
+  const truncKb = (top.truncatedBytes / 1024).toFixed(1);
+  const extra = oversized.length > 1 ? ` (+${oversized.length - 1} more)` : "";
+  return `[agy-fast rule-limit] ${top.relPath} is ${sizeKb}KB (>${limitBytes}B cap on Antigravity Desktop v2.34-v2.36 / CLI v1.5.x; tail ~${truncKb}KB silently truncated${extra} — read tail via read_file if needed & advise splitting).`;
+}
+
 export interface SnapshotOptions {
   maxChars?: number;
   maxBytes?: number;
@@ -468,15 +561,38 @@ async function boundedRealpath(p: string, deadlineMs?: number): Promise<string> 
 export async function isHomeOrSystemRoot(
   workspaceDir: string,
   deadlineMs?: number,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<boolean> {
   const resolved = path.resolve(workspaceDir);
   if (path.parse(resolved).root === resolved) return true;
   if (isSystemUserParentPath(resolved)) return true;
 
+  const isFullAbsPath = (p: string): boolean =>
+    process.platform === "win32"
+      ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p)
+      : path.isAbsolute(p);
+  const driveHome =
+    process.platform === "win32" &&
+    typeof env.HOMEDRIVE === "string" &&
+    typeof env.HOMEPATH === "string" &&
+    env.HOMEDRIVE.trim() &&
+    env.HOMEPATH.trim()
+      ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}`
+      : "";
   const homeCandidates = new Set<string>();
-  for (const cand of [os.homedir(), process.env.HOME, process.env.USERPROFILE]) {
-    if (cand && cand.trim()) {
+  for (const cand of [env.HOME, env.USERPROFILE, driveHome]) {
+    if (typeof cand === "string" && cand.trim() && isFullAbsPath(cand.trim())) {
       homeCandidates.add(path.resolve(cand.trim()));
+    }
+  }
+  if (homeCandidates.size === 0 || env === process.env) {
+    try {
+      const osHome = os.homedir();
+      if (osHome && isFullAbsPath(osHome)) {
+        homeCandidates.add(path.resolve(osHome));
+      }
+    } catch {
+      // No OS home directory available
     }
   }
   const resolvedKey = normalizePathForCompare(resolved);

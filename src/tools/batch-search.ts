@@ -29,6 +29,7 @@ import {
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
+import { reserveSpill } from "../utils/spill.js";
 
 export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git";
 
@@ -2588,53 +2589,143 @@ export async function runBatchSearch(
   const separator = "\n\n";
   const rawSections = executed.map((e) => e.text);
   const joined = rawSections.join(separator);
+  const joinedBytes = Buffer.byteLength(joined, "utf8");
   const sepChars = separator.length * Math.max(0, rawSections.length - 1);
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
+  const rawCharLens = rawSections.map((s) => s.length);
+  const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
 
-  const overChars = joined.length > maxChars;
-  const overBytes = Buffer.byteLength(joined, "utf8") > maxBytes;
+  const broadScanTip =
+    '\n... [tip: for broad scans, use outputMode: "files_with_matches" or "count"]';
+  const broadScanTipBytes = Buffer.byteLength(broadScanTip, "utf8");
+  const overBaseChars = joined.length > maxChars;
+  const overBaseBytes = joinedBytes > maxBytes;
+  const hasBroadContentTruncation = executed.some(
+    (ex) =>
+      Boolean(ex.contentResult) &&
+      ((ex.contentResult!.truncated && ex.contentResult!.totalMatches >= 40) ||
+        ((overBaseChars || overBaseBytes) &&
+          (ex.contentResult!.totalMatches >= 10 ||
+            (ex.contentResult!.totalMatches >= 4 && ex.text.length >= 1200)))),
+  );
 
-  let finalSections = rawSections;
-  if (overChars || overBytes) {
-    const rawCharLens = rawSections.map((s) => s.length);
-    const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
-    const byteBudgets = overBytes
-      ? computeWaterFillBudgets(rawByteLens, Math.max(0, maxBytes - sepBytes))
-      : rawByteLens.map(() => maxBytes);
-    const charBudgets = overChars
-      ? computeWaterFillBudgets(rawCharLens, Math.max(0, maxChars - sepChars))
-      : computeWaterFillBudgets(
-          rawCharLens.map((len, idx) =>
-            rawByteLens[idx]! > byteBudgets[idx]! ? maxChars : len,
-          ),
-          Math.max(0, maxChars - sepChars),
-        );
+  const renderFittedSections = (targetMaxChars: number, targetMaxBytes: number): string => {
+    const overChars = joined.length > targetMaxChars;
+    const overBytes = joinedBytes > targetMaxBytes;
 
-    finalSections = executed.map((ex, idx) => {
-      const charBudget = charBudgets[idx] ?? 0;
-      const byteBudget = byteBudgets[idx] ?? 0;
-      if (
-        !ex.contentResult ||
-        (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget)
-      ) {
-        return ex.text;
-      }
-      const budgeted = formatBudgetedContentSection({
-        header: ex.header,
-        files: ex.contentResult.files,
-        totalMatches: ex.contentResult.totalMatches,
-        maxResultsTruncated: ex.contentResult.truncated,
-        contextLines: ex.contentResult.contextLines,
-        charBudget,
-        byteBudget,
+    let finalSections = rawSections;
+    if (overChars || overBytes) {
+      const byteBudgets = overBytes
+        ? computeWaterFillBudgets(rawByteLens, Math.max(0, targetMaxBytes - sepBytes))
+        : rawByteLens.map(() => targetMaxBytes);
+      const charBudgets = overChars
+        ? computeWaterFillBudgets(rawCharLens, Math.max(0, targetMaxChars - sepChars))
+        : computeWaterFillBudgets(
+            rawCharLens.map((len, idx) =>
+              rawByteLens[idx]! > byteBudgets[idx]! ? targetMaxChars : len,
+            ),
+            Math.max(0, targetMaxChars - sepChars),
+          );
+
+      finalSections = executed.map((ex, idx) => {
+        const charBudget = charBudgets[idx] ?? 0;
+        const byteBudget = byteBudgets[idx] ?? 0;
+        if (
+          !ex.contentResult ||
+          (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget)
+        ) {
+          return ex.text;
+        }
+        const budgeted = formatBudgetedContentSection({
+          header: ex.header,
+          files: ex.contentResult.files,
+          totalMatches: ex.contentResult.totalMatches,
+          maxResultsTruncated: ex.contentResult.truncated,
+          contextLines: ex.contentResult.contextLines,
+          charBudget,
+          byteBudget,
+        });
+        return budgeted ?? ex.text;
       });
-      return budgeted ?? ex.text;
+    }
+
+    // Allocate budget fairly across queries via water-filling within targetMaxChars & UTF-8 byte ceiling
+    return fitSectionsToByteBudget(finalSections, targetMaxChars, targetMaxBytes, separator);
+  };
+
+  const hasInlineFilesModeHint = (text: string): boolean =>
+    text.includes('use outputMode: "files_with_matches"]');
+
+  const renderWithOptionalTip = (
+    targetMaxChars: number,
+    targetMaxBytes: number,
+    allowShrinkForTip: boolean,
+  ): string => {
+    if (!allowShrinkForTip) {
+      if (
+        hasBroadContentTruncation &&
+        !hasInlineFilesModeHint(initialFitted) &&
+        initialFitted.length + broadScanTip.length <= targetMaxChars &&
+        Buffer.byteLength(initialFitted, "utf8") + broadScanTipBytes <= targetMaxBytes
+      ) {
+        return `${initialFitted}${broadScanTip}`;
+      }
+      return initialFitted;
+    }
+    if (
+      hasBroadContentTruncation &&
+      targetMaxChars >= 400 + broadScanTip.length &&
+      targetMaxBytes >= 400 + broadScanTipBytes
+    ) {
+      const fitted = renderFittedSections(
+        targetMaxChars - broadScanTip.length,
+        targetMaxBytes - broadScanTipBytes,
+      );
+      if (
+        !hasInlineFilesModeHint(fitted) &&
+        fitted.length + broadScanTip.length <= targetMaxChars &&
+        Buffer.byteLength(fitted, "utf8") + broadScanTipBytes <= targetMaxBytes
+      ) {
+        return `${fitted}${broadScanTip}`;
+      }
+    }
+    return renderFittedSections(targetMaxChars, targetMaxBytes);
+  };
+
+  const initialFitted = renderFittedSections(maxChars, maxBytes);
+  const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
+
+  if (wasTruncated) {
+    const spillContent = joined.endsWith("\n") ? joined : `${joined}\n`;
+    const reservation = reserveSpill({
+      tool: "batch_search",
+      rawContent: spillContent,
+      totalMaxChars: maxChars,
+      totalMaxBytes: maxBytes,
+      availableBodyChars: Math.max(0, maxChars - sepChars),
+      availableBodyBytes: Math.max(0, maxBytes - sepBytes),
     });
+    if (reservation) {
+      const footer = reservation.commit();
+      if (footer) {
+        const reducedText = renderWithOptionalTip(
+          maxChars - reservation.footerChars,
+          maxBytes - reservation.footerBytes,
+          true,
+        );
+        const withFooter = `${reducedText}${footer}`;
+        if (
+          withFooter.length <= maxChars &&
+          Buffer.byteLength(withFooter, "utf8") <= maxBytes
+        ) {
+          return { text: withFooter, isError: false };
+        }
+      }
+    }
   }
 
-  // Allocate budget fairly across queries via water-filling within maxChars & inline UTF-8 byte ceiling
   return {
-    text: fitSectionsToByteBudget(finalSections, maxChars, maxBytes, separator),
+    text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
     isError: false,
   };
 }

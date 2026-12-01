@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -7,10 +8,12 @@ import {
   buildPowerShellUtf8Command,
   decodeProcessOutput,
   execBinaryAsync,
+  extractExplicitWindowsPowerShellInvocation,
   formatPowerShellCommand,
   needsPowerShellOnWindows,
   parseWindowsCodePage,
   resetWindowsShellCache,
+  resolveExplicitWindowsPowerShellExecPath,
   resolveWindowsPowerShell,
   unwrapTrivialWindowsPowerShellCommand,
   withNonInteractiveGitEnv,
@@ -808,6 +811,31 @@ describe("run_checks", () => {
       assert.match(res.text, /CALL_ONE[\r\n]+CALL_TWO/);
     });
 
+    it("executes explicit powershell -Command scripts directly with -NoProfile and UTF-8 OutputEncoding on Windows", async () => {
+      const res = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "explicit-ps-double-quoted",
+            command:
+              'powershell -Command "Write-Output \'✔ 🚀 中文\'; Get-Item package.json | Select-Object -ExpandProperty Name"',
+          },
+          {
+            name: "explicit-ps-single-quoted-pipe",
+            command:
+              "powershell -Command 'Write-Output \"single-pipe-ok\" | ForEach-Object { $_ }'",
+          },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.match(res.text, /Checks: 2\/2 passed/);
+      assert.match(res.text, /✔ 🚀 中文/);
+      assert.match(res.text, /package\.json/);
+      assert.match(res.text, /single-pipe-ok/);
+      assert.doesNotMatch(res.text, /\uFFFD/);
+      assert.doesNotMatch(res.text, /Set-PSReadLineOption/);
+    });
+
     it("falls back cleanly without crashing when taskkill is unavailable on command timeout", async () => {
       const savedEnv = { ...process.env };
       const savedPath = process.env.PATH;
@@ -981,5 +1009,307 @@ describe("run_checks", () => {
     const missingCmd = await runChecks({ commands: [{ command: "   " }] });
     assert.equal(missingCmd.isError, true);
     assert.match(missingCmd.text, /\nExample: \{"commands":/);
+  });
+
+  it("extracts standalone explicit Windows powershell/pwsh -Command wrappers while preserving outer chains and custom flags", () => {
+    assert.deepEqual(
+      extractExplicitWindowsPowerShellInvocation(
+        'powershell -Command "Get-ChildItem | Select-Object -First 5"',
+      ),
+      {
+        requestedBin: "powershell.exe",
+        script: "Get-ChildItem | Select-Object -First 5",
+      },
+    );
+    assert.deepEqual(
+      extractExplicitWindowsPowerShellInvocation(
+        "pwsh.exe -NoLogo -NoP -c 'git status; npm test'",
+      ),
+      {
+        requestedBin: "pwsh",
+        script: "git status; npm test",
+      },
+    );
+    assert.deepEqual(
+      extractExplicitWindowsPowerShellInvocation("powershell.exe -Command Get-Date"),
+      {
+        requestedBin: "powershell.exe",
+        script: "Get-Date",
+      },
+    );
+
+    const mustReturnNull = [
+      'powershell -Command "git status" && echo done',
+      'powershell -Command "Get-Date" | findstr 2026',
+      'powershell -ExecutionPolicy Bypass -Command "git status"',
+      "powershell -File build.ps1",
+      "powershell -EncodedCommand Z2l0IHN0YXR1cw==",
+      'powershell -WorkingDirectory C:\\repo -Command "git status"',
+      'powershell -Command "echo %USERPROFILE%"',
+      'powershell -Command "node -e \\"console.log(1)\\""',
+      'powershell -Command "rg foo\\\\"',
+      'powershell -Command "echo a\necho b"',
+      'powershell -NoProfile\n-Command "Get-Date"',
+      'powershell\r\n -Command "Get-Date"',
+      "git status --short",
+    ];
+    for (const cmd of mustReturnNull) {
+      assert.equal(
+        extractExplicitWindowsPowerShellInvocation(cmd),
+        null,
+        `Expected null for: ${cmd}`,
+      );
+    }
+  });
+
+  it("deduplicates concurrent legacy powershell.exe path probes and caches null when absent", async () => {
+    resetWindowsShellCache();
+    try {
+      await resolveWindowsPowerShell(async (bin) => bin === "pwsh");
+      let legacyProbes = 0;
+      const mockLegacyProbe = async (bin: "pwsh" | "powershell.exe") => {
+        legacyProbes++;
+        await new Promise((r) => setTimeout(r, 20));
+        return bin === "powershell.exe"
+          ? "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+          : null;
+      };
+      const [first, second] = await Promise.all([
+        resolveExplicitWindowsPowerShellExecPath("powershell.exe", mockLegacyProbe),
+        resolveExplicitWindowsPowerShellExecPath("powershell.exe", mockLegacyProbe),
+      ]);
+      assert.equal(
+        first,
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      );
+      assert.equal(second, first);
+      assert.equal(legacyProbes, 1);
+
+      const cached = await resolveExplicitWindowsPowerShellExecPath(
+        "powershell.exe",
+        mockLegacyProbe,
+      );
+      assert.equal(cached, first);
+      assert.equal(legacyProbes, 1);
+
+      resetWindowsShellCache();
+      await resolveWindowsPowerShell(async (bin) => bin === "pwsh");
+      let absentProbes = 0;
+      const mockAbsentProbe = async () => {
+        absentProbes++;
+        return null;
+      };
+      assert.equal(
+        await resolveExplicitWindowsPowerShellExecPath("powershell.exe", mockAbsentProbe),
+        null,
+      );
+      assert.equal(
+        await resolveExplicitWindowsPowerShellExecPath("powershell.exe", mockAbsentProbe),
+        null,
+      );
+      assert.equal(absentProbes, 1);
+    } finally {
+      resetWindowsShellCache();
+    }
+  });
+
+  it("appends a compact-mode tip when outputMode='full' truncates while passing commands emit stdout", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      const res = await runChecks({
+        outputMode: "full",
+        maxChars: 900,
+        commands: [
+          {
+            name: "verbose-pass",
+            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.log('PASS_LOG_LINE_' + i + '_' + 'x'.repeat(20))"`,
+          },
+          {
+            name: "short-fail",
+            command: `${nodeBin} -e "console.error('REAL_FAILURE_CAUSE'); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(res.text.length <= 900, `Expected <= 900 chars, got ${res.text.length}`);
+      assert.match(res.text, /Tip: omit outputMode \(defaults to "compact"\)/);
+
+      // Passing command emitting only ANSI escape codes (normalized to "(no output)") must NOT trigger fullModeTip
+      const ansiOnlyRes = await runChecks({
+        outputMode: "full",
+        maxChars: 900,
+        commands: [
+          {
+            name: "ansi-only-pass",
+            command: `${nodeBin} -e "process.stdout.write('\\x1b[2K\\r\\x1b[0m')"`,
+          },
+          {
+            name: "verbose-fail",
+            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.error('FAIL_LOG_LINE_' + i + '_' + 'y'.repeat(20)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(ansiOnlyRes.isError, false);
+      assert.doesNotMatch(ansiOnlyRes.text, /Tip: omit outputMode/);
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
+
+  it("extracts compact pass summaries, shrinks all-PASS overflow with spill footer, and enforces <= 8800B multibyte clamp", async () => {
+    const loneSurrogateRe =
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const spillFooterRe =
+      /\n\.\.\. \[Full output saved: (.+?) \([^)]+\); inspect with read_file\(StartLine, EndLine\) or batch_search\]$/;
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-run-checks-"));
+    const cacheDir = path.join(tmpDir, "cache");
+    const prevCacheDir = process.env.AGY_FAST_CACHE_DIR;
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    const prevGeminiHome = process.env.GEMINI_HOME;
+    process.env.AGY_FAST_CACHE_DIR = cacheDir;
+    delete process.env.AGY_FAST_SPILL;
+    delete process.env.GEMINI_HOME;
+    try {
+      // 1. End-to-end node --test + SGR spinner + npm banner in compact mode (non-truncated -> no spill)
+      // Use temp .mjs fixtures so Windows cmd.exe never alters backslash escapes or non-ASCII argv literals.
+      const nodeTestScriptPath = path.join(tmpDir, "node-test-sim.mjs");
+      await fs.writeFile(
+        nodeTestScriptPath,
+        [
+          "process.stdout.write('> my-pkg@1.0.0 test\\n> node --test\\n');",
+          "process.stdout.write('⠋ Running...\\r\\x1B[0m\\x1B[K\\n');",
+          "process.stdout.write('✔ handles 0 errors (1.1ms)\\n');",
+          "process.stdout.write('ℹ tests 48\\nℹ suites 0\\nℹ pass 48\\nℹ fail 0\\nℹ cancelled 0\\nℹ skipped 0\\nℹ todo 0\\nℹ duration_ms 95.4\\n');",
+        ].join("\n"),
+        "utf8",
+      );
+      const passSummaryRes = await runChecks({
+        outputMode: "compact",
+        commands: [{ name: "unit-tests", command: `${nodeBin} ${JSON.stringify(nodeTestScriptPath)}` }],
+      });
+      assert.equal(passSummaryRes.isError, false);
+      assert.match(passSummaryRes.text, /\[PASS \d+ms\] unit-tests.*tests 48 \| pass 48 \| fail 0/);
+      assert.doesNotMatch(passSummaryRes.text, /suites 0|my-pkg@1\.0\.0|Running\.\.\./);
+      assert.doesNotMatch(passSummaryRes.text, /Full output saved:/);
+
+      // 2. All-PASS short-summary overflow: individual summaries fit (< 300 chars), ONLY shrinkPassBlocks shrinks them -> MUST still trigger spill footer
+      const shortPassScriptPath = path.join(tmpDir, "short-pass.mjs");
+      await fs.writeFile(
+        shortPassScriptPath,
+        [
+          "console.log('RAW_PASS_DETAIL_' + process.argv[2]);",
+          "console.log('42 passed in 0.5s');",
+        ].join("\n"),
+        "utf8",
+      );
+      const longArgPad = "arg_".repeat(180);
+      const allPassSpillRes = await runChecks({
+        outputMode: "compact",
+        maxChars: 8000,
+        concurrency: 4,
+        commands: Array.from({ length: 12 }, (_, i) => ({
+          name: `suite-${String(i + 1).padStart(2, "0")}`,
+          command: `${nodeBin} ${JSON.stringify(shortPassScriptPath)} id_${i + 1} ${longArgPad}`,
+        })),
+      });
+      assert.equal(allPassSpillRes.isError, false);
+      assert.ok(allPassSpillRes.text.length <= 8000, `got ${allPassSpillRes.text.length} chars`);
+      assert.ok(
+        Buffer.byteLength(allPassSpillRes.text, "utf8") <= 8_800,
+        `Expected <= 8800B, got ${Buffer.byteLength(allPassSpillRes.text, "utf8")}B`,
+      );
+      assert.doesNotMatch(allPassSpillRes.text, /\[truncated: folded \d+ middle/);
+      for (let i = 1; i <= 12; i++) {
+        assert.match(
+          allPassSpillRes.text,
+          new RegExp(`^- \\[PASS \\d+ms\\] suite-${String(i).padStart(2, "0")}: 42 passed in 0\\.5s$`, "m"),
+        );
+      }
+      const allPassSpillMatch = spillFooterRe.exec(allPassSpillRes.text);
+      assert.ok(
+        allPassSpillMatch,
+        `Expected Full output saved spill footer on all-PASS shrink overflow:\n${allPassSpillRes.text}`,
+      );
+      const allPassSpillContent = await fs.readFile(allPassSpillMatch[1]!, "utf8");
+      assert.match(allPassSpillContent, /RAW_PASS_DETAIL_id_1/);
+      assert.match(allPassSpillContent, /RAW_PASS_DETAIL_id_12/);
+
+      // 3. All-PASS batch exceeding 8800 UTF-8 bytes with CJK/emoji + long commands shrinks cleanly to 1-line summaries + spill footer
+      const cjkPassScriptPath = path.join(tmpDir, "cjk-pass.mjs");
+      await fs.writeFile(
+        cjkPassScriptPath,
+        "console.log('构建校验通过: ' + '中文测试🚀'.repeat(40) + ' passed');\n",
+        "utf8",
+      );
+      const cmdPad = "pad_".repeat(120);
+      const allPassOverflow = await runChecks({
+        outputMode: "compact",
+        maxChars: 8000,
+        concurrency: 4,
+        commands: Array.from({ length: 12 }, (_, i) => ({
+          name: `套件-${String(i + 1).padStart(2, "0")}`,
+          command: `${nodeBin} ${JSON.stringify(cjkPassScriptPath)} ${cmdPad}`,
+        })),
+      });
+      assert.equal(allPassOverflow.isError, false);
+      assert.ok(allPassOverflow.text.length <= 8000);
+      assert.ok(
+        Buffer.byteLength(allPassOverflow.text, "utf8") <= 8_800,
+        `Expected <= 8800B, got ${Buffer.byteLength(allPassOverflow.text, "utf8")}B`,
+      );
+      assert.doesNotMatch(allPassOverflow.text, /\[truncated: folded \d+ middle/);
+      assert.equal(loneSurrogateRe.test(allPassOverflow.text), false);
+      assert.doesNotMatch(allPassOverflow.text, /\uFFFD/);
+      assert.match(allPassOverflow.text, spillFooterRe);
+      for (let i = 1; i <= 12; i++) {
+        assert.match(
+          allPassOverflow.text,
+          new RegExp(`^- \\[PASS \\d+ms\\] 套件-${String(i).padStart(2, "0")}`, "m"),
+        );
+      }
+
+      // 4. Adversarial failure with dense 4-byte emoji tail respects hard <= 8800B UTF-8 clamp AND preserves spill footer
+      const emojiFailScriptPath = path.join(tmpDir, "emoji-fail.mjs");
+      await fs.writeFile(
+        emojiFailScriptPath,
+        [
+          "for (let i = 0; i < 60; i++) console.log('ascii neutral log ' + i + ' ' + 'a'.repeat(40));",
+          "console.error('Error: ' + '🚀'.repeat(4000) + ' TAIL_END');",
+          "process.exitCode = 1;",
+        ].join("\n"),
+        "utf8",
+      );
+      const emojiFailRes = await runChecks({
+        outputMode: "compact",
+        maxChars: 8000,
+        commands: [{ name: "emoji-fail", command: `${nodeBin} ${JSON.stringify(emojiFailScriptPath)}` }],
+      });
+      assert.equal(emojiFailRes.isError, false);
+      assert.ok(emojiFailRes.text.length <= 8000);
+      assert.ok(
+        Buffer.byteLength(emojiFailRes.text, "utf8") <= 8_800,
+        `Expected <= 8800B, got ${Buffer.byteLength(emojiFailRes.text, "utf8")}B`,
+      );
+      assert.equal(loneSurrogateRe.test(emojiFailRes.text), false);
+      assert.doesNotMatch(emojiFailRes.text, /\uFFFD/);
+      const emojiSpillMatch = spillFooterRe.exec(emojiFailRes.text);
+      assert.ok(
+        emojiSpillMatch,
+        `Expected Full output saved spill footer on dense emoji failure:\n${emojiFailRes.text.slice(-300)}`,
+      );
+      const emojiSpillContent = await fs.readFile(emojiSpillMatch[1]!, "utf8");
+      assert.match(emojiSpillContent, /TAIL_END/);
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.AGY_FAST_CACHE_DIR;
+      else process.env.AGY_FAST_CACHE_DIR = prevCacheDir;
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+      if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+      else process.env.GEMINI_HOME = prevGeminiHome;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

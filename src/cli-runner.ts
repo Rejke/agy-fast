@@ -1,3 +1,4 @@
+import { promises as fs } from "node:fs";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
 import {
   runBatchSearch,
@@ -11,6 +12,7 @@ import {
   type ReadSlicesInput,
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
+import { detectUtf16Bom, resolvePath } from "./utils/fs-utils.js";
 
 export type CliCanonicalTool =
   | "batch_search"
@@ -58,18 +60,19 @@ export function formatCliUsage(): string {
     "",
     "Commands (aliases):",
     "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
-    "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>]",
+    "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
-    "                          [--pattern <p>] [--type text|regex|glob|fuzzy|git]",
+    "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..5>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+    "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>]",
-    "  edit    | apply_edits   [--best-effort] [--dry-run] [--verify <cmd>] (JSON via --json or stdin)",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
+    "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
     "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
     "  --cwd <dir>             Override working directory (defaults to shell CWD)",
     "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)",
@@ -263,14 +266,18 @@ const VALUE_LONG_FLAGS = new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--file",
+  "--from-file",
   "--text",
   "--regex",
   "--glob",
   "--fuzzy",
   "--git",
   "--pattern",
+  "--query",
   "--type",
   "--path",
+  "--paths",
   "--file-type",
   "--glob-filter",
   "--output-mode",
@@ -285,11 +292,62 @@ const VALUE_LONG_FLAGS = new Set([
   "--max-verify-chars",
 ]);
 
+const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string>>> = {
+  batch_search: {
+    "--queries":
+      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags or UTF-8 JSON (--from-file / --json / --stdin).",
+  },
+  read_slices: {
+    "--lineranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--line-ranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--slices": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--range": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--ranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--outlines": "Use --outline <file> (repeatable) instead of --outlines.",
+  },
+  quick_outline: {
+    "--paths": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "--path": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "-p": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "--files": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+  },
+  apply_edits: {
+    "--edits": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--hunks": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--path": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--target": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+  },
+  run_checks: {
+    "--commands": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+    "--cmd": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+    "--cmds": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+  },
+};
+
+function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
+  const eqIdx = flag.startsWith("--") ? flag.indexOf("=") : -1;
+  const normalized = (eqIdx > 2 ? flag.slice(0, eqIdx) : flag).toLowerCase();
+  const hint = MISUSED_FLAG_HINTS[tool]?.[normalized];
+  return hint ? ` ${hint}` : "";
+}
+
+const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
+  batch_search:
+    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
+  quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
+  read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
+  apply_edits:
+    "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
+  run_checks:
+    "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin",
+};
+
 interface ParsedCliOptions {
   showHelp: boolean;
   cwd?: string;
   maxChars?: number;
   jsonRaw?: string;
+  inputFile?: string;
   explicitStdin: boolean;
   positionals: string[];
   // search flags
@@ -306,6 +364,7 @@ interface ParsedCliOptions {
   // edit flags
   bestEffort?: boolean;
   dryRun?: boolean;
+  diff?: boolean;
   verify?: string;
   verifyTimeoutSec?: number;
   maxVerifyChars?: number;
@@ -388,7 +447,21 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       continue;
     }
     if (arg === "--json") {
+      if (opts.jsonRaw !== undefined) {
+        throw new Error("Cannot pass '--json' more than once.");
+      }
       opts.jsonRaw = consumeValue();
+      continue;
+    }
+    if (arg === "--file" || arg === "--from-file") {
+      if (opts.inputFile !== undefined) {
+        throw new Error("Cannot pass '--file'/'--from-file' more than once.");
+      }
+      const val = consumeValue();
+      if (!val.trim()) {
+        throw new Error(`Missing file path after ${arg}`);
+      }
+      opts.inputFile = val;
       continue;
     }
     if (arg === "--stdin") {
@@ -427,12 +500,12 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pendingType = rawType as SearchQuery["type"];
         continue;
       }
-      if (arg === "--pattern") {
+      if (arg === "--pattern" || arg === "--query" || arg === "-q") {
         const explicit = pendingType !== undefined;
         pushScopedQuery({ type: pendingType ?? "text", pattern: consumeValue() }, explicit);
         continue;
       }
-      if (arg === "--path" || arg === "-p") {
+      if (arg === "--path" || arg === "--paths" || arg === "-p") {
         pendingMods.path = consumeValue();
         continue;
       }
@@ -515,6 +588,10 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         opts.dryRun = true;
         continue;
       }
+      if (arg === "--diff") {
+        opts.diff = true;
+        continue;
+      }
       if (arg === "--verify") {
         opts.verify = consumeValue();
         continue;
@@ -530,7 +607,9 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
     }
 
     if (arg.startsWith("-")) {
-      throw new Error(`Unknown option '${rawArg}' for '${tool}'. Run with '--cli --help' for usage.`);
+      throw new Error(
+        `Unknown option '${rawArg}' for '${tool}'.${getMisusedFlagHint(tool, arg)} Valid flags: ${VALID_FLAGS_HINT[tool]}. Run with '--cli --help' for usage.`,
+      );
     }
     if (tool === "batch_search") {
       const explicit = pendingType !== undefined;
@@ -585,14 +664,105 @@ export async function runAgyFastCli(
   const hasShorthandArgs =
     opts.positionals.length > 0 ||
     opts.searchQueries.length > 0 ||
-    opts.outlineFiles.length > 0;
+    opts.outlineFiles.length > 0 ||
+    opts.trailingSearchType !== undefined ||
+    Object.keys(opts.trailingSearchMods).length > 0;
 
   let jsonInput: Record<string, unknown> | null = null;
   try {
+    const explicitJsonSources = [
+      opts.jsonRaw !== undefined,
+      opts.inputFile !== undefined,
+      opts.explicitStdin,
+    ].filter(Boolean).length;
+    if (explicitJsonSources > 1) {
+      throw new Error("Cannot combine '--json', '--file'/'--from-file', and '--stdin'.");
+    }
+    if (explicitJsonSources > 0 && hasShorthandArgs) {
+      throw new Error(
+        "Cannot combine JSON input ('--json'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline flags.",
+      );
+    }
     if (opts.jsonRaw !== undefined) {
-      jsonInput = parseJsonPayload(opts.jsonRaw, tool);
+      jsonInput = parseJsonPayload(opts.jsonRaw.replace(/^\uFEFF/, ""), tool);
+    } else if (opts.inputFile !== undefined) {
+      const trimmedInputFile = opts.inputFile.trim();
+      const fileBaseDir = opts.cwd?.trim()
+        ? resolvePath(opts.cwd.trim(), defaultCwd)
+        : defaultCwd;
+      let resolvedFile = resolvePath(trimmedInputFile, fileBaseDir);
+      const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
+      if (fallbackFile !== resolvedFile) {
+        try {
+          await fs.access(resolvedFile);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT") {
+            try {
+              await fs.access(fallbackFile);
+              resolvedFile = fallbackFile;
+            } catch {
+              // Keep primary resolvedFile so error path reflects requested --cwd base
+            }
+          }
+        }
+      }
+      const preStat = await fs.stat(resolvedFile);
+      if (!preStat.isFile()) {
+        throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
+      }
+      if (preStat.size > MAX_CLI_STDIN_BYTES) {
+        throw new Error(`--file payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+      }
+      let fh: fs.FileHandle;
+      try {
+        fh = await fs.open(resolvedFile, "r");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EISDIR") {
+          throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
+        }
+        throw err;
+      }
+      let rawBuf: Buffer;
+      try {
+        const st = await fh.stat();
+        if (!st.isFile()) {
+          throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
+        }
+        if (st.size > MAX_CLI_STDIN_BYTES) {
+          throw new Error(`--file payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const chunkBuf = Buffer.allocUnsafe(65_536);
+        while (true) {
+          const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, null);
+          if (bytesRead === 0) break;
+          total += bytesRead;
+          if (total > MAX_CLI_STDIN_BYTES) {
+            throw new Error(`--file payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+          }
+          chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+        }
+        rawBuf = Buffer.concat(chunks, total);
+      } finally {
+        await fh.close();
+      }
+      const utf16 = detectUtf16Bom(rawBuf);
+      if (utf16) {
+        throw new Error(
+          `--file payload is encoded as ${utf16}; save as UTF-8 (e.g. Set-Content -Encoding utf8 in PowerShell): ${opts.inputFile}`,
+        );
+      }
+      const fileText = rawBuf.toString("utf8").replace(/^\uFEFF/, "").trim();
+      if (!fileText) {
+        throw new Error(`--file payload is empty: ${opts.inputFile}`);
+      }
+      jsonInput = parseJsonPayload(fileText, tool);
     } else if (opts.explicitStdin || !hasShorthandArgs) {
-      const stdinText = (await readStdinText(stdin, opts.explicitStdin)).trim();
+      const stdinText = (await readStdinText(stdin, opts.explicitStdin))
+        .replace(/^\uFEFF/, "")
+        .trim();
       if (stdinText) {
         jsonInput = parseJsonPayload(stdinText, tool);
       }
@@ -603,7 +773,12 @@ export async function runAgyFastCli(
   }
 
   let result: { text: string; isError: boolean };
-  const effectiveCwd = opts.cwd ?? (typeof jsonInput?.cwd === "string" ? jsonInput.cwd : defaultCwd);
+  const jsonCwd =
+    typeof jsonInput?.cwd === "string" && jsonInput.cwd.trim().length > 0
+      ? jsonInput.cwd.trim()
+      : undefined;
+  const rawCwd = opts.cwd?.trim() || jsonCwd;
+  const effectiveCwd = rawCwd ? resolvePath(rawCwd, defaultCwd) : defaultCwd;
 
   if (tool === "batch_search") {
     let payload: BatchSearchInput;
@@ -626,7 +801,7 @@ export async function runAgyFastCli(
       ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
       if (queries.length === 0) {
         stderr.write(
-          "Error: 'search' requires at least one query (--text/--regex/--glob/--fuzzy/--git/--pattern, --json, or JSON on stdin).\n",
+          "Error: 'search' requires at least one query (--text/--regex/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",
         );
         return 1;
       }
@@ -685,7 +860,7 @@ export async function runAgyFastCli(
   } else if (tool === "apply_edits") {
     if (!jsonInput) {
       stderr.write(
-        "Error: 'edit' requires JSON input via --json or stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
+        "Error: 'edit' requires JSON input via --from-file <edits.json>, --json '<json>', or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
       );
       return 1;
     }
@@ -699,6 +874,7 @@ export async function runAgyFastCli(
       cwd: effectiveCwd,
       ...(opts.bestEffort !== undefined ? { bestEffort: opts.bestEffort } : {}),
       ...(opts.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+      ...(opts.diff !== undefined ? { diff: opts.diff } : {}),
       ...(opts.verify !== undefined ? { verify: opts.verify } : {}),
       ...(opts.verifyTimeoutSec !== undefined
         ? { verifyTimeoutSec: opts.verifyTimeoutSec }

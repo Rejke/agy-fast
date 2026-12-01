@@ -18,6 +18,23 @@ var BLOCKING_TOOLS = /* @__PURE__ */ new Set([
   "manage_subagents",
   "wait_for_subagents"
 ]);
+var UI_PROGRESS_TOOLS = /* @__PURE__ */ new Set(["update_focus", "update_steps"]);
+var NETWORK_DISCONNECT_ERROR_RE = /broken pipe|stream (?:was )?interrupted|tls handshake timeout|oauth2\.googleapis\.com\/token[^\n]*eof|stream reading error|connection reset by peer|\beconnreset\b|context deadline exceeded|i\/o timeout|socket hang up|use of closed network connection|\b(?:http2|http\/2)[^\n]*(?:goaway|rst_stream)|(?:stream|connection|http|api|network|request|response|transport|proxy|tls|read|write|client|server)[^\n]*(?:unexpected eof|:\s*eof\b)/i;
+function serializeErrorField(value) {
+  if (typeof value === "string") return value;
+  if (value === void 0 || value === null) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function hasNetworkDisconnectError(error, content) {
+  const errStr = serializeErrorField(error).trim();
+  const hasMeaningfulError = errStr.length > 0 && errStr !== "{}" && errStr !== "[]";
+  const target = hasMeaningfulError ? errStr : serializeErrorField(content);
+  return target.length > 0 && NETWORK_DISCONNECT_ERROR_RE.test(target);
+}
 var PLAN_MODE_TOOLS = /* @__PURE__ */ new Set(["enter_plan_mode", "exit_plan_mode"]);
 var PLAN_MODE_NOTICE_RE = /\[plan review(?: due)?\]|Plan mode is (?:on|off):/i;
 var READONLY_SIMPLE_CMDS = /* @__PURE__ */ new Set([
@@ -637,7 +654,7 @@ function parseTranscriptJsonlLine(rawLine) {
   if (!trimmed) return { kind: "empty" };
   try {
     const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object") {
+    if (isPlainRecord(parsed)) {
       return { kind: "step", step: parsed };
     }
     return { kind: "malformed" };
@@ -670,7 +687,6 @@ async function parseTranscriptJsonlFileDetailed(filePath) {
   }
   return { steps, malformedLines };
 }
-var AGY_FAST_CLI_SEGMENT_RE = /^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:"[^"]*[/\\]?node(?:\.exe)?"|'[^']*[/\\]?node(?:\.exe)?'|(?:[^\s"']*[/\\])?node(?:\.exe)?)\s+)(?:--\S+\s+)*(?:"[^"]*[/\\]?mcp-server\.mjs"|'[^']*[/\\]?mcp-server\.mjs'|(?:[^\s"']*[/\\])?mcp-server\.mjs)\s+--cli\s+(search|batch_search|outline|quick_outline|slice|slices|read_slices|edit|apply_edits|check|checks|run_checks)(?=\s|$)/i;
 var AGY_FAST_CLI_ALIAS_MAP = {
   search: "batch_search",
   batch_search: "batch_search",
@@ -720,16 +736,165 @@ function splitUnquotedShellSegments(cmd) {
   out.push(cmd.slice(start));
   return out;
 }
-function extractAgyFastCliToolName(cmd) {
+function tokenizeCliSegment(seg) {
+  const tokens = [];
+  let i = 0;
+  const len = seg.length;
+  while (i < len) {
+    while (i < len && (seg[i] === " " || seg[i] === "	" || seg[i] === "\r" || seg[i] === "\n")) {
+      i++;
+    }
+    if (i >= len) break;
+    const startsQuoted = seg[i] === "'" || seg[i] === '"';
+    let value = "";
+    while (i < len) {
+      const ch = seg[i];
+      if (ch === " " || ch === "	" || ch === "\r" || ch === "\n") break;
+      if (ch === "'") {
+        i++;
+        while (i < len && seg[i] !== "'") {
+          value += seg[i];
+          i++;
+        }
+        if (i < len && seg[i] === "'") i++;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        while (i < len && seg[i] !== '"') {
+          if (seg[i] === "\\" && i + 1 < len && (seg[i + 1] === '"' || seg[i + 1] === "\\")) {
+            value += seg[i + 1];
+            i += 2;
+            continue;
+          }
+          value += seg[i];
+          i++;
+        }
+        if (i < len && seg[i] === '"') i++;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < len && (seg[i + 1] === " " || seg[i + 1] === "	" || seg[i + 1] === '"' || seg[i + 1] === "'" || seg[i + 1] === "\\")) {
+        value += seg[i + 1];
+        i += 2;
+        continue;
+      }
+      value += ch;
+      i++;
+    }
+    tokens.push({ value, startsQuoted });
+  }
+  return tokens;
+}
+function baseNameAnySep(p) {
+  const lastSlash = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+  return lastSlash >= 0 ? p.slice(lastSlash + 1) : p;
+}
+function stripBinExt(name) {
+  return name.replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
+}
+var BARE_REDIRECT_OP_RE = /^(?:\d*(?:>>?|<<-?|<>|<<<)|&>>?)$/;
+var ANY_REDIRECT_TOKEN_RE = /^(?:\d*[<>]|&>)/;
+var ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+function stripShellRedirections(tokens) {
+  const out = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok.startsQuoted && ANY_REDIRECT_TOKEN_RE.test(tok.value)) {
+      if (BARE_REDIRECT_OP_RE.test(tok.value)) {
+        i += 1;
+      }
+      continue;
+    }
+    out.push(tok.value);
+  }
+  return out;
+}
+function parseAgyFastCliSegment(seg) {
+  if (!seg.includes("--cli")) return null;
+  const tokens = tokenizeCliSegment(seg);
+  if (tokens.length < 3) return null;
+  let idx = 0;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (!t.startsQuoted && ENV_ASSIGN_TOKEN_RE.test(t.value)) {
+      idx++;
+      continue;
+    }
+    if (!t.startsQuoted && t.value === "env") {
+      idx++;
+      while (idx < tokens.length && !tokens[idx].startsQuoted && tokens[idx].value.startsWith("-")) {
+        const flag = tokens[idx].value;
+        if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir") {
+          idx += 2;
+        } else {
+          idx++;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  if (idx >= tokens.length) return null;
+  let binBase = stripBinExt(baseNameAnySep(tokens[idx].value)).toLowerCase();
+  if (binBase === "npx") {
+    idx++;
+    while (idx < tokens.length) {
+      const flag = tokens[idx].value;
+      if (flag === "-p" || flag === "--package") {
+        idx += 2;
+        continue;
+      }
+      if (flag.startsWith("-")) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+    if (idx >= tokens.length) return null;
+    binBase = stripBinExt(baseNameAnySep(tokens[idx].value)).toLowerCase();
+  }
+  let cliFlagIdx = -1;
+  if (binBase === "node") {
+    idx++;
+    while (idx < tokens.length && tokens[idx].value.startsWith("--")) {
+      idx++;
+    }
+    if (idx >= tokens.length) return null;
+    const scriptBase = baseNameAnySep(tokens[idx].value).toLowerCase();
+    if (scriptBase === "mcp-server.mjs") {
+      cliFlagIdx = idx + 1;
+    } else if (scriptBase === "install.mjs" && tokens[idx + 1]?.value === "mcp") {
+      cliFlagIdx = idx + 2;
+    } else {
+      return null;
+    }
+  } else if (binBase === "agy-fast-mcp") {
+    cliFlagIdx = idx + 1;
+  } else if (binBase === "agy-fast" && tokens[idx + 1]?.value === "mcp") {
+    cliFlagIdx = idx + 2;
+  } else {
+    return null;
+  }
+  if (tokens[cliFlagIdx]?.value !== "--cli") return null;
+  const subcmd = tokens[cliFlagIdx + 1]?.value;
+  if (!subcmd) return null;
+  const canonical = AGY_FAST_CLI_ALIAS_MAP[subcmd.toLowerCase()];
+  if (!canonical) return null;
+  return {
+    tool: canonical,
+    args: stripShellRedirections(tokens.slice(cliFlagIdx + 2))
+  };
+}
+function extractAgyFastCliInvocation(cmd) {
   if (!cmd || !cmd.includes("--cli")) return null;
   for (const seg of splitUnquotedShellSegments(cmd)) {
-    if (!seg.includes("--cli")) continue;
-    const m = AGY_FAST_CLI_SEGMENT_RE.exec(seg);
-    if (m?.[1]) {
-      return AGY_FAST_CLI_ALIAS_MAP[m[1].toLowerCase()] ?? null;
-    }
+    const inv = parseAgyFastCliSegment(seg);
+    if (inv) return inv;
   }
   return null;
+}
+function extractAgyFastCliToolName(cmd) {
+  return extractAgyFastCliInvocation(cmd)?.tool ?? null;
 }
 function extractAgyFastToolName(call) {
   const name = call.name ?? "";
@@ -781,16 +946,482 @@ function extractAgyFastInnerArgs(call) {
   return isPlainRecord(inner) ? inner : null;
 }
 function maybeParseJsonValue(val) {
-  if (typeof val !== "string") return val;
-  const trimmed = val.trim();
-  if (trimmed.startsWith("[") || trimmed.startsWith("{") || trimmed === "true" || trimmed === "false" || trimmed === "null") {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return val;
+  let cur = val;
+  for (let i = 0; i < 2 && typeof cur === "string"; i++) {
+    const trimmed = cur.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{") || trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed === "true" || trimmed === "false" || trimmed === "null") {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed === cur) break;
+        cur = parsed;
+        continue;
+      } catch {
+        return cur;
+      }
+    }
+    break;
+  }
+  return cur;
+}
+function countLineRangeSpecOps(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed) return 0;
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon <= 0) return 1;
+  const rangePart = trimmed.slice(lastColon + 1).trim();
+  if (!/^L?\d+/i.test(rangePart)) return 1;
+  const parts = rangePart.split(",").filter((p) => p.trim().length > 0);
+  return Math.max(1, parts.length);
+}
+function countApplyEditsOps(inner, cliVerify) {
+  const eds = maybeParseJsonValue(inner.edits);
+  let editOps = 0;
+  if (Array.isArray(eds)) {
+    for (const item of eds) {
+      if (!isPlainRecord(item)) return 1;
+      const hunks = maybeParseJsonValue(item.hunks);
+      editOps += Array.isArray(hunks) && hunks.length > 0 ? hunks.length : 1;
     }
   }
-  return val;
+  if (editOps === 0) return 1;
+  const dryRun = maybeParseJsonValue(inner.dryRun) === true;
+  const rawVerify = cliVerify !== void 0 ? cliVerify : maybeParseJsonValue(inner.verify);
+  const verifyStr = typeof rawVerify === "string" ? unwrapJsonString(rawVerify).trim() : "";
+  return editOps + (!dryRun && verifyStr.length > 0 ? 1 : 0);
+}
+function countReadSlicesOps(inner) {
+  let ops = 0;
+  const outlines = maybeParseJsonValue(inner.outlines);
+  if (Array.isArray(outlines)) {
+    for (const item of outlines) {
+      if (typeof item === "string" && item.trim().length > 0) ops += 1;
+    }
+  } else if (typeof outlines === "string" && outlines.trim().length > 0) {
+    ops += 1;
+  }
+  const slices = maybeParseJsonValue(inner.slices);
+  if (Array.isArray(slices)) {
+    for (const item of slices) {
+      if (typeof item === "string") {
+        ops += countLineRangeSpecOps(item);
+      } else if (isPlainRecord(item)) {
+        const ranges = maybeParseJsonValue(item.ranges);
+        ops += Array.isArray(ranges) && ranges.length > 0 ? ranges.length : 1;
+      }
+    }
+  }
+  const lineRanges = maybeParseJsonValue(inner.lineRanges);
+  if (Array.isArray(lineRanges)) {
+    for (const item of lineRanges) {
+      if (typeof item === "string") ops += countLineRangeSpecOps(item);
+    }
+  } else if (typeof lineRanges === "string" && lineRanges.trim().length > 0) {
+    ops += countLineRangeSpecOps(lineRanges);
+  }
+  return Math.max(1, ops);
+}
+function countMcpLogicalOps(fastTool, inner, corrupted) {
+  if (corrupted || !inner) return 1;
+  if (fastTool === "batch_search") {
+    const qs = maybeParseJsonValue(inner.queries);
+    return Array.isArray(qs) && qs.length > 0 ? qs.length : 1;
+  }
+  if (fastTool === "apply_edits") {
+    return countApplyEditsOps(inner);
+  }
+  if (fastTool === "quick_outline") {
+    const raw = inner.paths !== void 0 ? inner.paths : inner.outlines !== void 0 ? inner.outlines : inner.files;
+    const paths = maybeParseJsonValue(raw);
+    return Array.isArray(paths) && paths.length > 0 ? paths.length : 1;
+  }
+  if (fastTool === "read_slices") {
+    return countReadSlicesOps(inner);
+  }
+  if (fastTool === "run_checks") {
+    const cmds = maybeParseJsonValue(inner.commands);
+    return Array.isArray(cmds) && cmds.length > 0 ? cmds.length : 1;
+  }
+  return 1;
+}
+function inspectMcpRunChecks(inner, corrupted) {
+  if (!inner) {
+    return { isFullMode: false, isSingleCommand: false, commandCount: null };
+  }
+  const modeVal = maybeParseJsonValue(inner.outputMode);
+  const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
+  const isFullMode = modeStr === "full";
+  if (corrupted) {
+    return { isFullMode, isSingleCommand: false, commandCount: null };
+  }
+  const cmds = maybeParseJsonValue(inner.commands);
+  if (Array.isArray(cmds) && cmds.length > 0) {
+    return {
+      isFullMode,
+      isSingleCommand: cmds.length === 1,
+      commandCount: cmds.length
+    };
+  }
+  return { isFullMode, isSingleCommand: false, commandCount: null };
+}
+function splitLongFlag(raw, valueFlags) {
+  if (raw.startsWith("--")) {
+    const eq = raw.indexOf("=");
+    if (eq > 2) {
+      const candidate = raw.slice(0, eq);
+      if (valueFlags.has(candidate)) {
+        return { flag: candidate, inlineVal: raw.slice(eq + 1) };
+      }
+    }
+  }
+  return { flag: raw, inlineVal: void 0 };
+}
+var CLI_CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "--cwd",
+  "--max-chars",
+  "--json",
+  "--file",
+  "--from-file",
+  "--output-mode",
+  "--concurrency",
+  "--timeout"
+]);
+function inspectCliRunChecks(args) {
+  let cliOutputMode;
+  let jsonRaw;
+  let positionalCount = 0;
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i];
+    if (afterDoubleDash) {
+      positionalCount++;
+      continue;
+    }
+    if (raw === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (raw === "-h" || raw === "--help") {
+      return { isFullMode: false, isSingleCommand: false, commandCount: null };
+    }
+    const { flag, inlineVal } = splitLongFlag(raw, CLI_CHECK_VALUE_FLAGS);
+    const takeVal = () => {
+      if (inlineVal !== void 0) return inlineVal;
+      return args[++i];
+    };
+    if (flag === "--full") {
+      cliOutputMode = "full";
+      continue;
+    }
+    if (flag === "--compact") {
+      cliOutputMode = "compact";
+      continue;
+    }
+    if (flag === "--output-mode") {
+      const val = takeVal()?.trim();
+      if (val === "full" || val === "compact") cliOutputMode = val;
+      continue;
+    }
+    if (flag === "--json") {
+      jsonRaw = takeVal();
+      continue;
+    }
+    if (CLI_CHECK_VALUE_FLAGS.has(flag)) {
+      takeVal();
+      continue;
+    }
+    if (flag === "--stdin" || flag.startsWith("-")) {
+      continue;
+    }
+    positionalCount++;
+  }
+  let jsonOutputMode;
+  let jsonCmdCount = null;
+  if (jsonRaw !== void 0) {
+    try {
+      const parsed = JSON.parse(jsonRaw);
+      if (Array.isArray(parsed) && parsed.every((c) => typeof c === "string" || isPlainRecord(c))) {
+        jsonCmdCount = parsed.length;
+      } else if (isPlainRecord(parsed)) {
+        const modeVal = maybeParseJsonValue(parsed.outputMode);
+        const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
+        if (modeStr === "full" || modeStr === "compact") {
+          jsonOutputMode = modeStr;
+        }
+        const cmds = maybeParseJsonValue(parsed.commands);
+        if (Array.isArray(cmds) && cmds.every((c) => typeof c === "string" || isPlainRecord(c))) {
+          jsonCmdCount = cmds.length;
+        }
+      }
+    } catch {
+    }
+  }
+  const effectiveMode = cliOutputMode ?? jsonOutputMode ?? "compact";
+  const commandCount = jsonCmdCount !== null ? jsonCmdCount : positionalCount > 0 ? positionalCount : null;
+  return {
+    isFullMode: effectiveMode === "full",
+    isSingleCommand: commandCount === 1,
+    commandCount
+  };
+}
+var CLI_SEARCH_QUERY_FLAGS = /* @__PURE__ */ new Set([
+  "--text",
+  "-t",
+  "--regex",
+  "-r",
+  "--glob",
+  "-g",
+  "--fuzzy",
+  "-f",
+  "--git",
+  "--pattern",
+  "--query",
+  "-q"
+]);
+var CLI_SEARCH_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  ...CLI_SEARCH_QUERY_FLAGS,
+  "--cwd",
+  "--max-chars",
+  "--json",
+  "--file",
+  "--from-file",
+  "--type",
+  "--path",
+  "--paths",
+  "-p",
+  "--file-type",
+  "--glob-filter",
+  "--output-mode",
+  "--sort-by",
+  "--context",
+  "-C",
+  "--max-results"
+]);
+var CLI_EDIT_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "--cwd",
+  "--max-chars",
+  "--json",
+  "--file",
+  "--from-file",
+  "--verify",
+  "--verify-timeout",
+  "--max-verify-chars"
+]);
+var CLI_SLICE_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "--cwd",
+  "--max-chars",
+  "--json",
+  "--file",
+  "--from-file",
+  "--outline",
+  "-o"
+]);
+var CLI_OUTLINE_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "--cwd",
+  "--max-chars",
+  "--json",
+  "--file",
+  "--from-file"
+]);
+function countCliLogicalOps(inv, runChecksInfo) {
+  const { tool, args } = inv;
+  if (tool === "run_checks") {
+    const info = runChecksInfo ?? inspectCliRunChecks(args);
+    return info.commandCount !== null && info.commandCount > 0 ? info.commandCount : 1;
+  }
+  if (tool === "batch_search") {
+    let queryCount = 0;
+    let jsonRaw;
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i++) {
+      const raw = args[i];
+      if (afterDoubleDash) {
+        queryCount++;
+        continue;
+      }
+      if (raw === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (raw === "-h" || raw === "--help") return 1;
+      const { flag, inlineVal } = splitLongFlag(raw, CLI_SEARCH_VALUE_FLAGS);
+      const consumeVal = () => inlineVal !== void 0 ? inlineVal : args[++i];
+      if (flag === "--json") {
+        jsonRaw = consumeVal();
+        continue;
+      }
+      if (CLI_SEARCH_QUERY_FLAGS.has(flag)) {
+        consumeVal();
+        queryCount++;
+        continue;
+      }
+      if (CLI_SEARCH_VALUE_FLAGS.has(flag)) {
+        consumeVal();
+        continue;
+      }
+      if (flag.startsWith("-")) continue;
+      queryCount++;
+    }
+    if (jsonRaw !== void 0) {
+      try {
+        const parsed = JSON.parse(jsonRaw);
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isPlainRecord)) {
+          return parsed.length;
+        }
+        if (isPlainRecord(parsed)) {
+          const qs = maybeParseJsonValue(parsed.queries);
+          if (Array.isArray(qs) && qs.length > 0 && qs.every(isPlainRecord)) {
+            return qs.length;
+          }
+        }
+      } catch {
+      }
+    }
+    return Math.max(1, queryCount);
+  }
+  if (tool === "quick_outline") {
+    let pathCount = 0;
+    let jsonRaw;
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i++) {
+      const raw = args[i];
+      if (afterDoubleDash) {
+        pathCount++;
+        continue;
+      }
+      if (raw === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (raw === "-h" || raw === "--help") return 1;
+      const { flag, inlineVal } = splitLongFlag(raw, CLI_OUTLINE_VALUE_FLAGS);
+      const consumeVal = () => inlineVal !== void 0 ? inlineVal : args[++i];
+      if (flag === "--json") {
+        jsonRaw = consumeVal();
+        continue;
+      }
+      if (CLI_OUTLINE_VALUE_FLAGS.has(flag)) {
+        consumeVal();
+        continue;
+      }
+      if (flag.startsWith("-")) continue;
+      pathCount++;
+    }
+    if (jsonRaw !== void 0) {
+      try {
+        const parsed = JSON.parse(jsonRaw);
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((p) => typeof p === "string")) {
+          return parsed.length;
+        }
+        if (isPlainRecord(parsed)) {
+          const ps = maybeParseJsonValue(parsed.paths ?? parsed.outlines ?? parsed.files);
+          if (Array.isArray(ps) && ps.length > 0 && ps.every((p) => typeof p === "string")) {
+            return ps.length;
+          }
+        }
+      } catch {
+      }
+    }
+    return Math.max(1, pathCount);
+  }
+  if (tool === "read_slices") {
+    let ops = 0;
+    let jsonRaw;
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i++) {
+      const raw = args[i];
+      if (afterDoubleDash) {
+        ops += countLineRangeSpecOps(raw);
+        continue;
+      }
+      if (raw === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (raw === "-h" || raw === "--help") return 1;
+      const { flag, inlineVal } = splitLongFlag(raw, CLI_SLICE_VALUE_FLAGS);
+      const consumeVal = () => inlineVal !== void 0 ? inlineVal : args[++i];
+      if (flag === "--json") {
+        jsonRaw = consumeVal();
+        continue;
+      }
+      if (flag === "--outline" || flag === "-o") {
+        consumeVal();
+        ops += 1;
+        continue;
+      }
+      if (CLI_SLICE_VALUE_FLAGS.has(flag)) {
+        consumeVal();
+        continue;
+      }
+      if (flag.startsWith("-")) continue;
+      ops += countLineRangeSpecOps(raw);
+    }
+    if (jsonRaw !== void 0) {
+      try {
+        const parsed = JSON.parse(jsonRaw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.every((item) => typeof item === "string") ? countReadSlicesOps({ lineRanges: parsed }) : countReadSlicesOps({ slices: parsed });
+        }
+        if (isPlainRecord(parsed)) {
+          return countReadSlicesOps(parsed);
+        }
+      } catch {
+      }
+    }
+    return Math.max(1, ops);
+  }
+  if (tool === "apply_edits") {
+    let jsonRaw;
+    let cliVerify;
+    let cliDryRun = false;
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i++) {
+      const raw = args[i];
+      if (afterDoubleDash) continue;
+      if (raw === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (raw === "-h" || raw === "--help") return 1;
+      const { flag, inlineVal } = splitLongFlag(raw, CLI_EDIT_VALUE_FLAGS);
+      const consumeVal = () => inlineVal !== void 0 ? inlineVal : args[++i];
+      if (flag === "--json") {
+        jsonRaw = consumeVal();
+        continue;
+      }
+      if (flag === "--verify") {
+        cliVerify = consumeVal();
+        continue;
+      }
+      if (flag === "--dry-run") {
+        cliDryRun = true;
+        continue;
+      }
+      if (CLI_EDIT_VALUE_FLAGS.has(flag)) {
+        consumeVal();
+      }
+    }
+    if (jsonRaw !== void 0) {
+      try {
+        const parsed = JSON.parse(jsonRaw);
+        if (Array.isArray(parsed)) {
+          return countApplyEditsOps(
+            { edits: parsed, ...cliDryRun ? { dryRun: true } : {} },
+            cliVerify
+          );
+        }
+        if (isPlainRecord(parsed)) {
+          return countApplyEditsOps(
+            { ...parsed, ...cliDryRun ? { dryRun: true } : {} },
+            cliVerify
+          );
+        }
+      } catch {
+      }
+    }
+    return 1 + (!cliDryRun && cliVerify && cliVerify.trim().length > 0 ? 1 : 0);
+  }
+  return 1;
 }
 function getCanonicalToolName(call) {
   const name = call.name ?? "";
@@ -879,15 +1510,24 @@ function hasCorruptedAgyFastArgs(call, fastTool) {
   return false;
 }
 var fullSessionStepsMap = /* @__PURE__ */ new WeakMap();
-function isSwarmWorkerSession(steps) {
+var SUBAGENT_MESSAGE_SENDER_RE = /\[Message\]\s[^\r\n]*\bsender=([^\s\]]+)/;
+function classifySessionKind(steps) {
   const identitySteps = fullSessionStepsMap.get(steps) ?? steps;
   let hasUserRequest = false;
   let hasSwarmWorkerTool = false;
+  let hasSubagentSignal = false;
   for (const step of identitySteps) {
     if (step.type === "USER_INPUT") {
       const text = typeof step.content === "string" ? step.content : "";
-      if (text.includes("<USER_REQUEST>") || text.trim().length > 0) {
+      const hasMedia = Array.isArray(step.media) && step.media.length > 0;
+      if (text.includes("<USER_REQUEST>") || text.trim().length > 0 || hasMedia) {
         hasUserRequest = true;
+      }
+    }
+    if (step.type === "SYSTEM_MESSAGE" && typeof step.content === "string") {
+      const m = SUBAGENT_MESSAGE_SENDER_RE.exec(step.content);
+      if (m?.[1] && !m[1].includes("/task-")) {
+        hasSubagentSignal = true;
       }
     }
     if (step.type === "PLANNER_RESPONSE" && Array.isArray(step.tool_calls)) {
@@ -895,11 +1535,16 @@ function isSwarmWorkerSession(steps) {
         const n = tc.name ?? "";
         if (n === "read_board" || n === "post_message" || n === "swarm_wait") {
           hasSwarmWorkerTool = true;
+        } else if (n === "send_message") {
+          hasSubagentSignal = true;
         }
       }
     }
   }
-  return hasSwarmWorkerTool && !hasUserRequest;
+  if (hasUserRequest) return "main";
+  if (hasSwarmWorkerTool) return "swarm";
+  if (hasSubagentSignal) return "subagent";
+  return "main";
 }
 function sessionUsesAgyFast(steps) {
   for (const step of steps) {
@@ -973,18 +1618,23 @@ function pairToolCallResult(plannerStep, call, callIdx, totalCalls, genericSteps
 }
 function analyzeTranscriptSessions(sessions) {
   let validSessions = 0;
+  let mainSessions = 0;
+  let subagentSessions = 0;
   let sessionsWithAgyFast = 0;
   let sessionsWithSnapshot = 0;
   let llmTurns = 0;
   let toolTurns = 0;
   let singleToolTurns = 0;
   let totalToolCalls = 0;
+  let totalLogicalOps = 0;
+  let agyFastLogicalOps = 0;
   let consecutiveSingleChainsExtraTurns = 0;
   let activeTimeSec = 0;
   let llmTimeSec = 0;
   let streamWaitSec = 0;
   let toolExecTimeSec = 0;
   let totalOutputTokens = 0;
+  let timedOutputTokens = 0;
   let editFileCalls = 0;
   let redundantSameTurnEditFileCalls = 0;
   let runCommandCalls = 0;
@@ -999,6 +1649,8 @@ function analyzeTranscriptSessions(sessions) {
   let agyEagerCalls = 0;
   let agyLazyCalls = 0;
   let agyCliCalls = 0;
+  let runChecksFullModeCalls = 0;
+  let runChecksSingleCommandCalls = 0;
   let mcpSpillCalls = 0;
   let agyTruncatedCalls = 0;
   let agyMaxResultsCappedCalls = 0;
@@ -1015,14 +1667,28 @@ function analyzeTranscriptSessions(sessions) {
   let multiDiffMcpTurns = 0;
   let multiRunCommandTurns = 0;
   let mediaLoadedCount = 0;
+  let userMediaCount = 0;
+  let toolMediaCount = 0;
   let multimodalHighCtxTurns = 0;
+  let multimodalHighCtxUserOnlyTurns = 0;
+  let multimodalHighCtxToolTurns = 0;
   let contextSum = 0;
   let contextCount = 0;
+  const firstTurnContextSamples = [];
   let over150kCount = 0;
+  let over300kCount = 0;
+  let thinkingMeasuredTurns = 0;
+  let emptyThinkingSummaryTurns = 0;
+  let emptySummaryWithHidden200Turns = 0;
+  const estimatedThinkingSamples = [];
+  let soloUiProgressTurns = 0;
   let cacheHitSum = 0;
   let cacheHitCount = 0;
   let turnGapsTotal = 0;
   let turnGapsOver60s = 0;
+  let longSse60sTurns = 0;
+  let longSse120sTurns = 0;
+  let networkErrorCount = 0;
   const cacheMissAttribution = {
     total: 0,
     planModeSwitch: 0,
@@ -1041,8 +1707,12 @@ function analyzeTranscriptSessions(sessions) {
   for (const steps of sessions) {
     if (steps.length === 0) continue;
     let hasPlanner = false;
+    let firstTurnCtxRecorded = false;
+    const sessionKindEarly = classifySessionKind(steps);
     let sessionFastCalls = 0;
     let sessionMediaCount = 0;
+    let sessionUserMediaCount = 0;
+    let sessionToolMediaCount = 0;
     let prevSingleToolName = null;
     let prevPlannerMs = null;
     let prevTurnHadUserInputBetween = false;
@@ -1069,6 +1739,11 @@ function analyzeTranscriptSessions(sessions) {
       const step = steps[i];
       if (Array.isArray(step.media) && step.media.length > 0) {
         sessionMediaCount += step.media.length;
+        if (step.type === "USER_INPUT") {
+          sessionUserMediaCount += step.media.length;
+        } else {
+          sessionToolMediaCount += step.media.length;
+        }
       }
       if (step.type === "USER_INPUT") {
         prevSingleToolName = null;
@@ -1090,6 +1765,9 @@ function analyzeTranscriptSessions(sessions) {
       }
       if (step.type === "ERROR_MESSAGE") {
         betweenCacheError = true;
+        if (hasNetworkDisconnectError(step.error, step.content)) {
+          networkErrorCount += 1;
+        }
         continue;
       }
       if (step.type !== "PLANNER_RESPONSE") continue;
@@ -1106,8 +1784,9 @@ function analyzeTranscriptSessions(sessions) {
       prevTurnHadUserInputBetween = false;
       if (tPlanner !== null) prevPlannerMs = tPlanner;
       const outTok = Number(step.output_tokens ?? 0);
-      if (Number.isFinite(outTok) && outTok > 0) {
-        totalOutputTokens += outTok;
+      const safeOutTok = Number.isFinite(outTok) && outTok > 0 ? outTok : 0;
+      if (safeOutTok > 0) {
+        totalOutputTokens += safeOutTok;
       }
       const inTok = Number(step.input_tokens ?? 0);
       const cacheTok = Number(step.cache_read_tokens ?? 0);
@@ -1116,6 +1795,27 @@ function analyzeTranscriptSessions(sessions) {
       const ctxTok = safeInTok + safeCacheTok;
       const curModel = typeof step.model === "string" && step.model.trim() ? step.model.trim() : null;
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+      if (safeOutTok > 0) {
+        thinkingMeasuredTurns += 1;
+        const hasThinkingSummary = typeof step.thinking === "string" && step.thinking.trim().length > 0;
+        const textLen = typeof step.response === "string" ? step.response.length : typeof step.content === "string" ? step.content.length : 0;
+        const callsLen = calls.length > 0 ? JSON.stringify(calls).length : 0;
+        const estHiddenThinking = Math.max(0, safeOutTok - (textLen + callsLen) / 3.5);
+        estimatedThinkingSamples.push(estHiddenThinking);
+        if (!hasThinkingSummary) {
+          emptyThinkingSummaryTurns += 1;
+          if (estHiddenThinking >= 200) {
+            emptySummaryWithHidden200Turns += 1;
+          }
+        }
+      }
+      if (calls.length > 0 && calls.every((c) => typeof c.name === "string" && UI_PROGRESS_TOOLS.has(c.name))) {
+        soloUiProgressTurns += 1;
+      }
+      if (!firstTurnCtxRecorded && sessionKindEarly === "main" && ctxTok > 0 && (typeof step.step_index !== "number" || step.step_index <= 4)) {
+        firstTurnContextSamples.push(ctxTok);
+        firstTurnCtxRecorded = true;
+      }
       const hasBlockingTool = calls.some(
         (c) => typeof c.name === "string" && BLOCKING_TOOLS.has(c.name)
       );
@@ -1126,8 +1826,14 @@ function analyzeTranscriptSessions(sessions) {
         contextSum += ctxTok;
         contextCount += 1;
         if (ctxTok >= 15e4) over150kCount += 1;
+        if (ctxTok >= 3e5) over300kCount += 1;
         if (sessionMediaCount > 0 && ctxTok >= 18e4) {
           multimodalHighCtxTurns += 1;
+          if (sessionToolMediaCount > 0) {
+            multimodalHighCtxToolTurns += 1;
+          } else if (sessionUserMediaCount > 0) {
+            multimodalHighCtxUserOnlyTurns += 1;
+          }
         }
         if (ctxTok >= 1e4) {
           cacheHitSum += safeCacheTok / ctxTok;
@@ -1186,8 +1892,14 @@ function analyzeTranscriptSessions(sessions) {
         betweenCacheSysMsg = false;
         betweenCachePlanNotice = false;
         betweenCacheError = step.status === "ERROR";
+        if (step.status === "ERROR" && hasNetworkDisconnectError(step.error, step.content)) {
+          networkErrorCount += 1;
+        }
       } else if (step.status === "ERROR") {
         betweenCacheError = true;
+        if (hasNetworkDisconnectError(step.error, step.content)) {
+          networkErrorCount += 1;
+        }
       } else {
         flushMissStreak();
         prevCacheCtxTok = null;
@@ -1226,6 +1938,7 @@ function analyzeTranscriptSessions(sessions) {
           const callArgs = getCallArgs(call);
           if (name === "edit_file") {
             editFileCalls += 1;
+            totalLogicalOps += 1;
             const p = getTargetPath(callArgs);
             if (p) {
               const cnt = (editedFilesThisTurn.get(p) ?? 0) + 1;
@@ -1234,8 +1947,9 @@ function analyzeTranscriptSessions(sessions) {
             }
           } else if (name === "run_command") {
             const cmd = getCommandString(callArgs);
-            const cliFastTool = extractAgyFastCliToolName(cmd);
-            if (cliFastTool && agyFastToolCalls[cliFastTool] !== void 0) {
+            const cliInv = extractAgyFastCliInvocation(cmd);
+            if (cliInv && agyFastToolCalls[cliInv.tool] !== void 0) {
+              const cliFastTool = cliInv.tool;
               agyFastToolCalls[cliFastTool] = (agyFastToolCalls[cliFastTool] ?? 0) + 1;
               agyCliCalls += 1;
               sessionFastCalls += 1;
@@ -1245,9 +1959,18 @@ function analyzeTranscriptSessions(sessions) {
                 (agyToolsThisTurn.get(cliFastTool) ?? 0) + 1
               );
               agyCallsThisTurn.push({ callIdx, call, fastTool: cliFastTool });
+              const rcInfo = cliFastTool === "run_checks" ? inspectCliRunChecks(cliInv.args) : void 0;
+              if (rcInfo) {
+                if (rcInfo.isFullMode) runChecksFullModeCalls += 1;
+                if (rcInfo.isSingleCommand) runChecksSingleCommandCalls += 1;
+              }
+              const cliOps = countCliLogicalOps(cliInv, rcInfo);
+              agyFastLogicalOps += cliOps;
+              totalLogicalOps += cliOps;
             } else {
               runCommandCalls += 1;
               runCmdCallsThisTurn += 1;
+              totalLogicalOps += 1;
               if (isReadonlySearchShell(cmd)) {
                 readonlySearchRunCommandCalls += 1;
               }
@@ -1265,10 +1988,22 @@ function analyzeTranscriptSessions(sessions) {
               mcpCallsThisTurn += 1;
               agyToolsThisTurn.set(fastTool, (agyToolsThisTurn.get(fastTool) ?? 0) + 1);
               agyCallsThisTurn.push({ callIdx, call, fastTool });
-              if (hasCorruptedAgyFastArgs(call, fastTool)) {
+              const corrupted = hasCorruptedAgyFastArgs(call, fastTool);
+              if (corrupted) {
                 agyCorruptedArgCalls += 1;
                 turnCorruptedAgyCalls += 1;
               }
+              const inner = extractAgyFastInnerArgs(call);
+              if (fastTool === "run_checks") {
+                const rcInfo = inspectMcpRunChecks(inner, corrupted);
+                if (rcInfo.isFullMode) runChecksFullModeCalls += 1;
+                if (rcInfo.isSingleCommand) runChecksSingleCommandCalls += 1;
+              }
+              const ops = countMcpLogicalOps(fastTool, inner, corrupted);
+              agyFastLogicalOps += ops;
+              totalLogicalOps += ops;
+            } else {
+              totalLogicalOps += 1;
             }
           }
         }
@@ -1295,10 +2030,15 @@ function analyzeTranscriptSessions(sessions) {
       const genericTimes = [];
       const genericSteps = [];
       let nextPlannerMs = null;
+      let sawErrorBeforeNextPlanner = false;
       for (let j = i + 1; j < steps.length; j++) {
         const nxt = steps[j];
         if (nxt.type === "USER_INPUT") break;
         if (nxt.type === "SYSTEM_MESSAGE" && calls.length === 0) break;
+        if (nxt.type === "ERROR_MESSAGE") {
+          sawErrorBeforeNextPlanner = true;
+          continue;
+        }
         if (nxt.type === "PLANNER_RESPONSE") {
           nextPlannerMs = parseTimeMs(nxt.created_at);
           break;
@@ -1309,7 +2049,11 @@ function analyzeTranscriptSessions(sessions) {
           if (gt !== null) genericTimes.push(gt);
         }
       }
-      if (agyCallsThisTurn.length > 0) {
+      const hasUiProgressCall = calls.some(
+        (c) => typeof c.name === "string" && UI_PROGRESS_TOOLS.has(c.name)
+      );
+      const uiProgressGenerics = /* @__PURE__ */ new Set();
+      if (agyCallsThisTurn.length > 0 || hasUiProgressCall && genericSteps.length > 0) {
         const callIds = /* @__PURE__ */ new Set();
         for (const c of calls) {
           const cid = getToolCallId(c);
@@ -1335,6 +2079,23 @@ function analyzeTranscriptSessions(sessions) {
           }
         }
         const anyGenericHasToolCallId = anyGenericHasExplicitCallId || anyGenericMatchesCallId;
+        if (hasUiProgressCall && genericSteps.length > 0) {
+          for (let callIdx = 0; callIdx < calls.length; callIdx++) {
+            const call = calls[callIdx];
+            if (!UI_PROGRESS_TOOLS.has(call.name ?? "")) continue;
+            const resStep = pairToolCallResult(
+              step,
+              call,
+              callIdx,
+              calls.length,
+              genericSteps,
+              genericById,
+              genericByIndex,
+              anyGenericHasToolCallId
+            );
+            if (resStep) uiProgressGenerics.add(resStep);
+          }
+        }
         for (const { callIdx, call, fastTool } of agyCallsThisTurn) {
           const resStep = pairToolCallResult(
             step,
@@ -1386,18 +2147,34 @@ function analyzeTranscriptSessions(sessions) {
         }
       }
       let turnActiveSec = 0;
+      let turnTimed = false;
       if (tPlanner !== null && !hasBlockingTool) {
         if (genericTimes.length > 0) {
-          let firstGeneric = genericTimes[0];
+          const execGenericTimes = [];
+          for (const gs of genericSteps) {
+            if (uiProgressGenerics.has(gs)) continue;
+            const gt = parseTimeMs(gs.created_at);
+            if (gt !== null) execGenericTimes.push(gt);
+          }
+          const startAnchorTimes = execGenericTimes.length > 0 ? execGenericTimes : genericTimes;
+          let firstGeneric = startAnchorTimes[0];
+          for (let k = 1; k < startAnchorTimes.length; k++) {
+            const gt = startAnchorTimes[k];
+            if (gt < firstGeneric) firstGeneric = gt;
+          }
           let lastGeneric = genericTimes[0];
           for (let k = 1; k < genericTimes.length; k++) {
             const gt = genericTimes[k];
-            if (gt < firstGeneric) firstGeneric = gt;
             if (gt > lastGeneric) lastGeneric = gt;
           }
           const llmSec = Math.max(0, (firstGeneric - tPlanner) / 1e3);
           const spreadSec = Math.max(0, (lastGeneric - firstGeneric) / 1e3);
           const execSec = nextPlannerMs !== null ? Math.max(0, (nextPlannerMs - lastGeneric) / 1e3) : 0;
+          const sseDurSec = Math.max(0, (lastGeneric - tPlanner) / 1e3);
+          if (sseDurSec <= 600) {
+            if (sseDurSec >= 60) longSse60sTurns += 1;
+            if (sseDurSec >= 120) longSse120sTurns += 1;
+          }
           if (llmSec <= 600) {
             llmTimeSec += llmSec;
             activeTimeSec += llmSec;
@@ -1413,14 +2190,23 @@ function analyzeTranscriptSessions(sessions) {
             activeTimeSec += execSec;
             turnActiveSec += execSec;
           }
-        } else if (nextPlannerMs !== null) {
+          if (llmSec <= 600 && spreadSec <= 600) {
+            turnTimed = true;
+          }
+        } else if (nextPlannerMs !== null && !sawErrorBeforeNextPlanner && step.status !== "ERROR" && calls.length === 0 && genericSteps.length === 0) {
           const spanSec = Math.max(0, (nextPlannerMs - tPlanner) / 1e3);
           if (spanSec <= 600) {
+            if (spanSec >= 60) longSse60sTurns += 1;
+            if (spanSec >= 120) longSse120sTurns += 1;
             llmTimeSec += spanSec;
             activeTimeSec += spanSec;
             turnActiveSec += spanSec;
+            turnTimed = true;
           }
         }
+      }
+      if (turnTimed && safeOutTok > 0) {
+        timedOutputTokens += safeOutTok;
       }
       if (turnCorruptedAgyCalls > 0) {
         agyCorruptedArgWastedSec += turnActiveSec;
@@ -1433,21 +2219,49 @@ function analyzeTranscriptSessions(sessions) {
     if (hasPlanner) {
       validSessions += 1;
       mediaLoadedCount += sessionMediaCount;
+      userMediaCount += sessionUserMediaCount;
+      toolMediaCount += sessionToolMediaCount;
       if (sessionFastCalls > 0) sessionsWithAgyFast += 1;
       if (sessionHasStartupSnapshot(steps)) sessionsWithSnapshot += 1;
-      if (isSwarmWorkerSession(steps)) {
+      const sessionKind = classifySessionKind(steps);
+      if (sessionKind === "swarm") {
         swarmWorkerSessions += 1;
         if (sessionFastCalls > 0) swarmWorkerSessionsWithAgyFast += 1;
+      } else if (sessionKind === "subagent") {
+        subagentSessions += 1;
+      } else {
+        mainSessions += 1;
       }
     }
   }
+  const fastTotal = Object.values(agyFastToolCalls).reduce((a, b) => a + b, 0);
+  const medianOf = (arr) => {
+    if (arr.length === 0) return 0;
+    const sorted = [...arr].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
+  const firstTurnContextAvgTokens = firstTurnContextSamples.length > 0 ? Math.round(
+    firstTurnContextSamples.reduce((a, b) => a + b, 0) / firstTurnContextSamples.length
+  ) : 0;
+  const firstTurnContextMedianTokens = Math.round(medianOf(firstTurnContextSamples));
+  const estimatedThinkingMedianTokens = Math.round(medianOf(estimatedThinkingSamples));
+  const estimatedThinkingMeanTokens = estimatedThinkingSamples.length > 0 ? Math.round(
+    estimatedThinkingSamples.reduce((a, b) => a + b, 0) / estimatedThinkingSamples.length
+  ) : 0;
   return {
     sessions: validSessions,
+    mainSessions,
+    subagentSessions,
     sessionsWithAgyFast,
     sessionsWithSnapshot,
     llmTurns,
     toolTurns,
     totalToolCalls,
+    totalLogicalOps,
+    agyFastLogicalOps,
+    avgAgyFastPacking: fastTotal > 0 ? round2(agyFastLogicalOps / fastTotal) : 0,
+    turnsPer10LogicalOps: totalLogicalOps > 0 ? round2(llmTurns / totalLogicalOps * 10) : 0,
     singleToolTurnRatio: toolTurns > 0 ? singleToolTurns / toolTurns : 0,
     consecutiveSingleChainsExtraTurns,
     activeTimeSec: round2(activeTimeSec),
@@ -1455,7 +2269,7 @@ function analyzeTranscriptSessions(sessions) {
     streamWaitSec: round2(streamWaitSec),
     toolExecTimeSec: round2(toolExecTimeSec),
     totalOutputTokens,
-    effectiveTps: activeTimeSec > 0 ? round2(totalOutputTokens / activeTimeSec) : 0,
+    effectiveTps: activeTimeSec > 0 ? round2(timedOutputTokens / activeTimeSec) : 0,
     editFileCalls,
     redundantSameTurnEditFileCalls,
     runCommandCalls,
@@ -1464,6 +2278,8 @@ function analyzeTranscriptSessions(sessions) {
     agyEagerCalls,
     agyLazyCalls,
     agyCliCalls,
+    runChecksFullModeCalls,
+    runChecksSingleCommandCalls,
     mcpSpillCalls,
     agyTruncatedCalls,
     agyMaxResultsCappedCalls,
@@ -1480,11 +2296,26 @@ function analyzeTranscriptSessions(sessions) {
     multiDiffMcpTurns,
     multiRunCommandTurns,
     mediaLoadedCount,
+    userMediaCount,
+    toolMediaCount,
     multimodalHighCtxTurns,
+    multimodalHighCtxUserOnlyTurns,
+    multimodalHighCtxToolTurns,
     avgContextTokens: contextCount > 0 ? Math.round(contextSum / contextCount) : 0,
+    firstTurnContextAvgTokens,
+    firstTurnContextMedianTokens,
     over150kContextRatio: contextCount > 0 ? over150kCount / contextCount : 0,
+    over300kContextRatio: contextCount > 0 ? over300kCount / contextCount : 0,
+    emptyThinkingSummaryRatio: thinkingMeasuredTurns > 0 ? emptyThinkingSummaryTurns / thinkingMeasuredTurns : 0,
+    estimatedThinkingMedianTokens,
+    estimatedThinkingMeanTokens,
+    emptySummaryWithHiddenThinkingRatio: emptyThinkingSummaryTurns > 0 ? emptySummaryWithHidden200Turns / emptyThinkingSummaryTurns : 0,
+    soloUiProgressTurns,
     avgCacheHitRate: cacheHitCount > 0 ? cacheHitSum / cacheHitCount : 0,
     over60sGapRatio: turnGapsTotal > 0 ? turnGapsOver60s / turnGapsTotal : 0,
+    longSse60sTurns,
+    longSse120sTurns,
+    networkErrorCount,
     cacheMissAttribution
   };
 }
@@ -1781,8 +2612,7 @@ async function analyzePaths(inputs, options = {}) {
   const sessions = await loadFilteredSessions(inputs, options);
   return analyzeTranscriptSessions(sessions);
 }
-async function analyzePathsByUsage(inputs, options = {}) {
-  const sessions = await loadFilteredSessions(inputs, options);
+function splitSessionsByUsage(sessions) {
   const withFastSessions = [];
   const withoutFastSessions = [];
   for (const s of sessions) {
@@ -1798,19 +2628,59 @@ async function analyzePathsByUsage(inputs, options = {}) {
     withoutAgyFast: analyzeTranscriptSessions(withoutFastSessions)
   };
 }
+async function analyzePathsByUsage(inputs, options = {}) {
+  const sessions = await loadFilteredSessions(inputs, options);
+  const mainList = [];
+  const subagentList = [];
+  const swarmList = [];
+  for (const s of sessions) {
+    const kind = classifySessionKind(s);
+    if (kind === "swarm") {
+      swarmList.push(s);
+    } else if (kind === "subagent") {
+      subagentList.push(s);
+    } else {
+      mainList.push(s);
+    }
+  }
+  return {
+    ...splitSessionsByUsage(sessions),
+    bySessionKind: {
+      main: splitSessionsByUsage(mainList),
+      subagent: splitSessionsByUsage(subagentList),
+      swarm: splitSessionsByUsage(swarmList)
+    }
+  };
+}
+function formatRunChecksHygieneCell(m) {
+  const rc = m.agyFastToolCalls.run_checks ?? 0;
+  if (rc === 0) return "-";
+  return `${m.runChecksFullModeCalls}/${rc} (${pct(m.runChecksFullModeCalls / rc)}) / ${m.runChecksSingleCommandCalls}/${rc} (${pct(m.runChecksSingleCommandCalls / rc)})`;
+}
+function formatLogicalOpsCell(m) {
+  const fastTotal = Object.values(m.agyFastToolCalls).reduce((a, b) => a + b, 0);
+  return fastTotal > 0 ? `${m.totalLogicalOps} (agy-fast: ${m.agyFastLogicalOps}, ${m.avgAgyFastPacking.toFixed(2)}x avg)` : `${m.totalLogicalOps}`;
+}
 function formatMetricsMarkdown(m) {
   const fastTotal = Object.values(m.agyFastToolCalls).reduce((a, b) => a + b, 0);
+  const rcTotal = m.agyFastToolCalls.run_checks ?? 0;
   const editRedundancy = m.editFileCalls > 0 ? pct(m.redundantSameTurnEditFileCalls / m.editFileCalls) : "0.0%";
   const readonlyShellRatio = m.runCommandCalls > 0 ? pct(m.readonlySearchRunCommandCalls / m.runCommandCalls) : "0.0%";
+  const multimodalCell = m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user-only:${m.multimodalHighCtxUserOnlyTurns}; ${m.mediaLoadedCount} media: user:${m.userMediaCount}, tool:${m.toolMediaCount})` : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount} media)`;
   return [
     "# agy-fast Transcript Benchmark",
     "",
     "| Metric | Value |",
     "| :--- | ---: |",
     `| Sessions | ${m.sessions} |`,
+    ...m.subagentSessions > 0 || m.swarmWorkerSessions > 0 ? [
+      `| Session types (main / subagent / swarm) | ${m.mainSessions} / ${m.subagentSessions} / ${m.swarmWorkerSessions} |`
+    ] : [],
     `| Sessions using agy-fast | ${m.sessionsWithAgyFast}/${m.sessions} (snapshot: ${m.sessionsWithSnapshot}) |`,
     `| LLM turns | ${m.llmTurns} |`,
     `| Tool calls | ${m.totalToolCalls} |`,
+    `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(m)} |`,
+    `| LLM turns / 10 logical ops | ${m.turnsPer10LogicalOps.toFixed(2)} |`,
     `| Active time (s) | ${m.activeTimeSec.toFixed(1)} |`,
     `| LLM wait & decode (s) | ${m.llmTimeSec.toFixed(1)} |`,
     `| Multi-tool stream buffer wait (s) | ${m.streamWaitSec.toFixed(1)} |`,
@@ -1821,12 +2691,23 @@ function formatMetricsMarkdown(m) {
     `| Redundant same-turn edit_file ratio | ${editRedundancy} (${m.redundantSameTurnEditFileCalls}/${m.editFileCalls}) |`,
     `| Read-only search shell ratio | ${readonlyShellRatio} (${m.readonlySearchRunCommandCalls}/${m.runCommandCalls}) |`,
     `| Average context size (tokens) | ${m.avgContextTokens.toLocaleString("en-US")} |`,
+    ...m.firstTurnContextMedianTokens > 0 ? [
+      `| Turn-1 main baseline context (med / avg tokens) | ${m.firstTurnContextMedianTokens.toLocaleString("en-US")} / ${m.firstTurnContextAvgTokens.toLocaleString("en-US")} |`
+    ] : [],
     `| Turns >= 150k context | ${pct(m.over150kContextRatio)} |`,
+    ...m.over300kContextRatio > 0 ? [`| Turns >= 300k context | ${pct(m.over300kContextRatio)} |`] : [],
+    ...m.estimatedThinkingMeanTokens > 0 ? [
+      `| Thinking visibility vs. depth (empty-summary / est-hidden med/mean / empty>=200t) | ${pct(m.emptyThinkingSummaryRatio)} / ${m.estimatedThinkingMedianTokens}/${m.estimatedThinkingMeanTokens} tok / ${pct(m.emptySummaryWithHiddenThinkingRatio)} |`
+    ] : [],
+    ...m.soloUiProgressTurns > 0 ? [`| Solo UI-progress turns (update_focus/update_steps) | ${m.soloUiProgressTurns} |`] : [],
     `| Average Prompt Cache hit rate | ${pct(m.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(m.over60sGapRatio)} |`,
+    ...m.longSse60sTurns > 0 ? [`| Long SSE turns (>=60s / >=120s) | ${m.longSse60sTurns} / ${m.longSse120sTurns} |`] : [],
+    ...m.networkErrorCount > 0 ? [`| Network/SSE disconnect errors | ${m.networkErrorCount} |`] : [],
     ...formatCacheMissRows(m.cacheMissAttribution),
-    `| agy-fast tool calls | ${fastTotal} (search:${m.agyFastToolCalls.batch_search}, edit:${m.agyFastToolCalls.apply_edits}, slice:${m.agyFastToolCalls.read_slices}, outline:${m.agyFastToolCalls.quick_outline ?? 0}, check:${m.agyFastToolCalls.run_checks}; eager:${m.agyEagerCalls}, lazy:${m.agyLazyCalls}${m.agyCliCalls > 0 ? `, cli:${m.agyCliCalls}` : ""}) |`,
+    `| agy-fast tool calls | ${fastTotal} (search:${m.agyFastToolCalls.batch_search}, edit:${m.agyFastToolCalls.apply_edits}, slice:${m.agyFastToolCalls.read_slices}, outline:${m.agyFastToolCalls.quick_outline ?? 0}, check:${rcTotal}; eager:${m.agyEagerCalls}, lazy:${m.agyLazyCalls}${m.agyCliCalls > 0 ? `, cli:${m.agyCliCalls}` : ""}) |`,
     `| agy-fast health (spills / budget-truncs / max-results / errs / verify-fails) | ${m.mcpSpillCalls} / ${m.agyTruncatedCalls} / ${m.agyMaxResultsCappedCalls} / ${m.agyErrorCalls} / ${m.agyVerifyFailedCalls} |`,
+    ...rcTotal > 0 ? [`| run_checks hygiene (full-mode / single-cmd) | ${formatRunChecksHygieneCell(m)} |`] : [],
     ...m.agyUnpairedResultCalls > 0 ? [`| agy-fast unpaired results | ${m.agyUnpairedResultCalls} |`] : [],
     ...m.agyCorruptedArgCalls > 0 ? [
       `| agy-fast corrupted-arg calls | ${m.agyCorruptedArgCalls} (wasted ${m.agyCorruptedArgWastedSec.toFixed(1)}s, ${m.agyCorruptedArgWastedOutTokens.toLocaleString("en-US")} out tok) |`
@@ -1835,7 +2716,7 @@ function formatMetricsMarkdown(m) {
       `| Swarm worker coverage | ${m.swarmWorkerSessionsWithAgyFast}/${m.swarmWorkerSessions} using agy-fast |`
     ] : [],
     `| Parallel batching leaks (same-MCP (diff-MCP) / multi-run_command) | ${m.multiSameMcpTurns} (${m.multiDiffMcpTurns}) / ${m.multiRunCommandTurns} |`,
-    `| Multimodal >=180k turns (media loaded) | ${m.multimodalHighCtxTurns} (${m.mediaLoadedCount} media) |`
+    `| Multimodal >=180k turns (media loaded) | ${multimodalCell} |`
   ].join("\n");
 }
 function formatCacheMissRows(a) {
@@ -1862,22 +2743,48 @@ function formatDelta(before, after) {
   const d = (after - before) / before * 100;
   return `${d >= 0 ? "+" : ""}${d.toFixed(1)}%`;
 }
-function formatCompareMarkdown(before, after) {
+function formatCompareMarkdown(before, after, labels = {}) {
+  const title = labels.title || "# agy-fast A/B Comparison";
+  const beforeCol = labels.before || "Before";
+  const afterCol = labels.after || "After";
+  const showRunChecksHygiene = (before.agyFastToolCalls.run_checks ?? 0) > 0 || (after.agyFastToolCalls.run_checks ?? 0) > 0;
+  const fmtCmpMultimodal = (m) => m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user:${m.multimodalHighCtxUserOnlyTurns}; u${m.userMediaCount}/t${m.toolMediaCount})` : `${m.multimodalHighCtxTurns}`;
   return [
-    "# agy-fast A/B Comparison",
+    title,
     "",
-    "| Metric | Before | After | Change |",
+    `| Metric | ${beforeCol} | ${afterCol} | Change |`,
     "| :--- | ---: | ---: | ---: |",
     `| Sessions | ${before.sessions} | ${after.sessions} | - |`,
     `| LLM turns | ${before.llmTurns} | ${after.llmTurns} | ${formatDelta(before.llmTurns, after.llmTurns)} |`,
     `| Tool calls | ${before.totalToolCalls} | ${after.totalToolCalls} | ${formatDelta(before.totalToolCalls, after.totalToolCalls)} |`,
+    `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(before)} | ${formatLogicalOpsCell(after)} | ${formatDelta(before.totalLogicalOps, after.totalLogicalOps)} |`,
+    `| LLM turns / 10 logical ops | ${before.turnsPer10LogicalOps.toFixed(2)} | ${after.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(before.turnsPer10LogicalOps, after.turnsPer10LogicalOps)} |`,
     `| Active time (s) | ${before.activeTimeSec.toFixed(1)} | ${after.activeTimeSec.toFixed(1)} | ${formatDelta(before.activeTimeSec, after.activeTimeSec)} |`,
     `| Tool execution time (s) | ${before.toolExecTimeSec.toFixed(1)} | ${after.toolExecTimeSec.toFixed(1)} | ${formatDelta(before.toolExecTimeSec, after.toolExecTimeSec)} |`,
     `| Effective throughput (tok/s) | ${before.effectiveTps.toFixed(1)} | ${after.effectiveTps.toFixed(1)} | ${formatDelta(before.effectiveTps, after.effectiveTps)} |`,
     `| Single-tool turn ratio | ${pct(before.singleToolTurnRatio)} | ${pct(after.singleToolTurnRatio)} | ${formatDelta(before.singleToolTurnRatio, after.singleToolTurnRatio)} |`,
     `| Average context (tokens) | ${before.avgContextTokens} | ${after.avgContextTokens} | ${formatDelta(before.avgContextTokens, after.avgContextTokens)} |`,
+    ...before.firstTurnContextMedianTokens > 0 || after.firstTurnContextMedianTokens > 0 ? [
+      `| Turn-1 main baseline (med tokens) | ${before.firstTurnContextMedianTokens} | ${after.firstTurnContextMedianTokens} | ${formatDelta(before.firstTurnContextMedianTokens, after.firstTurnContextMedianTokens)} |`
+    ] : [],
+    ...before.over300kContextRatio > 0 || after.over300kContextRatio > 0 ? [
+      `| Turns >= 300k context | ${pct(before.over300kContextRatio)} | ${pct(after.over300kContextRatio)} | ${formatDelta(before.over300kContextRatio, after.over300kContextRatio)} |`
+    ] : [],
+    ...before.estimatedThinkingMeanTokens > 0 || after.estimatedThinkingMeanTokens > 0 ? [
+      `| Empty thinking summary % | ${pct(before.emptyThinkingSummaryRatio)} | ${pct(after.emptyThinkingSummaryRatio)} | ${formatDelta(before.emptyThinkingSummaryRatio, after.emptyThinkingSummaryRatio)} |`,
+      `| Est. hidden thinking (med / mean tok) | ${before.estimatedThinkingMedianTokens} / ${before.estimatedThinkingMeanTokens} | ${after.estimatedThinkingMedianTokens} / ${after.estimatedThinkingMeanTokens} | ${formatDelta(before.estimatedThinkingMeanTokens, after.estimatedThinkingMeanTokens)} |`
+    ] : [],
+    ...before.soloUiProgressTurns > 0 || after.soloUiProgressTurns > 0 ? [
+      `| Solo UI-progress turns | ${before.soloUiProgressTurns} | ${after.soloUiProgressTurns} | ${formatDelta(before.soloUiProgressTurns, after.soloUiProgressTurns)} |`
+    ] : [],
     `| Prompt Cache hit rate | ${pct(before.avgCacheHitRate)} | ${pct(after.avgCacheHitRate)} | ${formatDelta(before.avgCacheHitRate, after.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(before.over60sGapRatio)} | ${pct(after.over60sGapRatio)} | ${formatDelta(before.over60sGapRatio, after.over60sGapRatio)} |`,
+    ...before.longSse60sTurns > 0 || after.longSse60sTurns > 0 ? [
+      `| Long SSE turns (>=60s / >=120s) | ${before.longSse60sTurns} / ${before.longSse120sTurns} | ${after.longSse60sTurns} / ${after.longSse120sTurns} | ${formatDelta(before.longSse60sTurns, after.longSse60sTurns)} / ${formatDelta(before.longSse120sTurns, after.longSse120sTurns)} |`
+    ] : [],
+    ...before.networkErrorCount > 0 || after.networkErrorCount > 0 ? [
+      `| Network/SSE disconnect errors | ${before.networkErrorCount} | ${after.networkErrorCount} | ${formatDelta(before.networkErrorCount, after.networkErrorCount)} |`
+    ] : [],
     ...before.cacheMissAttribution.total > 0 || after.cacheMissAttribution.total > 0 ? [
       `| Prompt Cache misses (non-compact) | ${before.cacheMissAttribution.total} | ${after.cacheMissAttribution.total} | ${formatDelta(before.cacheMissAttribution.total, after.cacheMissAttribution.total)} |`
     ] : [],
@@ -1889,9 +2796,12 @@ function formatCompareMarkdown(before, after) {
     `| agy-fast maxResults caps | ${before.agyMaxResultsCappedCalls} | ${after.agyMaxResultsCappedCalls} | ${formatDelta(before.agyMaxResultsCappedCalls, after.agyMaxResultsCappedCalls)} |`,
     `| agy-fast tool errors | ${before.agyErrorCalls} | ${after.agyErrorCalls} | ${formatDelta(before.agyErrorCalls, after.agyErrorCalls)} |`,
     `| agy-fast verify failures | ${before.agyVerifyFailedCalls} | ${after.agyVerifyFailedCalls} | ${formatDelta(before.agyVerifyFailedCalls, after.agyVerifyFailedCalls)} |`,
+    ...showRunChecksHygiene ? [
+      `| run_checks hygiene (full-mode / single-cmd) | ${formatRunChecksHygieneCell(before)} | ${formatRunChecksHygieneCell(after)} | - |`
+    ] : [],
     before.agyCliCalls > 0 || after.agyCliCalls > 0 ? `| agy-fast dispatch (eager / lazy / cli) | ${before.agyEagerCalls} / ${before.agyLazyCalls} / ${before.agyCliCalls} | ${after.agyEagerCalls} / ${after.agyLazyCalls} / ${after.agyCliCalls} | - |` : `| agy-fast dispatch (eager / lazy) | ${before.agyEagerCalls} / ${before.agyLazyCalls} | ${after.agyEagerCalls} / ${after.agyLazyCalls} | - |`,
     `| Parallel leaks (same-MCP (diff-MCP) / multi-run_command) | ${before.multiSameMcpTurns} (${before.multiDiffMcpTurns}) / ${before.multiRunCommandTurns} | ${after.multiSameMcpTurns} (${after.multiDiffMcpTurns}) / ${after.multiRunCommandTurns} | - |`,
-    `| Multimodal >=180k turns | ${before.multimodalHighCtxTurns} | ${after.multimodalHighCtxTurns} | ${formatDelta(before.multimodalHighCtxTurns, after.multimodalHighCtxTurns)} |`
+    `| Multimodal >=180k turns | ${fmtCmpMultimodal(before)} | ${fmtCmpMultimodal(after)} | ${formatDelta(before.multimodalHighCtxTurns, after.multimodalHighCtxTurns)} |`
   ].join("\n");
 }
 function formatUsageSplitMarkdown(split) {
@@ -1899,15 +2809,23 @@ function formatUsageSplitMarkdown(split) {
   const editRed = (m) => m.editFileCalls > 0 ? m.redundantSameTurnEditFileCalls / m.editFileCalls : 0;
   const roShell = (m) => m.runCommandCalls > 0 ? m.readonlySearchRunCommandCalls / m.runCommandCalls : 0;
   const fastSum = (m) => Object.values(m.agyFastToolCalls).reduce((a, b) => a + b, 0);
-  return [
+  const hasMixedSessionKinds = overall.subagentSessions > 0 || overall.swarmWorkerSessions > 0;
+  const fmtKinds = (m) => `${m.mainSessions} / ${m.subagentSessions} / ${m.swarmWorkerSessions}`;
+  const fmtSplitMultimodal = (m) => m.mediaLoadedCount > 0 ? `${m.multimodalHighCtxTurns} (tool:${m.multimodalHighCtxToolTurns}, user:${m.multimodalHighCtxUserOnlyTurns}; u${m.userMediaCount}/t${m.toolMediaCount})` : `${m.multimodalHighCtxTurns} (${m.mediaLoadedCount})`;
+  const lines = [
     "# agy-fast Usage Split Benchmark",
     "",
     "| Metric | Overall | Without agy-fast | With agy-fast | With vs Without |",
     "| :--- | ---: | ---: | ---: | ---: |",
     `| Sessions | ${overall.sessions} | ${wo.sessions} | ${wf.sessions} | - |`,
+    ...hasMixedSessionKinds ? [
+      `| Session types (main / subagent / swarm) | ${fmtKinds(overall)} | ${fmtKinds(wo)} | ${fmtKinds(wf)} | - |`
+    ] : [],
     `| Sessions with snapshot | ${overall.sessionsWithSnapshot} | ${wo.sessionsWithSnapshot} | ${wf.sessionsWithSnapshot} | - |`,
     `| LLM turns | ${overall.llmTurns} | ${wo.llmTurns} | ${wf.llmTurns} | - |`,
     `| Tool calls | ${overall.totalToolCalls} | ${wo.totalToolCalls} | ${wf.totalToolCalls} | - |`,
+    `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(overall)} | ${wo.totalLogicalOps} | ${formatLogicalOpsCell(wf)} | - |`,
+    `| LLM turns / 10 logical ops | ${overall.turnsPer10LogicalOps.toFixed(2)} | ${wo.turnsPer10LogicalOps.toFixed(2)} | ${wf.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(wo.turnsPer10LogicalOps, wf.turnsPer10LogicalOps)} |`,
     `| Active time (s) | ${overall.activeTimeSec.toFixed(1)} | ${wo.activeTimeSec.toFixed(1)} | ${wf.activeTimeSec.toFixed(1)} | - |`,
     `| Multi-tool stream wait (s) | ${overall.streamWaitSec.toFixed(1)} | ${wo.streamWaitSec.toFixed(1)} | ${wf.streamWaitSec.toFixed(1)} | - |`,
     `| Effective throughput (tok/s) | ${overall.effectiveTps.toFixed(1)} | ${wo.effectiveTps.toFixed(1)} | ${wf.effectiveTps.toFixed(1)} | ${formatDelta(wo.effectiveTps, wf.effectiveTps)} |`,
@@ -1915,8 +2833,17 @@ function formatUsageSplitMarkdown(split) {
     `| Redundant same-turn edit_file ratio | ${pct(editRed(overall))} | ${pct(editRed(wo))} | ${pct(editRed(wf))} | ${formatDelta(editRed(wo), editRed(wf))} |`,
     `| Read-only search shell ratio | ${pct(roShell(overall))} | ${pct(roShell(wo))} | ${pct(roShell(wf))} | ${formatDelta(roShell(wo), roShell(wf))} |`,
     `| Average context (tokens) | ${overall.avgContextTokens.toLocaleString("en-US")} | ${wo.avgContextTokens.toLocaleString("en-US")} | ${wf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(wo.avgContextTokens, wf.avgContextTokens)} |`,
+    ...overall.over300kContextRatio > 0 ? [
+      `| Turns >= 300k context | ${pct(overall.over300kContextRatio)} | ${pct(wo.over300kContextRatio)} | ${pct(wf.over300kContextRatio)} | ${formatDelta(wo.over300kContextRatio, wf.over300kContextRatio)} |`
+    ] : [],
     `| Prompt Cache hit rate | ${pct(overall.avgCacheHitRate)} | ${pct(wo.avgCacheHitRate)} | ${pct(wf.avgCacheHitRate)} | ${formatDelta(wo.avgCacheHitRate, wf.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(overall.over60sGapRatio)} | ${pct(wo.over60sGapRatio)} | ${pct(wf.over60sGapRatio)} | ${formatDelta(wo.over60sGapRatio, wf.over60sGapRatio)} |`,
+    ...overall.longSse60sTurns > 0 ? [
+      `| Long SSE turns (>=60s / >=120s) | ${overall.longSse60sTurns} / ${overall.longSse120sTurns} | ${wo.longSse60sTurns} / ${wo.longSse120sTurns} | ${wf.longSse60sTurns} / ${wf.longSse120sTurns} | - |`
+    ] : [],
+    ...overall.networkErrorCount > 0 ? [
+      `| Network/SSE disconnect errors | ${overall.networkErrorCount} | ${wo.networkErrorCount} | ${wf.networkErrorCount} | - |`
+    ] : [],
     ...overall.cacheMissAttribution.total > 0 ? [
       `| Prompt Cache misses (non-compact) | ${overall.cacheMissAttribution.total} | ${wo.cacheMissAttribution.total} | ${wf.cacheMissAttribution.total} | ${formatDelta(wo.cacheMissAttribution.total, wf.cacheMissAttribution.total)} |`
     ] : [],
@@ -1925,6 +2852,9 @@ function formatUsageSplitMarkdown(split) {
     ] : [],
     `| agy-fast tool calls | ${fastSum(overall)} (eager:${overall.agyEagerCalls}, lazy:${overall.agyLazyCalls}${overall.agyCliCalls > 0 ? `, cli:${overall.agyCliCalls}` : ""}) | 0 | ${fastSum(wf)} (search:${wf.agyFastToolCalls.batch_search}, edit:${wf.agyFastToolCalls.apply_edits}, slice:${wf.agyFastToolCalls.read_slices}, outline:${wf.agyFastToolCalls.quick_outline ?? 0}, check:${wf.agyFastToolCalls.run_checks}; eager:${wf.agyEagerCalls}, lazy:${wf.agyLazyCalls}${wf.agyCliCalls > 0 ? `, cli:${wf.agyCliCalls}` : ""}) | - |`,
     `| agy-fast health (spills / budget-truncs / max-results / errs / verify-fails) | ${overall.mcpSpillCalls} / ${overall.agyTruncatedCalls} / ${overall.agyMaxResultsCappedCalls} / ${overall.agyErrorCalls} / ${overall.agyVerifyFailedCalls} | 0 / 0 / 0 / 0 / 0 | ${wf.mcpSpillCalls} / ${wf.agyTruncatedCalls} / ${wf.agyMaxResultsCappedCalls} / ${wf.agyErrorCalls} / ${wf.agyVerifyFailedCalls} | - |`,
+    ...(overall.agyFastToolCalls.run_checks ?? 0) > 0 ? [
+      `| run_checks hygiene (full-mode / single-cmd) | ${formatRunChecksHygieneCell(overall)} | - | ${formatRunChecksHygieneCell(wf)} | - |`
+    ] : [],
     ...overall.agyUnpairedResultCalls > 0 ? [
       `| agy-fast unpaired results | ${overall.agyUnpairedResultCalls} | 0 | ${wf.agyUnpairedResultCalls} | - |`
     ] : [],
@@ -1935,8 +2865,30 @@ function formatUsageSplitMarkdown(split) {
       `| Swarm worker sessions | ${overall.swarmWorkerSessions} | ${wo.swarmWorkerSessions} | ${wf.swarmWorkerSessions} | - |`
     ] : [],
     `| Parallel leaks (same-MCP (diff-MCP) / multi-run_command) | ${overall.multiSameMcpTurns} (${overall.multiDiffMcpTurns}) / ${overall.multiRunCommandTurns} | ${wo.multiSameMcpTurns} (${wo.multiDiffMcpTurns}) / ${wo.multiRunCommandTurns} | ${wf.multiSameMcpTurns} (${wf.multiDiffMcpTurns}) / ${wf.multiRunCommandTurns} | - |`,
-    `| Multimodal >=180k turns (media) | ${overall.multimodalHighCtxTurns} (${overall.mediaLoadedCount}) | ${wo.multimodalHighCtxTurns} (${wo.mediaLoadedCount}) | ${wf.multimodalHighCtxTurns} (${wf.mediaLoadedCount}) | - |`
-  ].join("\n");
+    `| Multimodal >=180k turns (media) | ${fmtSplitMultimodal(overall)} | ${fmtSplitMultimodal(wo)} | ${fmtSplitMultimodal(wf)} | - |`
+  ];
+  const mainSplit = split.bySessionKind?.main;
+  if (hasMixedSessionKinds && mainSplit && mainSplit.overall.sessions > 0) {
+    const mo = mainSplit.overall;
+    const mwo = mainSplit.withoutAgyFast;
+    const mwf = mainSplit.withAgyFast;
+    lines.push(
+      "",
+      "## Main Sessions Only (Apples-to-Apples)",
+      "",
+      "| Metric | Overall | Without agy-fast | With agy-fast | With vs Without |",
+      "| :--- | ---: | ---: | ---: | ---: |",
+      `| Sessions | ${mo.sessions} | ${mwo.sessions} | ${mwf.sessions} | - |`,
+      `| LLM turns | ${mo.llmTurns} | ${mwo.llmTurns} | ${mwf.llmTurns} | - |`,
+      `| Logical ops (agy-fast avg packing) | ${formatLogicalOpsCell(mo)} | ${mwo.totalLogicalOps} | ${formatLogicalOpsCell(mwf)} | - |`,
+      `| LLM turns / 10 logical ops | ${mo.turnsPer10LogicalOps.toFixed(2)} | ${mwo.turnsPer10LogicalOps.toFixed(2)} | ${mwf.turnsPer10LogicalOps.toFixed(2)} | ${formatDelta(mwo.turnsPer10LogicalOps, mwf.turnsPer10LogicalOps)} |`,
+      `| Effective throughput (tok/s) | ${mo.effectiveTps.toFixed(1)} | ${mwo.effectiveTps.toFixed(1)} | ${mwf.effectiveTps.toFixed(1)} | ${formatDelta(mwo.effectiveTps, mwf.effectiveTps)} |`,
+      `| Average context (tokens) | ${mo.avgContextTokens.toLocaleString("en-US")} | ${mwo.avgContextTokens.toLocaleString("en-US")} | ${mwf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(mwo.avgContextTokens, mwf.avgContextTokens)} |`,
+      `| Prompt Cache hit rate | ${pct(mo.avgCacheHitRate)} | ${pct(mwo.avgCacheHitRate)} | ${pct(mwf.avgCacheHitRate)} | ${formatDelta(mwo.avgCacheHitRate, mwf.avgCacheHitRate)} |`,
+      `| Turn gaps > 60s | ${pct(mo.over60sGapRatio)} | ${pct(mwo.over60sGapRatio)} | ${pct(mwf.over60sGapRatio)} | ${formatDelta(mwo.over60sGapRatio, mwf.over60sGapRatio)} |`
+    );
+  }
+  return lines.join("\n");
 }
 
 // src/benchmark.ts
@@ -2023,8 +2975,10 @@ async function discoverLocalBrainDirs(env = process.env) {
   }
   const envGeminiHome = env.GEMINI_HOME?.trim();
   if (envGeminiHome) {
+    await addIfExistingDir(path2.join(envGeminiHome, "antigravity", "brain"));
     await addIfExistingDir(path2.join(envGeminiHome, "antigravity-acp", "brain"));
     await addIfExistingDir(path2.join(envGeminiHome, "antigravity-cli", "brain"));
+    await addIfExistingDir(path2.join(envGeminiHome, "antigravity-ide", "brain"));
   }
   const envAppDataDir = env.ANTIGRAVITY_APP_DATA_DIR?.trim();
   if (envAppDataDir) {
@@ -2039,9 +2993,11 @@ function printUsage() {
       "  node dist/benchmark.mjs analyze <path...> [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
       "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <ISO>] [--until <ISO>] [--split-usage] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
+      "  node dist/benchmark.mjs compare --surfaces [--recent <N>] [--since <ISO>] [--until <ISO>] [--json]",
       "",
       "Options:",
       "  --local        Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
+      "  --surfaces     Compare local Desktop 2.0 (~/.gemini/antigravity/brain) vs. CLI (~/.gemini/antigravity-cli/brain)",
       "  --recent <N>   Analyze only the N most recently modified transcripts",
       "  --since <ISO>  Include only steps at or after an ISO-8601 timestamp (e.g. 2026-11-19T12:51:00+08:00)",
       "  --until <ISO>  Include only steps at or before an ISO-8601 timestamp",
@@ -2167,11 +3123,44 @@ async function main(argv) {
   if (cmd === "compare") {
     let beforePath = "";
     let afterPath = "";
+    let compareSurfaces = false;
+    let recent;
+    let sinceMs;
+    let untilMs;
     let asJson = false;
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
       if (a === "--json") {
         asJson = true;
+      } else if (a === "--surfaces") {
+        compareSurfaces = true;
+      } else if (a === "--recent" || a.startsWith("--recent=")) {
+        const raw = a === "--recent" ? args[++i] : a.slice("--recent=".length);
+        const parsed = raw !== void 0 ? parsePositiveInt(raw) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --recent must be a positive integer\n");
+          process.exitCode = 1;
+          return;
+        }
+        recent = parsed;
+      } else if (a === "--since" || a.startsWith("--since=")) {
+        const raw = a === "--since" ? args[++i] : a.slice("--since=".length);
+        const parsed = raw !== void 0 ? parseIsoTimestamp(raw) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --since must be a valid ISO-8601 date or timestamp\n");
+          process.exitCode = 1;
+          return;
+        }
+        sinceMs = parsed;
+      } else if (a === "--until" || a.startsWith("--until=")) {
+        const raw = a === "--until" ? args[++i] : a.slice("--until=".length);
+        const parsed = raw !== void 0 ? parseIsoTimestamp(raw, true) : null;
+        if (parsed === null) {
+          process.stderr.write("Error: --until must be a valid ISO-8601 date or timestamp\n");
+          process.exitCode = 1;
+          return;
+        }
+        untilMs = parsed;
       } else if (a === "--before" || a.startsWith("--before=")) {
         const val = a === "--before" ? args[++i] : a.slice("--before=".length);
         if (!val || a === "--before" && val.startsWith("-")) {
@@ -2195,6 +3184,42 @@ async function main(argv) {
         return;
       }
     }
+    if (sinceMs !== void 0 && untilMs !== void 0 && sinceMs > untilMs) {
+      process.stderr.write("Error: --since must be earlier than or equal to --until\n");
+      process.exitCode = 1;
+      return;
+    }
+    if (compareSurfaces) {
+      if (beforePath || afterPath) {
+        process.stderr.write("Error: --surfaces cannot be combined with --before/--after\n");
+        process.exitCode = 1;
+        return;
+      }
+      const geminiRoot = process.env.GEMINI_HOME?.trim() ? path2.resolve(process.env.GEMINI_HOME.trim()) : path2.join(getHomeDir(), ".gemini");
+      const desktopBrain = path2.join(geminiRoot, "antigravity", "brain");
+      const cliBrain = path2.join(geminiRoot, "antigravity-cli", "brain");
+      const desktopSkipped = [];
+      const cliSkipped = [];
+      const baseOpts2 = {};
+      if (recent !== void 0) baseOpts2.recent = recent;
+      if (sinceMs !== void 0) baseOpts2.sinceMs = sinceMs;
+      if (untilMs !== void 0) baseOpts2.untilMs = untilMs;
+      const [desktop, cli] = await Promise.all([
+        analyzePaths([desktopBrain], { ...baseOpts2, skippedFiles: desktopSkipped }),
+        analyzePaths([cliBrain], { ...baseOpts2, skippedFiles: cliSkipped })
+      ]);
+      warnSkippedFiles([...desktopSkipped, ...cliSkipped]);
+      process.stdout.write(
+        asJson ? `${JSON.stringify({ desktop, cli }, null, 2)}
+` : `${formatCompareMarkdown(desktop, cli, {
+          title: "# Antigravity Surface Comparison (Desktop 2.0 vs CLI)",
+          before: "Desktop 2.0",
+          after: "CLI"
+        })}
+`
+      );
+      return;
+    }
     if (!beforePath || !afterPath) {
       printUsage();
       process.exitCode = 1;
@@ -2206,9 +3231,13 @@ async function main(argv) {
     }
     const beforeSkipped = [];
     const afterSkipped = [];
+    const baseOpts = {};
+    if (recent !== void 0) baseOpts.recent = recent;
+    if (sinceMs !== void 0) baseOpts.sinceMs = sinceMs;
+    if (untilMs !== void 0) baseOpts.untilMs = untilMs;
     const [before, after] = await Promise.all([
-      analyzePaths([beforePath], { skippedFiles: beforeSkipped }),
-      analyzePaths([afterPath], { skippedFiles: afterSkipped })
+      analyzePaths([beforePath], { ...baseOpts, skippedFiles: beforeSkipped }),
+      analyzePaths([afterPath], { ...baseOpts, skippedFiles: afterSkipped })
     ]);
     warnSkippedFiles([...beforeSkipped, ...afterSkipped]);
     process.stdout.write(

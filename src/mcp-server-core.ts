@@ -19,8 +19,13 @@ import {
   type ReadSlicesInput,
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
+import {
+  canonicalizeDirSync,
+  detectPluginInstallDir,
+  isFullAbsolutePath,
+} from "./utils/session-workspace.js";
 
-const SERVER_VERSION = "0.3.2";
+const SERVER_VERSION = "0.3.4";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -287,36 +292,6 @@ export function printMcpServerHelp(): void {
   );
 }
 
-function canonicalizeDir(dirPath: string): string {
-  const resolved = path.resolve(dirPath);
-  try {
-    return typeof fs.realpathSync.native === "function"
-      ? fs.realpathSync.native(resolved)
-      : fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-function isSameOrSubdir(candidate: string, root: string): boolean {
-  const caseInsensitive =
-    process.platform === "win32" || process.platform === "darwin";
-  const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
-  const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path.relative(normRoot, normCandidate);
-  return (
-    rel === "" ||
-    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-  );
-}
-
-function isInstalledPluginPath(dirPath: string): boolean {
-  const posix = dirPath.replace(/\\/g, "/");
-  return /(?:^|\/)(?:\.gemini\/(?:config\/|antigravity[^/]*\/)?plugins|\.agents\/plugins)\/[^/]+(?:\/|$)/i.test(
-    posix,
-  );
-}
-
 function isSameDir(a: string, b: string): boolean {
   const caseInsensitive =
     process.platform === "win32" || process.platform === "darwin";
@@ -330,14 +305,10 @@ function detectNonWorkspaceCwd(
   env: NodeJS.ProcessEnv,
   currentCwd: string,
 ): { dir: string; place: string } | null {
-  const canonCwd = canonicalizeDir(currentCwd);
+  const canonCwd = canonicalizeDirSync(currentCwd);
   if (path.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
   }
-  const isFullAbsPath = (p: string): boolean =>
-    process.platform === "win32"
-      ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p)
-      : path.isAbsolute(p);
   const driveHome =
     process.platform === "win32" &&
     typeof env.HOMEDRIVE === "string" &&
@@ -348,17 +319,17 @@ function detectNonWorkspaceCwd(
       : "";
   const homes = [env.HOME, env.USERPROFILE, driveHome]
     .map((h) => (typeof h === "string" ? h.trim() : ""))
-    .filter((h) => h && isFullAbsPath(h));
+    .filter((h) => h && isFullAbsolutePath(h));
   if (homes.length === 0 && env === process.env) {
     try {
       const osHome = os.homedir();
-      if (isFullAbsPath(osHome)) homes.push(osHome);
+      if (isFullAbsolutePath(osHome)) homes.push(osHome);
     } catch {
       // No home directory to compare against
     }
   }
   for (const home of homes) {
-    if (home && isSameDir(canonCwd, canonicalizeDir(home))) {
+    if (home && isSameDir(canonCwd, canonicalizeDirSync(home))) {
       return { dir: canonCwd, place: "the home directory" };
     }
   }
@@ -370,27 +341,156 @@ function detectPluginInstallCwd(
   currentCwd: string,
   scriptPluginRoot: string,
 ): string | null {
-  const canonCwd = canonicalizeDir(currentCwd);
+  return detectPluginInstallDir(currentCwd, scriptPluginRoot, env);
+}
 
-  for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
-    if (typeof envRoot === "string" && envRoot.trim()) {
-      const canonEnvRoot = canonicalizeDir(envRoot.trim());
-      if (isSameOrSubdir(canonCwd, canonEnvRoot)) {
-        return envRoot.trim();
+function parseMaybeArrayForCwdCheck(raw: unknown, allowBareString = false): unknown[] | null {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return Array.isArray(parsed) ? parsed : null;
+      } catch {
+        return null;
       }
     }
+    if (allowBareString) return [trimmed];
   }
+  return null;
+}
 
-  const canonScriptRoot = canonicalizeDir(scriptPluginRoot);
-  if (isSameOrSubdir(canonCwd, canonScriptRoot)) {
-    const isRuntimeOnlyInstall =
-      fs.existsSync(path.join(canonScriptRoot, "plugin.json")) &&
-      !fs.existsSync(path.join(canonScriptRoot, "src", "mcp-server.ts"));
-    if (isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
-      return scriptPluginRoot;
+function extractLineRangePathPrefix(spec: string): string {
+  const trimmed = spec.trim();
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx <= 0) return "";
+  // Preserve Windows drive prefixes (e.g. C:\file.ts:1-10) by only stripping trailing line ranges
+  const suffix = trimmed.slice(colonIdx + 1);
+  if (!/^\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(suffix)) return "";
+  return trimmed.slice(0, colonIdx).trim();
+}
+
+function nearestExistingDirSync(targetPath: string): string | null {
+  let cur = path.resolve(targetPath);
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      const st = fs.statSync(cur);
+      if (st.isDirectory()) return cur;
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    }
+  }
+  return null;
+}
+
+/**
+ * When a host omits MCP roots/list and starts the server in a non-workspace directory
+ * (plugin dir / $HOME / root), allow omitting `cwd` ONLY if every target path in the call
+ * is already an explicit full absolute path and no implicit workspace scan/command exists.
+ */
+function inferCwdFromExplicitAbsoluteTargets(
+  toolName: AgyFastToolName,
+  args: Record<string, unknown>,
+): string | null {
+  const absTargets: string[] = [];
+  if (toolName === "quick_outline") {
+    const rawPaths =
+      args.paths !== undefined
+        ? args.paths
+        : args.outlines !== undefined
+          ? args.outlines
+          : args.files;
+    const paths = parseMaybeArrayForCwdCheck(rawPaths, true);
+    if (!paths || paths.length === 0) return null;
+    for (const item of paths) {
+      if (typeof item !== "string" || !isFullAbsolutePath(item.trim())) return null;
+      absTargets.push(item.trim());
+    }
+  } else if (toolName === "read_slices") {
+    const outlines = args.outlines !== undefined ? parseMaybeArrayForCwdCheck(args.outlines, true) : [];
+    const slices = args.slices !== undefined ? parseMaybeArrayForCwdCheck(args.slices, false) : [];
+    const lineRanges = args.lineRanges !== undefined ? parseMaybeArrayForCwdCheck(args.lineRanges, true) : [];
+    if (!outlines || !slices || !lineRanges) return null;
+    if (outlines.length === 0 && slices.length === 0 && lineRanges.length === 0) return null;
+    for (const o of outlines) {
+      if (typeof o !== "string" || !isFullAbsolutePath(o.trim())) return null;
+      absTargets.push(o.trim());
+    }
+    for (const s of slices) {
+      if (typeof s === "string") {
+        const p = extractLineRangePathPrefix(s);
+        if (!p || !isFullAbsolutePath(p)) return null;
+        absTargets.push(p);
+        continue;
+      }
+      if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+      const p = (s as Record<string, unknown>).path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
+    }
+    for (const lr of lineRanges) {
+      if (typeof lr !== "string") return null;
+      const p = extractLineRangePathPrefix(lr);
+      if (!p || !isFullAbsolutePath(p)) return null;
+      absTargets.push(p);
+    }
+  } else if (toolName === "apply_edits") {
+    const hasVerify =
+      args.verify !== undefined &&
+      args.verify !== null &&
+      (typeof args.verify !== "string" || args.verify.trim() !== "");
+    if (hasVerify) {
+      if (
+        typeof args.verify === "object" &&
+        !Array.isArray(args.verify) &&
+        typeof (args.verify as Record<string, unknown>).cwd === "string" &&
+        isFullAbsolutePath(((args.verify as Record<string, unknown>).cwd as string).trim())
+      ) {
+        absTargets.push(((args.verify as Record<string, unknown>).cwd as string).trim());
+      } else {
+        return null;
+      }
+    }
+    const edits = parseMaybeArrayForCwdCheck(args.edits, false);
+    if (!edits || edits.length === 0) return null;
+    for (const e of edits) {
+      if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+      const p = (e as Record<string, unknown>).path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
+    }
+  } else if (toolName === "batch_search") {
+    const queries = parseMaybeArrayForCwdCheck(args.queries, false);
+    if (!queries || queries.length === 0) return null;
+    for (const q of queries) {
+      if (!q || typeof q !== "object" || Array.isArray(q)) return null;
+      const p = (q as Record<string, unknown>).path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
+    }
+  } else if (toolName === "run_checks") {
+    const commands = parseMaybeArrayForCwdCheck(args.commands, false);
+    if (!commands || commands.length === 0) return null;
+    for (const c of commands) {
+      if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+      const cCwd = (c as Record<string, unknown>).cwd;
+      if (typeof cCwd !== "string" || !isFullAbsolutePath(cCwd.trim())) return null;
+      absTargets.push(cCwd.trim());
     }
   }
 
+  if (absTargets.length === 0) return null;
+  for (const target of absTargets) {
+    const dir = nearestExistingDirSync(target);
+    if (dir) return dir;
+  }
   return null;
 }
 
@@ -433,13 +533,13 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. bestEffort writes valid files atomically per file, gives closest lines, skips verify on failure. dryRun=false (true validates only). verify shell in cwd after writes (60s/4000 chars default, agy drops at 180s). 8800 UTF-8 bytes total. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
 
   return {
     name: "apply_edits",
     description: preferStringEdits
       ? baseDesc
-      : `${baseDesc} Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create.`,
+      : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -447,6 +547,7 @@ function buildApplyEditsToolDefinition(
         edits: editsSchema,
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
+        diff: { type: "boolean" },
         verify: { type: "string" },
         verifyTimeoutSec: {
           type: "integer",
@@ -496,6 +597,7 @@ export function createAgyFastServer(
   let defaultCwd: string | undefined;
 
   const resolveToolArgs = <T extends { cwd?: string }>(
+    toolName: AgyFastToolName,
     args: Record<string, unknown>,
   ): { ok: true; value: T } | { ok: false; error: string } => {
     if (args.cwd !== undefined && args.cwd !== null && typeof args.cwd !== "string") {
@@ -520,6 +622,13 @@ export function createAgyFastServer(
         scriptPluginRoot,
       );
       if (pluginFallbackDir) {
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        if (inferred) {
+          return {
+            ok: true,
+            value: { ...args, cwd: inferred } as unknown as T,
+          };
+        }
         return {
           ok: false,
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Pass the active workspace root explicitly in 'cwd'.`,
@@ -527,6 +636,13 @@ export function createAgyFastServer(
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        if (inferred) {
+          return {
+            ok: true,
+            value: { ...args, cwd: inferred } as unknown as T,
+          };
+        }
         return {
           ok: false,
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Pass the active workspace root explicitly in 'cwd'.`,
@@ -645,7 +761,7 @@ export function createAgyFastServer(
       },
     }),
     async (args) => {
-      const resolved = resolveToolArgs<BatchSearchInput>(args);
+      const resolved = resolveToolArgs<BatchSearchInput>("batch_search", args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
       return runBatchSearch(resolved.value);
     },
@@ -656,7 +772,7 @@ export function createAgyFastServer(
     server.registerTool(
     () => applySchemaCompat(buildApplyEditsToolDefinition(hostCompat)),
     async (args) => {
-      const resolved = resolveToolArgs<ApplyEditsInput>(args);
+      const resolved = resolveToolArgs<ApplyEditsInput>("apply_edits", args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
       return runApplyEdits(resolved.value);
     },
@@ -709,7 +825,7 @@ export function createAgyFastServer(
       },
     }),
     async (args) => {
-      const resolved = resolveToolArgs<ReadSlicesInput>(args);
+      const resolved = resolveToolArgs<ReadSlicesInput>("read_slices", args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
       return runReadSlices(resolved.value);
     },
@@ -738,7 +854,7 @@ export function createAgyFastServer(
       },
     }),
     async (args) => {
-      const resolved = resolveToolArgs<QuickOutlineInput>(args);
+      const resolved = resolveToolArgs<QuickOutlineInput>("quick_outline", args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
       return runQuickOutline(resolved.value);
     },
@@ -750,7 +866,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) hides pass logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; commands that cannot start are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; commands that cannot start are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -779,7 +895,7 @@ export function createAgyFastServer(
       },
     }),
     async (args) => {
-      const resolved = resolveToolArgs<RunChecksInput>(args);
+      const resolved = resolveToolArgs<RunChecksInput>("run_checks", args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
       return runChecks(resolved.value);
     },

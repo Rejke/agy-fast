@@ -1,28 +1,35 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
+  buildGithubCompareUrl,
   buildGithubReleaseUrl,
   clearSkippedVersion,
   compareSemver,
   consumeSnapshotUpdateNotice,
   detectInstallKind,
+  detectTagHijack,
   extractGithubSlug,
   fetchLatestRemoteVersion,
   getHomeDir,
+  getUpdaterPaths,
+  parseSha256Sums,
   pickLatestSemverTag,
   readInstalledVersion,
   readUpdateState,
+  resolveUpdaterSettings,
   runPluginUpdate,
   shouldTriggerBackgroundCheck,
   skipUpdateVersion,
   UPDATER_OPTIONAL_FILES,
   UPDATER_RUNTIME_FILES,
   validateRepoUrl,
+  verifyStagedChecksums,
   verifyStagedPlugin,
   writeUpdateState,
 } from "../src/utils/updater-core.js";
@@ -35,6 +42,10 @@ describe("updater optional files", () => {
   it("includes README.zh-TW.md in the optional updater file set", () => {
     assert.ok(UPDATER_OPTIONAL_FILES.includes("README.zh-TW.md"));
   });
+
+  it("includes README.ja.md in the optional updater file set", () => {
+    assert.ok(UPDATER_OPTIONAL_FILES.includes("README.ja.md"));
+  });
 });
 
 function makeNoGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -46,11 +57,12 @@ function makeNoGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return { ...cleaned, PATH: "", ...extra };
 }
 
-function git(cwd: string, args: string[]): string {
+function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    ...(env ? { env } : {}),
   });
 }
 
@@ -188,6 +200,18 @@ describe("auto-updater", () => {
       env: { ...envBase, AGY_FAST_AUTO_UPDATE: "off" },
     });
     assert.equal(disabledRes.status, "skipped-disabled");
+    assert.equal(await readInstalledVersion(pluginDir), "0.2.0");
+
+    // 1b. Default (unset AGY_FAST_AUTO_UPDATE and empty config.json) resolves to notify-only (no silent code overwrite)
+    const defaultSettings = await resolveUpdaterSettings(envBase);
+    assert.equal(defaultSettings.mode, "notify");
+    const defaultBgRes = await runPluginUpdate({
+      pluginDir,
+      background: true,
+      env: envBase,
+    });
+    assert.equal(defaultBgRes.status, "available");
+    assert.equal(defaultBgRes.latestVersion, "0.3.0");
     assert.equal(await readInstalledVersion(pluginDir), "0.2.0");
 
     // 2. Notify mode reports available update without overwriting files
@@ -1137,5 +1161,422 @@ rl.on("line", (line) => {
     await fs.mkdir(path.dirname(linkedPluginDir), { recursive: true });
     await fs.symlink(outsideWithSrc, linkedPluginDir, process.platform === "win32" ? "junction" : "dir");
     assert.equal(await detectInstallKind(linkedPluginDir), "symlink");
+  });
+
+  it("isolates update-state and locks per pluginDir across primary, GEMINI_HOME, and --target installs without splitting config.json", async () => {
+    const fakeHome = path.join(rootTmp, "home-multi-install");
+    const primaryPluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "agy-fast");
+    const isoGeminiHome = path.join(rootTmp, "isolated-gemini-home");
+    const isoPluginDir = path.join(isoGeminiHome, "config", "plugins", "agy-fast");
+    const projectPluginDir = path.join(rootTmp, "proj-repo", ".agents", "plugins", "agy-fast");
+    const sharedCacheDir = path.join(fakeHome, ".gemini", "cache", "agy-fast");
+
+    await copyRuntimeFixture(primaryPluginDir, "0.2.0", "release-0.2.0");
+    await copyRuntimeFixture(isoPluginDir, "0.2.0", "release-0.2.0");
+    await copyRuntimeFixture(projectPluginDir, "0.2.0", "release-0.2.0");
+
+    // Deliberately omit AGY_FAST_CACHE_DIR to exercise default multi-install cache isolation
+    const envBase: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      GEMINI_HOME: isoGeminiHome,
+      AGY_FAST_REPO: originRepoUrl,
+      AGY_FAST_AUTO_UPDATE: "auto",
+    };
+    delete envBase.AGY_FAST_CACHE_DIR;
+
+    // 1. Primary install resolves to root update-state.json; non-default installs resolve to distinct installs/<hash>/ files; config.json stays shared
+    const primaryPaths = getUpdaterPaths(envBase, primaryPluginDir);
+    const isoPaths = getUpdaterPaths(envBase, isoPluginDir);
+    const projPaths = getUpdaterPaths(envBase, projectPluginDir);
+    assert.equal(primaryPaths.stateFile, path.join(sharedCacheDir, "update-state.json"));
+    assert.equal(primaryPaths.configFile, isoPaths.configFile);
+    assert.equal(isoPaths.configFile, projPaths.configFile);
+    assert.notEqual(isoPaths.stateFile, primaryPaths.stateFile);
+    assert.notEqual(projPaths.stateFile, primaryPaths.stateFile);
+    assert.notEqual(isoPaths.stateFile, projPaths.stateFile);
+    assert.notEqual(isoPaths.lockFile, primaryPaths.lockFile);
+
+    // 2. Updating isolated GEMINI_HOME install must NOT mark primary as checked/notified or block primary auto-update
+    const isoUpd = await runPluginUpdate({ pluginDir: isoPluginDir, background: true, env: envBase });
+    assert.equal(isoUpd.status, "updated");
+    assert.equal(await readInstalledVersion(isoPluginDir), "0.3.0");
+    assert.equal(await readInstalledVersion(primaryPluginDir), "0.2.0");
+    const primaryStateBefore = await readUpdateState(envBase, primaryPluginDir);
+    assert.deepEqual(primaryStateBefore, {});
+    assert.equal(shouldTriggerBackgroundCheck(primaryStateBefore, Date.now(), 24 * 3600 * 1000), true);
+
+    // Active lock on isolated install must NOT block updating primary
+    await fs.mkdir(path.dirname(isoPaths.lockFile), { recursive: true });
+    await fs.writeFile(
+      isoPaths.lockFile,
+      JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+      "utf8",
+    );
+    const primaryUpd = await runPluginUpdate({ pluginDir: primaryPluginDir, background: true, env: envBase });
+    assert.equal(primaryUpd.status, "updated");
+    assert.equal(await readInstalledVersion(primaryPluginDir), "0.3.0");
+    await fs.rm(isoPaths.lockFile, { force: true });
+
+    // Both isolated AND primary installs independently emit their own one-shot SessionStart auto-updated notice
+    const isoHook1 = await runSessionStartHook(
+      path.join(isoPluginDir, "dist", "session-start.mjs"),
+      REPO_ROOT,
+      { ...envBase, AGY_FAST_UPDATE_INTERVAL_HOURS: "24" },
+    );
+    assert.equal(isoHook1.code, 0);
+    assert.match(
+      JSON.parse(isoHook1.stdout).injectSteps[0].systemMessage.systemMessage as string,
+      /Auto-updated v0\.2\.0 -> v0\.3\.0/,
+    );
+    const primaryHook1 = await runSessionStartHook(
+      path.join(primaryPluginDir, "dist", "session-start.mjs"),
+      REPO_ROOT,
+      { ...envBase, AGY_FAST_UPDATE_INTERVAL_HOURS: "24" },
+    );
+    assert.equal(primaryHook1.code, 0);
+    assert.match(
+      JSON.parse(primaryHook1.stdout).injectSteps[0].systemMessage.systemMessage as string,
+      /Auto-updated v0\.2\.0 -> v0\.3\.0/,
+    );
+    // Neither emits the notice a second time
+    const primaryHook2 = await runSessionStartHook(
+      path.join(primaryPluginDir, "dist", "session-start.mjs"),
+      REPO_ROOT,
+      { ...envBase, AGY_FAST_UPDATE_INTERVAL_HOURS: "24" },
+    );
+    assert.doesNotMatch(
+      JSON.parse(primaryHook2.stdout).injectSteps[0].systemMessage.systemMessage as string,
+      /Auto-updated v0\.2\.0 -> v0\.3\.0/,
+    );
+
+    // 3. Skipping v0.3.0 on project --target install via updater CLI/install.mjs only affects project install, and doctor --target reads its isolated state
+    execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "update", "--skip-version", "0.3.0", "--target", projectPluginDir],
+      { env: envBase, encoding: "utf8" },
+    );
+    assert.equal((await readUpdateState(envBase, projectPluginDir)).skippedVersion, "0.3.0");
+    assert.equal((await readUpdateState(envBase, primaryPluginDir)).skippedVersion, undefined);
+    const projDoctorOut = execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "doctor", "--target", projectPluginDir],
+      { env: envBase, encoding: "utf8" },
+    );
+    assert.match(projDoctorOut, /skipped: v0\.3\.0/);
+    const primaryDoctorOut = execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "doctor", "--target", primaryPluginDir],
+      { env: envBase, encoding: "utf8" },
+    );
+    assert.doesNotMatch(primaryDoctorOut, /skipped: v0\.3\.0/);
+    const isoDoctorOut = execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "doctor", "--target", isoPluginDir],
+      { env: envBase, encoding: "utf8" },
+    );
+    assert.doesNotMatch(isoDoctorOut, /skipped: v0\.3\.0/);
+    assert.doesNotMatch(isoDoctorOut, /not checked yet/);
+
+    // 4. Symlinked isolated GEMINI_HOME profile pointing to primary shares primary's canonical stateFile
+    const linkedGeminiPluginDir = path.join(rootTmp, "linked-gemini-home", "config", "plugins", "agy-fast");
+    await fs.mkdir(path.dirname(linkedGeminiPluginDir), { recursive: true });
+    await fs.symlink(
+      primaryPluginDir,
+      linkedGeminiPluginDir,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    assert.equal(getUpdaterPaths(envBase, linkedGeminiPluginDir).stateFile, primaryPaths.stateFile);
+
+    // 5. Symlinked parent directory with non-existent leaf resolves to the same state key as its canonical path
+    const realParent = path.join(rootTmp, "real-parent-for-key");
+    const linkParent = path.join(rootTmp, "link-parent-for-key");
+    await fs.mkdir(realParent, { recursive: true });
+    await fs.symlink(
+      realParent,
+      linkParent,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    assert.equal(
+      getUpdaterPaths(envBase, path.join(linkParent, "future-plugin")).stateFile,
+      getUpdaterPaths(envBase, path.join(realParent, "future-plugin")).stateFile,
+    );
+  });
+
+  it("defends against release tag hijacking, peels annotated tag commit SHAs, and verifies SHA256SUMS.txt", async () => {
+    // 1. pickLatestSemverTag peels annotated ^{} tags to their true commit SHA and keeps tagObjectSha
+    const peeled = pickLatestSemverTag(
+      [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v0.2.0",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/v0.2.0^{}",
+      ].join("\n"),
+    );
+    assert.deepEqual(peeled, {
+      tag: "v0.2.0",
+      version: "0.2.0",
+      commitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tagObjectSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    const lightweight = pickLatestSemverTag(
+      "cccccccccccccccccccccccccccccccccccccccc refs/tags/v0.2.1\n",
+    );
+    assert.deepEqual(lightweight, {
+      tag: "v0.2.1",
+      version: "0.2.1",
+      commitSha: "cccccccccccccccccccccccccccccccccccccccc",
+    });
+
+    // 2. buildGithubCompareUrl formats compare diff links cleanly
+    assert.equal(
+      buildGithubCompareUrl("https://github.com/INK-Q/agy-fast.git", "0.3.2", "v0.3.3"),
+      "https://github.com/INK-Q/agy-fast/compare/v0.3.2...v0.3.3",
+    );
+    assert.equal(
+      buildGithubCompareUrl("https://github.com/INK-Q/agy-fast.git", "0.3.3", "v0.3.3"),
+      undefined,
+    );
+
+    // 3. detectTagHijack unit checks (including pre-v0.3.4 unpeeled annotated tag migration)
+    const shaA = "1111111111111111111111111111111111111111";
+    const shaB = "2222222222222222222222222222222222222222";
+    const tagObjA = "3333333333333333333333333333333333333333";
+    const tagObjB = "4444444444444444444444444444444444444444";
+    assert.equal(detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaA), null);
+    assert.match(
+      detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaB, tagObjA) ?? "",
+      /possible tag hijack or force re-tag/i,
+    );
+    // Legacy v0.3.3 state (no knownTagCommits) containing unpeeled tag object SHA passes for the same tag
+    assert.equal(
+      detectTagHijack(
+        { latestRef: "v0.5.0", lastAppliedVersion: "0.5.0", lastAppliedCommit: tagObjA },
+        "v0.5.0",
+        shaA,
+        tagObjA,
+      ),
+      null,
+    );
+    assert.equal(
+      detectTagHijack(
+        { availableRef: "v0.5.0", availableCommit: tagObjA },
+        "v0.5.0",
+        shaA,
+        tagObjA,
+      ),
+      null,
+    );
+    // Legacy v0.3.3 state still rejects a force re-tag pointing to a different tag object + commit
+    assert.match(
+      detectTagHijack(
+        { latestRef: "v0.5.0", lastAppliedVersion: "0.5.0", lastAppliedCommit: tagObjA },
+        "v0.5.0",
+        shaB,
+        tagObjB,
+      ) ?? "",
+      /possible tag hijack or force re-tag/i,
+    );
+
+    // 4. End-to-end live tag hijack (force re-tag) is refused even under force: true
+    const hijackBare = path.join(rootTmp, "hijack-origin.git");
+    const hijackWork = path.join(rootTmp, "hijack-work");
+    await fs.mkdir(hijackBare, { recursive: true });
+    await fs.mkdir(hijackWork, { recursive: true });
+    git(hijackBare, ["init", "--bare"]);
+    const hijackRepoUrl = pathToFileURL(hijackBare).href;
+
+    git(hijackWork, ["init", "-b", "main"]);
+    git(hijackWork, ["config", "user.email", "test@example.com"]);
+    git(hijackWork, ["config", "user.name", "Test"]);
+    git(hijackWork, ["remote", "add", "origin", hijackRepoUrl]);
+
+    await copyRuntimeFixture(hijackWork, "0.5.0", "legit-0.5.0");
+    git(hijackWork, ["add", "."]);
+    git(hijackWork, ["commit", "-m", "release v0.5.0"]);
+    git(hijackWork, ["tag", "-a", "v0.5.0", "-m", "v0.5.0"]);
+    git(hijackWork, ["push", "origin", "main", "--tags"]);
+    const legitCommit = git(hijackWork, ["rev-parse", "HEAD"]).trim();
+
+    const targetPlugin = path.join(rootTmp, "hijack-home", ".gemini", "config", "plugins", "agy-fast");
+    const targetCache = path.join(rootTmp, "hijack-home", ".gemini", "cache", "agy-fast");
+    await copyRuntimeFixture(targetPlugin, "0.2.0", "installed-0.2.0");
+    const hijackEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: path.join(rootTmp, "hijack-home"),
+      USERPROFILE: path.join(rootTmp, "hijack-home"),
+      AGY_FAST_CACHE_DIR: targetCache,
+      AGY_FAST_REPO: hijackRepoUrl,
+    };
+
+    // First observation records pinned commit SHA for v0.5.0
+    const check1 = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      checkOnly: true,
+      env: hijackEnv,
+    });
+    assert.equal(check1.status, "available");
+    assert.equal(check1.commitSha, legitCommit);
+    const pinnedState = await readUpdateState(hijackEnv, targetPlugin);
+    assert.equal(pinnedState.knownTagCommits?.["v0.5.0"], legitCommit);
+
+    // Build valid SHA256SUMS.txt for legit v0.5.0 before hijacking
+    const sumLines = [
+      "# agy-fast release checksums",
+      "# tag: v0.5.0",
+      `# commit: ${legitCommit}`,
+    ];
+    for (const rel of UPDATER_RUNTIME_FILES) {
+      const digest = crypto
+        .createHash("sha256")
+        .update(await fs.readFile(path.join(hijackWork, rel)))
+        .digest("hex");
+      sumLines.push(`${digest}  ${rel}`);
+    }
+    const validSums = `${sumLines.join("\n")}\n`;
+
+    // Verify parseSha256Sums & verifyStagedChecksums guards
+    assert.throws(() => parseSha256Sums(`${"a".repeat(64)}  ../escape.js\n`), /Unsafe relative path/);
+    const okSums = await verifyStagedChecksums(hijackWork, validSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(okSums.ok, true);
+    assert.equal(okSums.verifiedCount, UPDATER_RUNTIME_FILES.length);
+
+    const badCommitSums = await verifyStagedChecksums(hijackWork, validSums, {
+      tag: "v0.5.0",
+      commitSha: shaB,
+    });
+    assert.equal(badCommitSums.ok, false);
+    assert.match(badCommitSums.reason ?? "", /commit mismatch/i);
+
+    const missingFileSums = validSums
+      .split("\n")
+      .filter((l) => !l.endsWith("dist/mcp-server.mjs"))
+      .join("\n");
+    const missRes = await verifyStagedChecksums(hijackWork, missingFileSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(missRes.ok, false);
+    assert.match(missRes.reason ?? "", /missing required runtime file: dist\/mcp-server\.mjs/i);
+
+    const tamperedSums = validSums.replace(
+      /^[0-9a-f]{64}  dist\/mcp-server\.mjs$/m,
+      `${"0".repeat(64)}  dist/mcp-server.mjs`,
+    );
+    const tamperRes = await verifyStagedChecksums(hijackWork, tamperedSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(tamperRes.ok, false);
+    assert.match(tamperRes.reason ?? "", /checksum mismatch for dist\/mcp-server\.mjs/i);
+
+    // Live runPluginUpdate with tampered checksums refuses update; valid checksums succeeds
+    const liveTamper = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      env: hijackEnv,
+      checksumsText: tamperedSums,
+    });
+    assert.equal(liveTamper.status, "error");
+    assert.match(liveTamper.message, /checksum mismatch/i);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+
+    // AGY_FAST_REQUIRE_CHECKSUMS=1 refuses when no GitHub release checksums asset is available
+    const requireMissing = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      env: { ...hijackEnv, AGY_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireMissing.status, "error");
+    assert.match(requireMissing.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+
+    // Valid checksums pass end-to-end even when host git config sets core.autocrlf=true (Windows default)
+    const crlfHome = path.join(rootTmp, "hijack-valid-home");
+    const validTargetPlugin = path.join(crlfHome, ".gemini", "config", "plugins", "agy-fast");
+    const crlfGitConfig = path.join(crlfHome, ".gitconfig");
+    await copyRuntimeFixture(validTargetPlugin, "0.2.0", "installed-0.2.0");
+    await fs.writeFile(crlfGitConfig, "[safe]\n\tdirectory = *\n[core]\n\tautocrlf = true\n", "utf8");
+    const crlfEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: crlfHome,
+      USERPROFILE: crlfHome,
+      GIT_CONFIG_GLOBAL: crlfGitConfig,
+      AGY_FAST_CACHE_DIR: path.join(crlfHome, ".gemini", "cache", "agy-fast"),
+    };
+    // Confirm a plain git clone under crlfEnv really converts LF -> CRLF, proving our -c override is exercised
+    const controlClone = path.join(rootTmp, "crlf-control-clone");
+    git(rootTmp, ["clone", "--depth", "1", "--branch", "v0.5.0", "--", hijackRepoUrl, controlClone], crlfEnv);
+    const controlLicense = await fs.readFile(path.join(controlClone, "LICENSE"), "utf8");
+    assert.ok(controlLicense.includes("\r\n"), "control clone with core.autocrlf=true should check out CRLF");
+
+    // Also seed legacy pre-v0.3.4 availableCommit with unpeeled annotated tag object SHA to verify smooth migration
+    const legitTagObjSha = git(hijackWork, ["rev-parse", "refs/tags/v0.5.0"]).trim();
+    assert.notEqual(legitTagObjSha, legitCommit, "v0.5.0 fixture should be an annotated tag");
+    await writeUpdateState(
+      {
+        availableRef: "v0.5.0",
+        availableVersion: "0.5.0",
+        availableCommit: legitTagObjSha,
+      },
+      crlfEnv,
+      validTargetPlugin,
+    );
+
+    const validUpd = await runPluginUpdate({
+      pluginDir: validTargetPlugin,
+      env: crlfEnv,
+      checksumsText: validSums,
+    });
+    assert.equal(validUpd.status, "updated");
+    assert.equal(validUpd.checksumVerified, true);
+    assert.match(validUpd.message, /SHA-256 verified/);
+    assert.equal(await readInstalledVersion(validTargetPlugin), "0.5.0");
+    const migratedState = await readUpdateState(crlfEnv, validTargetPlugin);
+    assert.equal(migratedState.knownTagCommits?.["v0.5.0"], legitCommit);
+
+    // Also verify legacy v0.3.3 already-applied state (unpeeled tag object SHA in lastAppliedCommit) migrates cleanly
+    const legacyAppliedHome = path.join(rootTmp, "hijack-legacy-applied-home");
+    const legacyAppliedPlugin = path.join(legacyAppliedHome, ".gemini", "config", "plugins", "agy-fast");
+    await copyRuntimeFixture(legacyAppliedPlugin, "0.5.0", "installed-0.5.0");
+    const legacyAppliedEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: legacyAppliedHome,
+      USERPROFILE: legacyAppliedHome,
+      AGY_FAST_CACHE_DIR: path.join(legacyAppliedHome, ".gemini", "cache", "agy-fast"),
+    };
+    await writeUpdateState(
+      {
+        latestRef: "v0.5.0",
+        lastAppliedVersion: "0.5.0",
+        lastAppliedCommit: legitTagObjSha,
+      },
+      legacyAppliedEnv,
+      legacyAppliedPlugin,
+    );
+    const legacyCheck = await runPluginUpdate({
+      pluginDir: legacyAppliedPlugin,
+      checkOnly: true,
+      env: legacyAppliedEnv,
+    });
+    assert.equal(legacyCheck.status, "up-to-date");
+    const legacyMigratedState = await readUpdateState(legacyAppliedEnv, legacyAppliedPlugin);
+    assert.equal(legacyMigratedState.knownTagCommits?.["v0.5.0"], legitCommit);
+
+    // Now force-move v0.5.0 to a new malicious commit -> updater refuses BOTH normal & force updates
+    await fs.writeFile(path.join(hijackWork, "rules", "AGENTS.md"), "# hijacked rules\n", "utf8");
+    git(hijackWork, ["add", "."]);
+    git(hijackWork, ["commit", "-m", "hijacked commit"]);
+    git(hijackWork, ["tag", "-fa", "v0.5.0", "-m", "hijacked v0.5.0"]);
+    git(hijackWork, ["push", "-f", "origin", "refs/tags/v0.5.0"]);
+
+    const hijackedCheck = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      force: true,
+      env: hijackEnv,
+    });
+    assert.equal(hijackedCheck.status, "error");
+    assert.match(hijackedCheck.message, /possible tag hijack or force re-tag/i);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
   });
 });

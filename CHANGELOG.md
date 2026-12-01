@@ -5,6 +5,125 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.3.4] - 2026-12-01
+
+### Security & Reliability
+
+- **Notify-only background update checks by default (`src/utils/updater-core.ts`, `scripts/install.mjs`)**
+  - Changed the default `autoUpdate` mode from `auto` to `notify` so background checks only inspect GitHub release tags and surface a one-time session notice without silently replacing local executable files (`dist/*.mjs` / `rules/AGENTS.md`). Users who want background auto-apply can opt in explicitly via `config --auto-update auto` or `AGY_FAST_AUTO_UPDATE=auto` (existing explicit `config.json` preferences are preserved).
+- **Default workspace `cwd` write boundary for `apply_edits` & Plan Mode guard (`src/tools/apply-edits.ts`, `rules/AGENTS.md`, `scripts/install.mjs`)**
+  - Rejected `apply_edits` file writes and `verify.cwd` targets that escape workspace `cwd` (including `../`, out-of-workspace absolute paths, and symlink/directory-symlink escapes) by default with `0` files modified, while preserving in-workspace symlinks and `..hidden` filenames and supporting explicit opt-out via `AGY_FAST_ALLOW_OUTSIDE_CWD=1` (`0 B` MCP schema cost).
+  - Explicitly instructed agents in `rules/AGENTS.md` and `mcp-config --rules` never to invoke `apply_edits` (or write-side `run_checks`) during read-only Plan Mode.
+- **Anti-tag-hijacking, `SHA256SUMS.txt` integrity checks, SLSA provenance & pinned Action SHAs (`src/utils/updater-core.ts`, `scripts/install.mjs`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`, `.gitattributes`, `SECURITY.md`, `CONTRIBUTING.md`)**
+  - Fixed annotated-tag commit SHA peeling (`git ls-remote --tags` + `^{}` resolution in `pickLatestSemverTag`), persisted `knownTagCommits` in `update-state.json` to hard-refuse force re-tagged / hijacked release tags (even under `--force`, with safe pre-`v0.3.4` unpeeled annotated tag object SHA migration), verified cloned `stagingDir` `HEAD` equals the observed commit SHA fail-closed (blocking fetch-time TOCTOU hijacking), enforced LF checkouts (`-c core.autocrlf=false -c core.eol=lf` + root `.gitattributes`) so Windows hosts with default `core.autocrlf=true` match Linux-generated `SHA256SUMS.txt` digests verified via constant-time `timingSafeEqual` (strict opt-in via `AGY_FAST_REQUIRE_CHECKSUMS=1`), and printed target commit SHA + GitHub compare diff URL in `update --prompt` / `update --check`.
+  - Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-char commit SHAs, enforced `package-lock.json` and `SERVER_VERSION` parity in `release.yml`, added `SHA256SUMS.txt` release assets + `actions/attest-build-provenance` SLSA attestations, added an opt-in zero-token npm OIDC `--provenance` publish job (`vars.NPM_TRUSTED_PUBLISHING == 'true'`), and expanded `SECURITY.md` with a 2-minute independent supply-chain audit guide.
+
+### Added
+
+- **Opt-in `--bin-shim` / `--bin-shim-dir` CLI shims (`scripts/install.mjs`, `test/bin-shim.test.ts`, #111, thanks `@1-pluto1`, Closes #96)**
+  - Added opt-in `--bin-shim` / `--bin-shim-dir <dir>` installation support creating `agy-fast` and `agy-fast-mcp` shims on `PATH` (POSIX symlinks + Windows `.cmd` trampolines supporting non-ASCII paths), with ownership safety guards and full `doctor` / `update` / `uninstall` lifecycle wiring.
+- **Compact 1-line trailing pass summaries in `run_checks` (`src/tools/run-checks.ts`, `src/utils/output-filter.ts`, `src/mcp-server-core.ts`, #112, thanks `@1-pluto1`, Closes #59)**
+  - Preserved compact 1-line trailing pass summaries (test counts, build/typecheck output summaries) in `run_checks` `compact` mode with water-fill shrinking and spill integration within the `8,800 B` UTF-8 budget.
+- **Python decorator metadata in `quick_outline` / `read_slices` (`src/tools/read-slices.ts`, #106, thanks `@lnb-git`)**
+  - Surfaced Flask/FastAPI routes, `@dataclass`, and `@pytest.fixture` decorator metadata in Python outlines, with non-route receiver guards, escaped-newline rejection, and PEP 614/701 f-string handling.
+- **Pytest progress collapsing & generalized error headers in `output-filter` (`src/utils/output-filter.ts`, #104, thanks `@lnb-git`)**
+  - Collapsed noisy pytest progress output while preserving failure/error/xfail markers and generalized `Error`/`Exception`/`ExceptionGroup` root-cause headers, and eliminated `.py::` ReDoS backtracking.
+- **Tab-vs-space & indentation mismatch diagnostics in `apply_edits` (`src/tools/apply-edits.ts`, #50, thanks `@wathing-wind`)**
+  - Diagnosed tab-vs-space and indentation mismatches on failed edit targets with visible `→` tab markers and bounded scan budgets.
+- **Actionable MCP-vs-CLI misuse hints (`src/cli-runner.ts`, #123, thanks `@f22363712-dotcom`)**
+  - Added actionable CLI error hints when callers pass MCP-only JSON keys/flags to `--cli` subcommands, plus Unicode payload path and `--file` byte-limit regression tests (`test/cli-runner.test.ts`, #118, thanks `@pzy19-prog`).
+- **Japanese documentation (`README.ja.md`, `package.json`, `scripts/install.mjs`, `src/utils/updater-core.ts`, #117, thanks `@dgtlchika`)**
+  - Added Japanese README (`README.ja.md`), 4-language navigation switcher across all READMEs, and installer/updater/package registration.
+
+### Fixed
+
+- **Serialized in-process commits, stale snapshot guards & rollback reporting in `apply_edits` (`src/tools/apply-edits.ts`, #102, thanks `@0x7b1e`)**
+  - Serialized concurrent in-process `apply_edits` commits, rejected stale pre-write file/symlink swaps before touching disk, and reported incomplete rollback failures cleanly within the `8,800 B` budget.
+- **Consistent self-overlapping target rejection & line-1 verify-fail badge in `apply_edits` (`src/tools/apply-edits.ts`, #128 & #122, thanks `@acrot0`)**
+  - Rejected ambiguous self-overlapping targets consistently across in-range and drift-recovery paths (#128), and surfaced the `[VERIFY ... — fix before proceeding]` badge on line 1 within the `8,800 B` budget (#122).
+- **BOM-marked UTF-16 decoding in `read_slices` / `quick_outline` (`src/utils/fs-utils.ts`, `src/tools/read-slices.ts`, #121, thanks `@BanszNeo`)**
+  - Decoded BOM-marked UTF-16 LE/BE files cleanly for read-only outlining and slicing (rejecting odd lengths, NULs, and lone surrogates) while keeping `apply_edits` safely rejecting non-UTF-8 writes.
+- **Hardened `install.ps1` CWD isolation & `pwsh` / PowerShell 5.1 parity (`install.ps1`, `test/installer.test.ts`, #43, thanks `@wathing-wind`)**
+  - Isolated piped remote installs (`irm ... | iex`) from arbitrary workspace CWD decoys, tightened manifest/repo checks, and verified home resolution across both `pwsh` and Windows PowerShell 5.1.
+- **Accurate `effectiveTps` numerator in `benchmark` (`src/benchmark-core.ts`, #119, thanks `@ErrantSnow`)**
+  - Aligned `effectiveTps` numerator strictly with timed turns (`timedOutputTokens`).
+- **Raised unminified `dist/mcp-server.mjs` bundle test ceiling (`test/mcp-protocol.test.ts`)**
+  - Raised the internal anti-bloat test cap for the intentionally unminified `dist/mcp-server.mjs` from `512 KiB` to `1 MiB` so future features stay readable and merge-friendly.
+
+### Documentation
+
+- **Antigravity Desktop `v2.34–v2.36` / CLI `v1.5.x` rule-truncation guard, context hygiene `doctor`, degradation-audit `benchmark` metrics & bilingual safety monitor report (`src/utils/snapshot.ts`, `src/session-start.ts`, `scripts/install.mjs`, `src/benchmark-core.ts`, `src/benchmark.ts`, `rules/AGENTS.md`, `docs/SAFETY_MONITOR_ANALYSIS.md`, `docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md`)**
+  - Added `<1 ms` pure-`stat` detection in `SessionStart` (`detectOversizedWorkspaceRuleFiles` / `formatRuleLimitNotice`) warning only when a workspace rule file exceeds Antigravity's `24,000 B` silent truncation cap (`rules.go:736` on Desktop `v2.34–v2.36` / CLI `v1.5.x`, `0 B` overhead otherwise).
+  - Extended explicit `doctor` with read-only `24,000 B` rule-cap checks and Desktop/CLI MCP schema size + disabled-plugin residue checks.
+  - Extended `benchmark` with Turn-1 main-session baseline context, visible thinking-summary empty rate vs. estimated hidden reasoning tokens, solo `update_steps`/`update_focus` turn tracking, and `compare --surfaces` (Desktop 2.0 vs. CLI).
+  - Tightened `rules/AGENTS.md` (with explicit Antigravity `Desktop v2.34–v2.36 / CLI v1.5.x` applicability annotations) to warn against mid-session model/effort/Plan-Mode toggling and solo UI-progress turns, and published a sanitized empirical audit report covering the 3-tier official safety monitor (`agy_tool_safety` → `sir_flash_lite` → `severe_internal_risks_agy`) and `agy-fast`'s compliant batching advantages.
+- **Transparent trade-offs, security boundaries, 628-session Prompt Cache alignment audit & community Awesome Acknowledgments (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`, `README.ja.md`, `docs/ANALYSIS_REPORT*.md`)**
+  - Clarified that while Antigravity's Git/filesystem modified-files list and Git diff viewer work normally, `apply_edits` writes via the external MCP Node process and does not attach to built-in `edit_file` per-step inline diff cards or tool-level checkpoints; explicitly noted `quick_outline` is a zero-dep regex/lexical heuristic index (not a full AST/LSP); added a candid trade-offs FAQ covering least-privilege read-only mode (`--tools batch_search,quick_outline,read_slices`), `--project` per-repo installation for non-coding chat hygiene, and `notify`-by-default update security; added 628-session Prompt Cache prefix alignment tables (including parallel image + text turns); and added a bottom Acknowledgments section featuring community Awesome lists that curated `agy-fast`.
+
+### 简体中文摘要（v0.3.4）
+
+- **供应链安全与防 Tag 劫持全面加固**：后台更新默认改为 **`notify` 仅提醒**（绝不静默替换本机 `dist/*.mjs` 或规则文件，如需自动应用可显式开启 `config --auto-update auto`）；`apply_edits` 默认拦截越出工作区 `cwd` 的写入与 `verify.cwd`（含 `../`、软链接逃逸，`0` 文件改动）并在规则中明示只读 Plan Mode 禁用写工具；修复 annotated tag `^{}` 剥离并持久化 `knownTagCommits` 硬拦截同版本 tag 劫持（含 `--force`，兼容 `v0.3.3` 旧状态平滑迁移），克隆期 fail-closed 核验 `HEAD` 并强制 LF 检出（`-c core.autocrlf=false -c core.eol=lf` + `.gitattributes`）保障 Windows 默认 `core.autocrlf=true` 下 `SHA256SUMS.txt` 校验正常；CI/Release 工作流全部 Action 锁定 40 位 SHA，发版自动产出 `SHA256SUMS.txt` + SLSA 构建溯源证明并预留 npm OIDC 发布；`SECURITY.md` 补充 2 分钟独立自查手册。
+- **Antigravity Desktop `v2.34–v2.36` / CLI `v1.5.x` 专项加固、降智体检与安全审核报告**：`SessionStart` 新增 `<1 ms` 纯 `stat` 24KB 规则超限预警；`doctor` 新增 24KB 规则与禁用插件残留 MCP Schema 检查；`benchmark` 新增首轮主会话基线上下文、思考摘要为空率、独立 UI 轮统计与 `compare --surfaces`（Desktop vs CLI），并对齐 `effectiveTps` 分子统计（#119 感谢 `@ErrantSnow`）；新增中英文脱敏安全审批分析报告 `docs/SAFETY_MONITOR_ANALYSIS*.md` 与 628 会话 Prompt Cache 前缀对齐实测表。
+- **`apply_edits` 并发、安全与诊断全面增强（#102 感谢 `@0x7b1e`；#128/#122 感谢 `@acrot0`；#50 感谢 `@wathing-wind`）**：串行化进程内提交、写前检测外部改动/软链接掉包并在 8,800 B 内完整报告回滚失败（#102）；一致拦截自重叠目标歧义（#128）；失败时首行置顶 `[VERIFY ...]` 徽章（#122）；新增 Tab/空格与缩进不匹配诊断及可见 `→` 制表符标记（#50）。
+- **大纲、测试过滤、UTF-16 与紧凑通过摘要升级（#106/#104 感谢 `@lnb-git`；#112 感谢 `@1-pluto1` Closes #59；#121 感谢 `@BanszNeo`）**：Python 大纲支持 Flask/FastAPI 路由、`@dataclass` 与 `@pytest.fixture` 装饰器元数据（#106）；`output-filter` 折叠 pytest 进度行、保留泛化异常根因并消除 `.py::` ReDoS（#104）；`run_checks` `compact` 模式保留 1 行紧凑通过摘要并衔接溢写（#112）；`read_slices` / `quick_outline` 支持 BOM UTF-16 只读解码（#121）。
+- **安装器、CLI 防呆与四语文档生态（#111 感谢 `@1-pluto1` Closes #96；#43 感谢 `@wathing-wind`；#123 感谢 `@f22363712-dotcom`；#118 感谢 `@pzy19-prog`；#117 感谢 `@dgtlchika`）**：新增可选 `--bin-shim` / `--bin-shim-dir` 自动创建 PATH 垫片（#111）；加固 Windows `install.ps1` `irm | iex` 隔离与 `pwsh`/PS 5.1 兼容（#43）；`--cli` 新增 MCP-vs-CLI 误用提示（#123）及 Unicode/字节上限回归测试（#118）；新增日文版 `README.ja.md`（#117）、同步四语权衡/隐私 FAQ 并在文末新增 Awesome 收录致谢徽章；将未压缩 `dist/mcp-server.mjs` 测试预算上限由 `512 KiB` 上调至 `1 MiB`。
+
+---
+
+## [0.3.3] - 2026-11-29
+
+### Added
+
+- **Zero-dep spill-on-overflow at tool boundaries (`src/utils/spill.ts`, `src/tools/run-checks.ts`, `src/tools/apply-edits.ts`, `src/tools/batch-search.ts`, #113, thanks `@1-pluto1`, Closes #80)**
+  - When `run_checks`, `apply_edits` inline `verify`, or `batch_search` exceeds the inline `<= 8,800 B` UTF-8 budget, full untruncated output is now automatically saved to a private `0o700`/`0o600` spill file under `<cache>/spills/` (capped at 2 MiB/file with 20-file FIFO rotation, strict symlink/owner guards, and a trailing `Full output saved:` footer preserved even when paired with passing `diff: true`; disable via `AGY_FAST_SPILL=0`/`off`).
+- **Compact `+-2`-line `diff: true` output for `apply_edits` (`src/tools/apply-edits.ts`, `src/mcp-server-core.ts`, `src/cli-runner.ts`, #78, thanks `@acrot0`)**
+  - Added optional `diff: true` (and `--cli edit --diff`) emitting compact unified `+-2`-line diff hunks within leftover inline budget without crowding out applied summaries, `verify` diagnostics, or trailing spill footers.
+- **Benchmark Issue #59 hygiene, multimodal split, logical-op packing, and session-kind stratification (`src/benchmark-core.ts`, #93, thanks `@1-pluto1`)**
+  - Surfaced `run_checks` hygiene (`full`-mode & single-cmd counts), multimodal high-context breakdown (tool vs. user media), logical-op packing ratio, and `main / subagent / swarm` session stratification.
+- **Read-only local storage health check in `doctor` (`scripts/install.mjs`)**
+  - Reported tracked local Antigravity `conversations/` DB and `brain/` transcript storage sizes (across `~/.gemini/antigravity*`, `GEMINI_HOME`, T3 Code ACP profiles, and `ANTIGRAVITY_APP_DATA_DIR`, bounded with concurrency + time budget and canonical deduplication) plus `>60`-day stale session counts in explicit `doctor` runs (advisory tip at `>= 2 GiB` or `>= 50` stale sessions; strictly read-only, never deletes user history, skipped on `install`/`update` hot paths).
+- **`--file` / `--from-file <path>` JSON input & actionable CLI flags (`src/cli-runner.ts`, `src/benchmark-core.ts`)**
+  - Added `--file` / `--from-file <path>` JSON payload input (with bounded `fs.open` reads, UTF-8 BOM tolerance, UTF-16 BOM guidance, regular-file validation, duplicate/mixed-flag rejection, and normalized `~/` / relative `--cwd` resolution) across `--cli` subcommands, silently aliased `--query`/`-q` → `--pattern` and `--paths` → `--path` in `--cli search`, fixed `--context <0..10>` usage text, and appended a 1-line `Valid flags:` list to `Unknown option` errors.
+- **Trilingual documentation sync, eager `toolSummary` / portable MCP docs & long-SSE proxy templates (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/ANALYSIS_REPORT*.md`, #91 thanks `@Komorebi-GZM`, #95 thanks `@1-pluto1`)**
+  - Documented Antigravity eager `toolSummary` requirements and canonical `npx -y agy-fast mcp` / `mcp-config --rules` workflows across all three READMEs (#91), synchronized trilingual READMEs, CI/security metadata, and analysis reports (#95), and added copyable static-TCP routing templates (Clash/Mihomo `prepend-rules:` Merge Override, Surge, sing-box) for Antigravity API endpoints to prevent mid-stream `unexpected EOF` / `broken pipe` drops without touching third-party proxy configs.
+
+### Performance & Reliability
+
+- **Safe auto-recovery for unique small line-range drifts in `apply_edits` (`src/tools/apply-edits.ts`)**
+  - When a non-`replaceAll` hunk misses its requested `startLine..endLine` window but has a single globally unique exact match within `<= 50` lines (and passes range & overlap checks), `apply_edits` now applies it automatically and notes `auto-shifted L...->L...` instead of aborting and forcing an extra LLM retry turn (`0 B` schema cost; inverted ranges, ambiguous matches, `replaceAll`, and `>50`-line drifts remain strictly rejected).
+- **Dynamic truncation tips & self-contained absolute-path `cwd` inference (`src/tools/batch-search.ts`, `src/tools/run-checks.ts`, `src/mcp-server-core.ts`)**
+  - Appended compact within-budget footer hints (`... [tip: for broad scans, use outputMode: "files_with_matches" or "count"]` on broad `batch_search` content truncations / `>=40`-match caps without re-truncating fitting output, and `Tip: omit outputMode (defaults to "compact")...` when `run_checks` `full` mode truncates passing stdout).
+  - Allowed omitting `cwd` on hosts without MCP `roots/list` (e.g. Desktop 2.0 / Hub) when every target path in the call is already an explicit full absolute path and no implicit workspace scan or relative `verify` command is requested (preserving all relative-path and `$HOME`/plugin-dir/root safety guards).
+- **~26% leaner `rules/AGENTS.md` + v2.36 safety-review, frontend image-hygiene & anti-`batch=1` calibration (`rules/AGENTS.md`, `README*.md`, #97, thanks `@1-pluto1`)**
+  - Trimmed always-on `rules/AGENTS.md` from `8,466 B` (`v0.3.2`) down to `6,236 B` (`~26%` fewer permanent rule bytes per turn) while raising single-file `quick_outline` threshold to `>800` lines (matching zero-check built-in `read_file`), curbing wasteful single-item MCP calls, guiding callers to omit `startLine`/`endLine` on unique blocks and inspect saved spill footers, refining Rule 3 so frontend/UI developers can directly read 1–2 pixel-level design/UI screenshots in `<150k`-token sessions while still delegating `>150k`/bulk screenshot audits to text-only subagents, keeping Swarm `--cli` & long-SSE/compaction hygiene, and adding trilingual FAQ notes clarifying zero custom agents (no 4x billing), `1/N` serial safety-check batching, and small vs. multi-file task routing.
+
+### Fixed
+
+- **Actionable `apply_edits` batch failures & 0-byte line-count fix (`src/tools/apply-edits.ts`, `src/mcp-server-core.ts`, #100, thanks `@iazrael`)**
+  - Clarified `bestEffort` retry wording and EOF `startLine` diagnostics while preserving drift detection, guarded `lineStarts.pop()` on 0-byte empty files, avoided false `Verify skipped` notices on whitespace-only `verify`, and tightened `apply_edits` failure guidance.
+- **Preserved already-scanned `walkFiles` results on `maxDirs` and timeout budgets (`src/utils/fs-utils.ts`, `test/fs-utils.test.ts`, #108, thanks `@1-pluto1`)**
+  - Tracked per-directory scan outcomes so `walkFiles` retains contiguous lexicographical DFS prefixes up to the truncation boundary instead of discarding already-scanned siblings, improving partial-result recall across `batch_search` fallback, glob, and fuzzy queries.
+- **Hardened `install.sh` / `install.ps1` subcommands, test env isolation, and build/CI checks (`install.sh`, `install.ps1`, `scripts/test.mjs`, `scripts/build.mjs`, `scripts/stress-benchmark.mjs`, `.github/workflows/ci.yml`, #107, thanks `@1-pluto1`)**
+  - Forwarded `mcp`/`mcp-config` directly in both `install.sh` and `install.ps1`, blocked remote-pipe `irm ... | iex` workspace-CWD decoy execution in `install.ps1` with `plugin.json` identity checks and guarded `$env:USERPROFILE` / `${HOME:-}`, stripped `GEMINI_HOME`, `PLUGIN_ROOT`, `AGY_PLUGIN_ROOT`, and `ANTIGRAVITY_*` plus case-insensitive `PATH` in test/stress scripts, marked `dist/benchmark.mjs` and `dist/updater.mjs` executable, and added Windows `install.ps1` PowerShell AST syntax checks to CI.
+- **Per-install updater state/lock isolation & Windows 8.3 canonicalization (`src/utils/updater-core.ts`, `scripts/install.mjs`, #101, thanks `@1-pluto1`)**
+  - Isolated `update-state.json` and `update.lock` per canonical `pluginDir` (using `realpathSync.native` on Windows 8.3 paths) so multiple installations or isolated profiles never collide on update state.
+- **Validated `workspacePaths` preference in `SessionStart` & PowerShell `-NoProfile` (`src/utils/session-workspace.ts`, `src/utils/exec-utils.ts`, #81, thanks `@yzd05`)**
+  - Preferred validated `workspacePaths` when host `cwd` points inside the plugin dir and passed `-NoProfile` when invoking PowerShell on Windows.
+- **Accurate `streamWaitSec` attribution with `update_focus`/`update_steps` & long-cycle diagnostics (`src/benchmark-core.ts`)**
+  - Excluded leading UI progress calls (`update_focus` / `update_steps`) from anchoring `firstGeneric` so single large `apply_edits`/`write_file` decode time is no longer miscounted as multi-tool `streamWaitSec`, prevented `ERROR_MESSAGE` retry-backoff gaps from inflating `longSse60sTurns`/`longSse120sTurns`, and surfaced `Turns >= 300k context`, `Long SSE turns (>=60s / >=120s)`, and `Network/SSE disconnect errors` across benchmark reports.
+
+### 简体中文摘要（v0.3.3）
+
+- **工具边界零依赖超限溢写（#113 感谢 `@1-pluto1`，Closes #80）**：`run_checks`、`apply_edits` 内联 `verify`（含 `diff: true` 通过时保持 footer 末尾锚定）与 `batch_search` 超出 `8.8 KB` 内联上限时，自动将完整输出写入私有 `0o700`/`0o600` 缓存文件（单文件上限 2 MiB、20 份 FIFO 轮转、严格防 symlink/越权校验），并在末尾附带 `Full output saved:` 路径提示（可通过 `AGY_FAST_SPILL=0`/`off` 关闭）。
+- **`apply_edits` 紧凑差异 `diff: true`、批次报错可操作化与行号微漂移自动纠偏（#78 感谢 `@acrot0`；#100 感谢 `@iazrael`）**：新增可选 `+-2` 行紧凑 `diff: true`；优化 `bestEffort` 重试提示与 EOF `startLine` 诊断并修复 0 字节文件行号计数；非 `replaceAll` 且全文件存在唯一精确匹配、偏移 `≤ 50` 行且行号合法无重叠时自动应用并标注 `auto-shifted L...->L...`（`0 B` Schema 成本）。
+- **`walkFiles` 预算截断保底与双平台安装/测试/CI 加固（#108、#107 感谢 `@1-pluto1`）**：`walkFiles` 触发 `maxDirs` 或超时预算时保留连续 DFS 已扫描结果；`install.sh` 与 `install.ps1` 均支持 `mcp`/`mcp-config` 直通、`plugin.json` 身份校验（阻止 `irm | iex` 误执行工作区同名脚本）与空 `HOME`/`USERPROFILE` 防护；`scripts/test.mjs` 隔离宿主环境变量；CI 新增 Windows `install.ps1` PowerShell AST 校验。
+- **常驻规则瘦身 ~26% + v2.36 路由、前端读图分级与三语文档同步（#97/#95 感谢 `@1-pluto1`；#91 感谢 `@Komorebi-GZM`）**：将 `rules/AGENTS.md` 从 `8,466 B`（`v0.3.2`）精简至 `6,236 B`；单文件 `quick_outline` 门槛上调至 `>800` 行对齐免审 `read_file`，抑制低效 `batch=1` 调用并强调唯一代码块免传行号与溢写文件读取指引；Rule 3 改为按上下文与场景分级（`<150k` 允许前端直读 1–2 张像素级 UI/设计稿截图，`>150k` 或批量巡检/OCR 仍委派纯文本子代理）；同步三语 README/分析报告、急加载 `toolSummary` 与标准 `npx -y agy-fast mcp` 文档，并新增 Clash/Mihomo `prepend-rules:`、Surge 与 sing-box 长 SSE 静态分流模板及 v2.36 4x/安全复审 FAQ。
+- **Swarm `--cli` 防呆增强、动态截断提示与全绝对路径免 `cwd` 误报**：`--cli` 新增 `--file` / `--from-file <path>` JSON 输入（有界安全读取、UTF-8 BOM 兼容、Windows UTF-16 BOM 提示与相对 `--cwd` 归一化），静默兼容 `--query`/`-q` 与 `--paths` 并附带 1 行 `Valid flags:` 提示；`batch_search` / `run_checks` 截断自动附带紧凑调优提示；无 `roots/list` 宿主在全部路径均为显式绝对路径时免报 `'cwd' is required`。
+- **多实例更新隔离与 `SessionStart`/PowerShell 加固（#101 感谢 `@1-pluto1`；#81 感谢 `@yzd05`）**：按规范安装目录隔离自动更新状态与锁文件（兼容 Windows 8.3 路径）；优先采用有效 `workspacePaths` 并在 Windows 下透传 PowerShell `-NoProfile`。
+- **`benchmark` 指标升级与 `doctor` 存储盘点（#93 感谢 `@1-pluto1`）**：新增 Issue #59 专项指标（`run_checks` 规范度、工具/用户多模态拆分、逻辑操作打包率与 `main/subagent/swarm` 会话分层），同时修复首位 `update_focus`/`update_steps` 导致的 `streamWaitSec` 虚高并新增 `>=300k` 上下文、长 SSE（`>=60s / >=120s`）与网络断流指标；显式 `doctor` 新增只读并发限时本地存储盘点（覆盖 `antigravity*`、ACP 与 T3）。
+
+---
+
 ## [0.3.2] - 2026-11-26
 
 ### Added
