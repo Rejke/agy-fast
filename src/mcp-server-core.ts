@@ -533,13 +533,13 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Multi-file edits & creates. One edits entry per file; copy exact target. Omit line bounds for a unique target (1-based). bestEffort (auto >=3 files) writes valid files. dryRun validates. verify cmd after writes (60s/4000c, ${MCP_CALL_BUDGET_SEC}s max). diff +-2 lines. 9600B max. Absolute cwd if no roots/list.`;
 
   return {
     name: "apply_edits",
     description: preferStringEdits
       ? baseDesc
-      : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
+      : `${baseDesc} create XOR hunks; overwrite replaces; replaceAll covers scope.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -557,7 +557,7 @@ function buildApplyEditsToolDefinition(
         maxVerifyChars: {
           type: "integer",
           minimum: 300,
-          maximum: 7500,
+          maximum: 8200,
         },
       },
       required: ["edits"],
@@ -722,7 +722,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+        "Parallel search: text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles & minified bundles unless targeted. Absolute cwd if no roots/list. path rel/abs; glob/fileType filter text/regex; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=9400 (9600B max); glob sortBy=path|mtime.",
       inputSchema: {
         type: "object",
         properties: {
@@ -755,7 +755,7 @@ export function createAgyFastServer(
               required: ["type", "pattern"],
             },
           },
-          maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+          maxChars: { type: "integer", minimum: 500, maximum: 9600 },
         },
         required: ["queries"],
       },
@@ -784,16 +784,22 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "read_slices",
       description:
-        "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+        "Direct symbol bodies ('path::fn,Cls.m' or 'path#sym'), batch outlines (filterable), & tiny <=120L slices. For >150 known lines, use parallel read_file (46KB/call, 0 remote check). Absolute cwd if no roots/list. lineRanges: 'path:s-e,s2-e2'. maxChars=9400 (9600B max).",
       inputSchema: {
         type: "object",
         properties: {
           cwd: { type: "string" },
+          symbols: {
+            type: "array",
+            maxItems: 30,
+            items: { type: "string" },
+          },
           outlines: {
             type: "array",
             maxItems: 40,
             items: { type: "string" },
           },
+          filter: { type: "string" },
           slices: {
             type: "array",
             maxItems: 30,
@@ -820,7 +826,7 @@ export function createAgyFastServer(
             maxItems: 30,
             items: { type: "string" },
           },
-          maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+          maxChars: { type: "integer", minimum: 1000, maximum: 9600 },
         },
       },
     }),
@@ -837,7 +843,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "quick_outline",
       description:
-        "Fast symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) before parallel ranged read_file(StartLine, EndLine). Flat paths-only schema. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800 UTF-8 bytes total.",
+        "Symbol line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GD/Go/Rust/Java/MD/JSON/YAML; prefer 3-8 files, or pass filter for up to 40) before ranged read_file or read_slices(symbols). Absolute cwd if no roots/list. maxChars=9400 (9600B max).",
       inputSchema: {
         type: "object",
         properties: {
@@ -848,7 +854,8 @@ export function createAgyFastServer(
             maxItems: 40,
             items: { type: "string" },
           },
-          maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+          filter: { type: "string" },
+          maxChars: { type: "integer", minimum: 1000, maximum: 9600 },
         },
         required: ["paths"],
       },
@@ -866,7 +873,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; commands that cannot start are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        `Run >=2 independent non-interactive shell commands concurrently (for 1 short cmd, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps passing stdout. failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Absolute cwd if no roots/list; command.cwd overrides. maxChars=9400 (9600B max).`,
       inputSchema: {
         type: "object",
         properties: {
@@ -889,7 +896,8 @@ export function createAgyFastServer(
           concurrency: { type: "integer", minimum: 1, maximum: 8 },
           timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
           outputMode: { type: "string", enum: ["compact", "full"] },
-          maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+          failFast: { type: "boolean" },
+          maxChars: { type: "integer", minimum: 500, maximum: 9600 },
         },
         required: ["commands"],
       },

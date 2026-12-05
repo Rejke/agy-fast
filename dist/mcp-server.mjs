@@ -826,6 +826,18 @@ async function runShellCommandAsync(command, options) {
 }
 function spawnAndCollect(commandOrBin, args, shell, options) {
   const startMs = Date.now();
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    });
+  }
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
   return new Promise((resolve) => {
@@ -834,6 +846,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -862,8 +875,8 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     }
     let settleFallbackTimer = null;
     let sigkillTimer = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const triggerKill = () => {
+      if (settled || sigkillTimer || settleFallbackTimer) return;
       sigkillTimer = killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -871,18 +884,38 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         finish(null, "SIGKILL");
       }, 1500);
       settleFallbackTimer.unref();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      aborted = true;
+      triggerKill();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
     }, Math.max(100, options.timeoutMs));
     timer.unref();
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
       if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       resolve({
         exitCode,
         signal,
         timedOut,
+        ...aborted ? { aborted: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -986,6 +1019,41 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".idea",
   "vendor"
 ]);
+var DEFAULT_IGNORE_FILE_NAMES = /* @__PURE__ */ new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "poetry.lock",
+  "uv.lock",
+  "flake.lock",
+  "npm-shrinkwrap.json",
+  "shrinkwrap.yaml"
+]);
+var DEFAULT_IGNORE_FILE_SUFFIXES = [
+  ".min.js",
+  ".min.mjs",
+  ".min.cjs",
+  ".min.css",
+  ".bundle.js",
+  ".chunk.js",
+  ".js.map",
+  ".css.map",
+  ".mjs.map"
+];
+function isDefaultIgnoredFile(filePath) {
+  const base = path2.basename(filePath);
+  if (DEFAULT_IGNORE_FILE_NAMES.has(base)) return true;
+  const lower = base.toLowerCase();
+  for (const suffix of DEFAULT_IGNORE_FILE_SUFFIXES) {
+    if (lower.endsWith(suffix)) return true;
+  }
+  return false;
+}
 function expandHome(inputPath) {
   if (inputPath === "~") return os2.homedir();
   if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
@@ -1204,6 +1272,9 @@ async function walkFiles(rootDir, options = {}) {
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
+  const dirCache = options.dirCache;
+  const maxDirCacheEntries = options.maxDirCacheEntries !== void 0 && Number.isFinite(options.maxDirCacheEntries) && options.maxDirCacheEntries > 0 ? Math.max(1, Math.trunc(options.maxDirCacheEntries)) : 1e4;
+  const normalizedRootDir = path2.resolve(rootDir);
   const timeoutMs = options.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? Math.max(1, Math.trunc(options.timeoutMs)) : null;
   const deadline = timeoutMs !== null ? Date.now() + timeoutMs : null;
   const maxDirs = options.maxDirs !== void 0 && Number.isFinite(options.maxDirs) && options.maxDirs > 0 ? Math.max(1, Math.trunc(options.maxDirs)) : null;
@@ -1257,16 +1328,45 @@ async function walkFiles(rootDir, options = {}) {
     }
   }, timeoutMs) : null;
   timeoutTimer?.unref();
+  const toSortedWalkEntries = (raw) => {
+    const mapped = raw.map((e) => ({
+      name: e.name,
+      isDirectory: e.isDirectory(),
+      isFile: e.isFile()
+    }));
+    mapped.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    return mapped;
+  };
   const readDirBounded = async (dir) => {
     if (!canStartRead()) return { status: stoppedStatus() };
     if (maxDirs !== null && visitedDirs >= maxDirs) {
       return { status: "dirs_limit" };
+    }
+    const cachedPromise = dirCache?.get(dir);
+    if (cachedPromise) {
+      visitedDirs++;
+      if (maxDirs !== null && visitedDirs >= maxDirs) {
+        drainWaiters();
+      }
+      const entries = await cachedPromise;
+      if (!canStartRead()) return { status: stoppedStatus() };
+      return entries === null ? { status: "error" } : { status: "scanned", entries };
     }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise((resolve) => waitQueue.push(resolve));
       if (!canStartRead()) return { status: stoppedStatus() };
       if (maxDirs !== null && visitedDirs >= maxDirs) {
         return { status: "dirs_limit" };
+      }
+      const afterWaitCached = dirCache?.get(dir);
+      if (afterWaitCached) {
+        visitedDirs++;
+        if (maxDirs !== null && visitedDirs >= maxDirs) {
+          drainWaiters();
+        }
+        const entries = await afterWaitCached;
+        if (!canStartRead()) return { status: stoppedStatus() };
+        return entries === null ? { status: "error" } : { status: "scanned", entries };
       }
     }
     if (!canStartRead()) return { status: stoppedStatus() };
@@ -1278,11 +1378,14 @@ async function walkFiles(rootDir, options = {}) {
       drainWaiters();
     }
     activeReaddirs++;
+    let readPromise;
     try {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
-      return { status: "scanned", entries };
-    } catch {
-      return { status: "error" };
+      readPromise = fs.readdir(dir, { withFileTypes: true }).then(toSortedWalkEntries).catch(() => null);
+      if (dirCache && dirCache.size < maxDirCacheEntries && !dirCache.has(dir)) {
+        dirCache.set(dir, readPromise);
+      }
+      const entries = await readPromise;
+      return entries === null ? { status: "error" } : { status: "scanned", entries };
     } finally {
       activeReaddirs--;
       if (truncated || maxDirs !== null && visitedDirs >= maxDirs) {
@@ -1302,21 +1405,20 @@ async function walkFiles(rootDir, options = {}) {
       return { status: "stopped", localFiles: [], subdirs: [] };
     }
     const entries = readRes.entries;
-    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     const localFiles = [];
     const subdirs = [];
     for (const entry of entries) {
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
-        if (!(entry.isDirectory() && name === ".agents")) {
+        if (!(entry.isDirectory && name === ".agents")) {
           continue;
         }
       }
       const relPosix = relDir ? `${relDir}/${name}` : name;
-      if (entry.isDirectory()) {
+      if (entry.isDirectory) {
         if (ignoreDirs.has(name)) continue;
         subdirs.push({ abs: path2.join(dir, name), rel: relPosix });
-      } else if (entry.isFile()) {
+      } else if (entry.isFile) {
         if (fileFilter && !fileFilter(relPosix)) continue;
         localFiles.push(relPosix);
       }
@@ -1395,7 +1497,7 @@ async function walkFiles(rootDir, options = {}) {
     return true;
   }
   try {
-    await visit(rootDir, "", 0);
+    await visit(normalizedRootDir, "", 0);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }
@@ -1454,9 +1556,27 @@ function normalizeTerminalOutput(raw) {
     }
     normalizedLines.push(currentFrame);
   }
-  return normalizedLines.join("\n").trimEnd();
+  const compacted = [];
+  let blankRun = 0;
+  for (const line of normalizedLines) {
+    let end = line.length;
+    while (end > 0) {
+      const ch = line.charCodeAt(end - 1);
+      if (ch === 32 || ch === 9) end--;
+      else break;
+    }
+    const trimmed = end === line.length ? line : line.slice(0, end);
+    if (trimmed.length === 0) {
+      blankRun++;
+      if (blankRun <= 1) compacted.push("");
+    } else {
+      blankRun = 0;
+      compacted.push(trimmed);
+    }
+  }
+  return compacted.join("\n").trimEnd();
 }
-var DEFAULT_INLINE_MAX_BYTES = 8800;
+var DEFAULT_INLINE_MAX_BYTES = 9600;
 function sliceUtf8Bytes(text, maxBytes) {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return "";
   const limit = Math.trunc(maxBytes);
@@ -3313,6 +3433,31 @@ function hasOverlappingMatch(content, target, offset, limitEnd) {
   const next = content.indexOf(target, offset + 1);
   return next !== -1 && next + target.length <= limitEnd;
 }
+function formatAmbiguousMatchPreviews(fileLines, lineStarts, foundOffsets, targetLength) {
+  const maxPreviews = 4;
+  const shown = foundOffsets.slice(0, maxPreviews);
+  const blocks = [];
+  for (const offset of shown) {
+    const startLine = offsetToLine(lineStarts, offset);
+    const endOffset = targetLength > 0 ? offset + targetLength - 1 : offset;
+    const endLine = offsetToLine(lineStarts, endOffset);
+    const from = Math.max(1, startLine - 1);
+    const to = Math.min(fileLines.length, Math.min(endLine + 1, startLine + 2));
+    const lines = [];
+    for (let ln = from; ln <= to; ln++) {
+      const raw = fileLines[ln - 1] ?? "";
+      const clipped = raw.length > 96 ? `${sliceSafeChars(raw, 93)}...` : raw;
+      const mark = ln >= startLine && ln <= endLine ? ">" : " ";
+      lines.push(`  ${mark}${ln}: ${clipped}`);
+    }
+    blocks.push(lines.join("\n"));
+  }
+  const extra = foundOffsets.length > maxPreviews ? `
+  ... (+${foundOffsets.length - maxPreviews} more matches)` : "";
+  return `
+  Match previews:
+${blocks.join("\n  ---\n")}${extra}`;
+}
 function planHunksForContent(normalizedContent, hunks, displayPath) {
   const lineStarts = computeLineStarts(normalizedContent);
   if (normalizedContent.length > 0 && lineStarts.at(-1) === normalizedContent.length) {
@@ -3529,8 +3674,14 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). Include more surrounding text to make the match unambiguous. Set replaceAll: true only if non-overlapping matches in scope should all change.`
         );
       } else {
+        const preview = formatAmbiguousMatchPreviews(
+          getFileLines(),
+          lineStarts,
+          foundOffsets,
+          normTarget.length
+        );
         errors.push(
-          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`
+          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.${preview}`
         );
       }
       continue;
@@ -4415,7 +4566,8 @@ function packCompactDiffsWithinBudget(diffBlocks, maxBytes) {
   if (Buffer.byteLength(joined, "utf8") <= maxBytes) {
     return joined;
   }
-  const footer = "\n... [diff truncated to fit 8800B budget; line stats above remain complete]";
+  const footer = `
+... [diff truncated to fit ${DEFAULT_INLINE_MAX_BYTES}B budget; line stats above remain complete]`;
   const contentBudget = maxBytes - Buffer.byteLength(footer, "utf8");
   if (contentBudget < 80) return "";
   const kept = [];
@@ -4456,7 +4608,7 @@ function packCompactDiffsWithinBudget(diffBlocks, maxBytes) {
     }
   }
   if (kept.length === 0) {
-    return truncated ? "... [diff omitted to fit 8800B budget; line stats above remain complete]" : "";
+    return truncated ? `... [diff omitted to fit ${DEFAULT_INLINE_MAX_BYTES}B budget; line stats above remain complete]` : "";
   }
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
@@ -4642,9 +4794,20 @@ async function runApplyEdits(input) {
   }
   const mergedByPath = /* @__PURE__ */ new Map();
   const errors = [];
+  const preResolved = await Promise.all(
+    normalizedEdits.map(async (entry) => {
+      if (typeof entry.path !== "string" || !entry.path.trim()) {
+        return null;
+      }
+      const absPath = resolvePath(entry.path, baseCwd);
+      const writeTargetPath = await canonicalizeTargetPath(absPath);
+      return { absPath, writeTargetPath };
+    })
+  );
   for (let i = 0; i < normalizedEdits.length; i++) {
     const entry = normalizedEdits[i];
-    if (typeof entry.path !== "string" || !entry.path.trim()) {
+    const resolvedEntry = preResolved[i];
+    if (!resolvedEntry) {
       errors.push(`edits[${i}]: 'path' must be a non-empty string`);
       if (entry.hunkAliasErrors) {
         for (const err of entry.hunkAliasErrors) {
@@ -4653,8 +4816,7 @@ async function runApplyEdits(input) {
       }
       continue;
     }
-    const absPath = resolvePath(entry.path, baseCwd);
-    const writeTargetPath = await canonicalizeTargetPath(absPath);
+    const { absPath, writeTargetPath } = resolvedEntry;
     const relPath = toPosixPath(path4.relative(baseCwd, absPath)) || path4.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
@@ -4714,28 +4876,71 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       isError: true
     };
   }
-  const plans = [];
-  for (const item of mergedByPath.values()) {
-    if (item.create !== void 0) {
-      let exists = false;
-      let originalBuffer = null;
-      let originalMode = null;
-      let originalSymlinkTarget = null;
-      try {
-        const lst = await fs3.lstat(item.writeTargetPath);
-        if (lst.isSymbolicLink()) {
-          try {
+  const mergedItems = [...mergedByPath.values()];
+  const phase1Results = await Promise.all(
+    mergedItems.map(async (item) => {
+      if (item.create !== void 0) {
+        let exists = false;
+        let originalBuffer = null;
+        let originalMode = null;
+        let originalSymlinkTarget = null;
+        try {
+          const lst = await fs3.lstat(item.writeTargetPath);
+          if (lst.isSymbolicLink()) {
+            try {
+              const st = await fs3.stat(item.writeTargetPath);
+              if (st.isDirectory()) {
+                return { errors: [`${item.relPath}: target path is a directory`] };
+              }
+              exists = true;
+              if (!item.overwrite) {
+                return {
+                  errors: [
+                    `${item.relPath}: file already exists (set overwrite: true to replace it)`
+                  ]
+                };
+              }
+              originalMode = st.mode & 4095;
+              const origRes = await readOverwriteOriginal(
+                item.writeTargetPath,
+                st.size,
+                item.relPath
+              );
+              if (!origRes.ok) {
+                return { errors: [origRes.error] };
+              }
+              originalBuffer = origRes.buffer;
+            } catch (statErr) {
+              if (statErr?.code === "ENOENT") {
+                exists = true;
+                if (!item.overwrite) {
+                  return {
+                    errors: [
+                      `${item.relPath}: dangling symlink already exists (set overwrite: true to replace it)`
+                    ]
+                  };
+                }
+                originalSymlinkTarget = await fs3.readlink(item.writeTargetPath);
+              } else {
+                return {
+                  errors: [
+                    `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
+                  ]
+                };
+              }
+            }
+          } else {
             const st = await fs3.stat(item.writeTargetPath);
             if (st.isDirectory()) {
-              errors.push(`${item.relPath}: target path is a directory`);
-              continue;
+              return { errors: [`${item.relPath}: target path is a directory`] };
             }
             exists = true;
             if (!item.overwrite) {
-              errors.push(
-                `${item.relPath}: file already exists (set overwrite: true to replace it)`
-              );
-              continue;
+              return {
+                errors: [
+                  `${item.relPath}: file already exists (set overwrite: true to replace it)`
+                ]
+              };
             }
             originalMode = st.mode & 4095;
             const origRes = await readOverwriteOriginal(
@@ -4744,149 +4949,119 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
               item.relPath
             );
             if (!origRes.ok) {
-              errors.push(origRes.error);
-              continue;
+              return { errors: [origRes.error] };
             }
             originalBuffer = origRes.buffer;
-          } catch (statErr) {
-            if (statErr?.code === "ENOENT") {
-              exists = true;
-              if (!item.overwrite) {
-                errors.push(
-                  `${item.relPath}: dangling symlink already exists (set overwrite: true to replace it)`
-                );
-                continue;
-              }
-              originalSymlinkTarget = await fs3.readlink(item.writeTargetPath);
-            } else {
-              errors.push(
-                `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
-              );
-              continue;
-            }
           }
-        } else {
-          const st = await fs3.stat(item.writeTargetPath);
-          if (st.isDirectory()) {
-            errors.push(`${item.relPath}: target path is a directory`);
-            continue;
+        } catch (err) {
+          if (err?.code === "ENOENT") {
+            exists = false;
+            originalBuffer = null;
+            originalMode = null;
+          } else {
+            return {
+              errors: [`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`]
+            };
           }
-          exists = true;
-          if (!item.overwrite) {
-            errors.push(
-              `${item.relPath}: file already exists (set overwrite: true to replace it)`
-            );
-            continue;
-          }
-          originalMode = st.mode & 4095;
-          const origRes = await readOverwriteOriginal(
-            item.writeTargetPath,
-            st.size,
-            item.relPath
-          );
-          if (!origRes.ok) {
-            errors.push(origRes.error);
-            continue;
-          }
-          originalBuffer = origRes.buffer;
         }
-      } catch (err) {
-        if (err?.code === "ENOENT") {
-          exists = false;
-          originalBuffer = null;
-          originalMode = null;
-        } else {
-          errors.push(
-            `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
-          );
-          continue;
-        }
+        const originalHadBom = originalBuffer ? hasUtf8Bom(originalBuffer) : false;
+        const oldLines = originalBuffer ? countLines((originalHadBom ? originalBuffer.subarray(3) : originalBuffer).toString("utf8")) : 0;
+        const newContent2 = originalHadBom && !item.create.startsWith("\uFEFF") ? `\uFEFF${item.create}` : item.create;
+        const createBody = item.create.startsWith("\uFEFF") ? item.create.slice(1) : item.create;
+        const newLines = countLines(createBody);
+        const diffText2 = includeDiff ? buildCompactDiffForCreate(
+          item.relPath,
+          originalBuffer,
+          createBody.replace(/\r\n/g, "\n"),
+          exists
+        ) : void 0;
+        return {
+          plan: {
+            absPath: item.absPath,
+            writeTargetPath: item.writeTargetPath,
+            relPath: item.relPath,
+            existed: exists,
+            originalBuffer,
+            originalMode,
+            originalSymlinkTarget,
+            newContent: newContent2,
+            hunkCount: 1,
+            lineDelta: newLines - oldLines,
+            created: !exists,
+            isNoOp: false,
+            diffText: diffText2
+          },
+          errors: []
+        };
       }
-      const originalHadBom = originalBuffer ? hasUtf8Bom(originalBuffer) : false;
-      const oldLines = originalBuffer ? countLines((originalHadBom ? originalBuffer.subarray(3) : originalBuffer).toString("utf8")) : 0;
-      const newContent2 = originalHadBom && !item.create.startsWith("\uFEFF") ? `\uFEFF${item.create}` : item.create;
-      const createBody = item.create.startsWith("\uFEFF") ? item.create.slice(1) : item.create;
-      const newLines = countLines(createBody);
-      const diffText2 = includeDiff ? buildCompactDiffForCreate(
+      let fileData;
+      try {
+        fileData = await readTextFile(item.writeTargetPath);
+      } catch (err) {
+        return {
+          errors: [`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`]
+        };
+      }
+      if (!isUtf8(fileData.rawBuffer)) {
+        return {
+          errors: [
+            `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`
+          ]
+        };
+      }
+      const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
+      const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
+      if (planned.errors.length > 0) {
+        return { errors: planned.errors };
+      }
+      const normalizedUnchanged = planned.newNormalized === normalizedOriginal;
+      let newContent = "";
+      let isNoOp = normalizedUnchanged;
+      if (!normalizedUnchanged) {
+        const finalContent = fileData.mixedEol ? applySpansPreservingMixedEol(
+          fileData.rawContent,
+          normalizedOriginal.length,
+          planned.spans,
+          fileData.eol
+        ) : fileData.eol === "\r\n" ? planned.newNormalized.replace(/\n/g, "\r\n") : planned.newNormalized;
+        newContent = fileData.hasBom && !finalContent.startsWith("\uFEFF") ? `\uFEFF${finalContent}` : finalContent;
+        isNoOp = Buffer.byteLength(newContent, "utf8") === fileData.rawBuffer.length && Buffer.from(newContent, "utf8").equals(fileData.rawBuffer);
+      }
+      const lineDelta = normalizedUnchanged ? 0 : countLines(planned.newNormalized) - countLines(normalizedOriginal);
+      const diffText = includeDiff && !isNoOp ? buildCompactDiffForHunkPlans(
         item.relPath,
-        originalBuffer,
-        createBody.replace(/\r\n/g, "\n"),
-        exists
+        normalizedOriginal,
+        planned.spans
       ) : void 0;
-      plans.push({
-        absPath: item.absPath,
-        writeTargetPath: item.writeTargetPath,
-        relPath: item.relPath,
-        existed: exists,
-        originalBuffer,
-        originalMode,
-        originalSymlinkTarget,
-        newContent: newContent2,
-        hunkCount: 1,
-        lineDelta: newLines - oldLines,
-        created: !exists,
-        isNoOp: false,
-        diffText: diffText2
-      });
-      continue;
+      return {
+        plan: {
+          absPath: item.absPath,
+          writeTargetPath: item.writeTargetPath,
+          relPath: item.relPath,
+          existed: true,
+          originalBuffer: fileData.rawBuffer,
+          originalMode: fileData.mode,
+          newContent,
+          hunkCount: planned.appliedMatches,
+          lineDelta,
+          created: false,
+          isNoOp,
+          ...planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {},
+          diffText
+        },
+        errors: []
+      };
+    })
+  );
+  const plans = [];
+  for (const r of phase1Results) {
+    if (r.errors.length > 0) {
+      errors.push(...r.errors);
+    } else if (r.plan) {
+      plans.push(r.plan);
     }
-    let fileData;
-    try {
-      fileData = await readTextFile(item.writeTargetPath);
-    } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
-      );
-      continue;
-    }
-    if (!isUtf8(fileData.rawBuffer)) {
-      errors.push(
-        `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`
-      );
-      continue;
-    }
-    const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
-    const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
-    if (planned.errors.length > 0) {
-      errors.push(...planned.errors);
-      continue;
-    }
-    const normalizedUnchanged = planned.newNormalized === normalizedOriginal;
-    let newContent = "";
-    let isNoOp = normalizedUnchanged;
-    if (!normalizedUnchanged) {
-      const finalContent = fileData.mixedEol ? applySpansPreservingMixedEol(
-        fileData.rawContent,
-        normalizedOriginal.length,
-        planned.spans,
-        fileData.eol
-      ) : fileData.eol === "\r\n" ? planned.newNormalized.replace(/\n/g, "\r\n") : planned.newNormalized;
-      newContent = fileData.hasBom && !finalContent.startsWith("\uFEFF") ? `\uFEFF${finalContent}` : finalContent;
-      isNoOp = Buffer.byteLength(newContent, "utf8") === fileData.rawBuffer.length && Buffer.from(newContent, "utf8").equals(fileData.rawBuffer);
-    }
-    const lineDelta = normalizedUnchanged ? 0 : countLines(planned.newNormalized) - countLines(normalizedOriginal);
-    const diffText = includeDiff && !isNoOp ? buildCompactDiffForHunkPlans(
-      item.relPath,
-      normalizedOriginal,
-      planned.spans
-    ) : void 0;
-    plans.push({
-      absPath: item.absPath,
-      writeTargetPath: item.writeTargetPath,
-      relPath: item.relPath,
-      existed: true,
-      originalBuffer: fileData.rawBuffer,
-      originalMode: fileData.mode,
-      newContent,
-      hunkCount: planned.appliedMatches,
-      lineDelta,
-      created: false,
-      isNoOp,
-      ...planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {},
-      diffText
-    });
   }
-  const bestEffort = Boolean(input.bestEffort);
+  const bestEffort = input.bestEffort !== void 0 ? Boolean(input.bestEffort) : mergedByPath.size >= 3;
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
     const prefix = `${heading}
@@ -4962,7 +5137,7 @@ ${summaryLines.join("\n")}`;
     const rawTimeoutSec = typeof timeoutCandidate === "number" || typeof timeoutCandidate === "string" && timeoutCandidate.trim() !== "" ? Number(timeoutCandidate) : 60;
     const timeoutMs = (Number.isFinite(rawTimeoutSec) ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(rawTimeoutSec))) : 60) * 1e3;
     const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4e3);
-    const maxVerifyChars = Number.isFinite(rawMaxVerifyChars) ? Math.max(300, Math.min(7500, Math.trunc(rawMaxVerifyChars))) : 4e3;
+    const maxVerifyChars = Number.isFinite(rawMaxVerifyChars) ? Math.max(300, Math.min(8200, Math.trunc(rawMaxVerifyChars))) : 4e3;
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs
@@ -5678,19 +5853,18 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path5.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
-  for (const dir of [
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "target",
-    "coverage",
-    "__pycache__",
-    ".venv",
-    ".next"
-  ]) {
+  for (const dir of DEFAULT_IGNORE_DIRS) {
     if (!rootSegments.includes(dir) && !(positiveGlob && globTargetsDir(positiveGlob, dir))) {
       args.push(`--glob=!**/${dir}/**`);
+    }
+  }
+  const targetsNoiseFile = isFileTarget || isDefaultIgnoredFile(searchRoot) || Boolean(positiveGlob && globTargetsNoiseFile(positiveGlob));
+  if (!targetsNoiseFile) {
+    for (const fileName of DEFAULT_IGNORE_FILE_NAMES) {
+      args.push(`--glob=!${fileName}`);
+    }
+    for (const suffix of DEFAULT_IGNORE_FILE_SUFFIXES) {
+      args.push(`--glob=!**/*${suffix}`);
     }
   }
   let rgTimedOut = false;
@@ -5762,8 +5936,84 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     };
   }
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
+  const parseRgJsonInto = (stdout, byFile2, filterByType) => {
+    for (const rawLine of stdout.split("\n")) {
+      if (!rawLine.trim()) continue;
+      let ev;
+      try {
+        ev = JSON.parse(rawLine);
+      } catch {
+        continue;
+      }
+      if (ev.type !== "match" && ev.type !== "context") continue;
+      const rawFile = ev.data?.path?.text ?? (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : void 0);
+      const lineNumber = ev.data?.line_number;
+      const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
+      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
+      if (!rawFile || typeof lineNumber !== "number") continue;
+      if (filterByType && !matchesType(rawFile)) continue;
+      const relFile = relativeFile(baseCwd, rawFile);
+      let lineMap = byFile2.get(relFile);
+      if (!lineMap) {
+        lineMap = /* @__PURE__ */ new Map();
+        byFile2.set(relFile, lineMap);
+      }
+      const isMatch = ev.type === "match";
+      const submatchRanges = [];
+      if (isMatch && Array.isArray(ev.data?.submatches) && ev.data.submatches.length > 0) {
+        let utf8Buf = rawBuf;
+        const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
+        const byteToChar = (byteOffset) => {
+          if (byteOffset <= 0) return 0;
+          if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
+          if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
+          const clamped = Math.min(byteOffset, utf8Buf.length);
+          return utf8Buf.subarray(0, clamped).toString("utf8").length;
+        };
+        for (const sm of ev.data.submatches) {
+          if (typeof sm?.start !== "number") continue;
+          const start = byteToChar(sm.start);
+          const end = typeof sm.end === "number" ? Math.max(start, byteToChar(sm.end)) : start;
+          submatchRanges.push({ start, end });
+        }
+      }
+      const lineText = rawText.replace(/\r?\n$/, "");
+      const segments = isMatch && query.multiline ? lineText.split(/\r?\n/) : [lineText];
+      let segStart = 0;
+      for (const [offset, text] of segments.entries()) {
+        const segEnd = segStart + text.length;
+        const line = lineNumber + offset;
+        if (!lineMap.get(line)?.isMatch) {
+          let matchStart;
+          let matchEnd;
+          if (isMatch && submatchRanges.length > 0) {
+            const hit = submatchRanges.find(
+              (r) => r.start === r.end ? r.start >= segStart && r.start <= segEnd : r.start <= segEnd && r.end > segStart
+            );
+            if (hit) {
+              matchStart = Math.max(0, Math.min(hit.start - segStart, text.length));
+              matchEnd = Math.max(matchStart, Math.min(hit.end - segStart, text.length));
+            }
+          }
+          lineMap.set(line, {
+            lineNumber: line,
+            text,
+            isMatch,
+            ...matchStart !== void 0 ? { matchStart, matchEnd } : {}
+          });
+        }
+        segStart = segEnd;
+        if (rawText[segStart] === "\r" && rawText[segStart + 1] === "\n") {
+          segStart += 2;
+        } else if (rawText[segStart] === "\n") {
+          segStart += 1;
+        }
+      }
+    }
+  };
   let chosen;
   let truncated = false;
+  const byFile = /* @__PURE__ */ new Map();
   if (isFileTarget) {
     chosen = [
       {
@@ -5773,6 +6023,62 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       }
     ];
   } else {
+    const singlePass = await runRg([
+      ...args,
+      ...maxCountArgs,
+      "--json",
+      ...contextLines > 0 ? ["-C", String(contextLines)] : [],
+      "--",
+      query.pattern,
+      rgSearchTarget
+    ]);
+    if (!cutShort(singlePass)) {
+      parseRgJsonInto(singlePass.stdout, byFile, true);
+      const sortedRelFiles = [...byFile.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+      const files2 = [];
+      let totalMatches2 = 0;
+      for (const relFile of sortedRelFiles) {
+        const sorted = [...byFile.get(relFile)?.values() ?? []].sort(
+          (a, b) => a.lineNumber - b.lineNumber
+        );
+        const fileMatchCount = sorted.reduce((acc, l) => acc + (l.isMatch ? 1 : 0), 0);
+        if (fileMatchCount === 0) continue;
+        if (totalMatches2 >= maxResults) {
+          truncated = true;
+          break;
+        }
+        const fileCap = query.multiline ? maxResults : perFileCap;
+        const budgetForFile = Math.min(fileCap, maxResults - totalMatches2);
+        const lines = [];
+        let kept = 0;
+        let lastKeptMatchLine = -1;
+        for (const line of sorted) {
+          if (line.isMatch) {
+            if (kept === budgetForFile) {
+              truncated = true;
+              if (lastKeptMatchLine !== -1 && line.lineNumber <= lastKeptMatchLine + contextLines) {
+                lines.push({ lineNumber: line.lineNumber, text: line.text, isMatch: false });
+              }
+              continue;
+            }
+            kept += 1;
+            lastKeptMatchLine = line.lineNumber;
+            lines.push(line);
+          } else if (kept < budgetForFile || line.lineNumber <= lastKeptMatchLine + contextLines) {
+            lines.push(line);
+          }
+        }
+        if (kept === 0) continue;
+        files2.push({ file: relFile, lines });
+        totalMatches2 += kept;
+      }
+      return {
+        files: files2,
+        totalMatches: totalMatches2,
+        truncated,
+        ...rgTimedOut ? { budgetExceeded: true } : {}
+      };
+    }
     const counts = await runRg([
       ...args,
       ...maxCountArgs,
@@ -5831,7 +6137,6 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     currentChunkChars += est;
   }
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
-  const byFile = /* @__PURE__ */ new Map();
   for (const chunk of rgChunks) {
     const res = await runRg(
       [
@@ -5846,78 +6151,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       { allowPartialError: !isFileTarget }
     );
     if (cutShort(res)) truncated = true;
-    for (const rawLine of res.stdout.split("\n")) {
-      if (!rawLine.trim()) continue;
-      let ev;
-      try {
-        ev = JSON.parse(rawLine);
-      } catch {
-        continue;
-      }
-      if (ev.type !== "match" && ev.type !== "context") continue;
-      const rawFile = ev.data?.path?.text ?? (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : void 0);
-      const lineNumber = ev.data?.line_number;
-      const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
-      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
-      if (!rawFile || typeof lineNumber !== "number") continue;
-      const relFile = relativeFile(baseCwd, rawFile);
-      let lineMap = byFile.get(relFile);
-      if (!lineMap) {
-        lineMap = /* @__PURE__ */ new Map();
-        byFile.set(relFile, lineMap);
-      }
-      const isMatch = ev.type === "match";
-      const submatchRanges = [];
-      if (isMatch && Array.isArray(ev.data?.submatches) && ev.data.submatches.length > 0) {
-        let utf8Buf = rawBuf;
-        const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
-        const byteToChar = (byteOffset) => {
-          if (byteOffset <= 0) return 0;
-          if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
-          if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
-          const clamped = Math.min(byteOffset, utf8Buf.length);
-          return utf8Buf.subarray(0, clamped).toString("utf8").length;
-        };
-        for (const sm of ev.data.submatches) {
-          if (typeof sm?.start !== "number") continue;
-          const start = byteToChar(sm.start);
-          const end = typeof sm.end === "number" ? Math.max(start, byteToChar(sm.end)) : start;
-          submatchRanges.push({ start, end });
-        }
-      }
-      const lineText = rawText.replace(/\r?\n$/, "");
-      const segments = isMatch && query.multiline ? lineText.split(/\r?\n/) : [lineText];
-      let segStart = 0;
-      for (const [offset, text] of segments.entries()) {
-        const segEnd = segStart + text.length;
-        const line = lineNumber + offset;
-        if (!lineMap.get(line)?.isMatch) {
-          let matchStart;
-          let matchEnd;
-          if (isMatch && submatchRanges.length > 0) {
-            const hit = submatchRanges.find(
-              (r) => r.start === r.end ? r.start >= segStart && r.start <= segEnd : r.start <= segEnd && r.end > segStart
-            );
-            if (hit) {
-              matchStart = Math.max(0, Math.min(hit.start - segStart, text.length));
-              matchEnd = Math.max(matchStart, Math.min(hit.end - segStart, text.length));
-            }
-          }
-          lineMap.set(line, {
-            lineNumber: line,
-            text,
-            isMatch,
-            ...matchStart !== void 0 ? { matchStart, matchEnd } : {}
-          });
-        }
-        segStart = segEnd;
-        if (rawText[segStart] === "\r" && rawText[segStart + 1] === "\n") {
-          segStart += 2;
-        } else if (rawText[segStart] === "\n") {
-          segStart += 1;
-        }
-      }
-    }
+    parseRgJsonInto(res.stdout, byFile, false);
   }
   const files = [];
   let totalMatches = 0;
@@ -6038,8 +6272,10 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
   const rawGlob = query.glob ? globNegated ? query.glob.slice(1) : query.glob : null;
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
+  const allowNoiseFiles = Boolean(rawGlob && !globNegated && globTargetsNoiseFile(rawGlob));
   const globMatchesFile = (relPosix) => {
     if (!matchesType(relPosix)) return false;
+    if (!allowNoiseFiles && isDefaultIgnoredFile(relPosix)) return false;
     if (!globRegex) return true;
     let matched = globRegex.test(relPosix);
     if (!matched && !rawGlob.includes("/")) {
@@ -6054,7 +6290,14 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   let discoveryBudgetExceeded = false;
   if (stat.isFile()) {
     const relPosix = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
+    const fileTypeAndGlobOk = matchesType(relPosix) && (!globRegex || (() => {
+      let m = globRegex.test(relPosix);
+      if (!m && !rawGlob.includes("/")) {
+        m = globRegex.test(path5.basename(searchRoot));
+      }
+      return globNegated ? !m : m;
+    })());
+    targetFiles = fileTypeAndGlobOk ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = Boolean(
       rawGlob && !globNegated && patternTargetsHidden(rawGlob)
@@ -6079,7 +6322,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
       ignoreDirs,
       fileFilter: globMatchesFile,
       timeoutMs: walkRemainingMs,
-      maxDirs: budget.walkMaxDirs
+      maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -6359,6 +6603,7 @@ ${rel}` : fallback2.emptyMessage;
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache,
     fileFilter: (relPosix) => {
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
@@ -6385,6 +6630,7 @@ ${rel}` : fallback2.emptyMessage;
       includeHidden,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
       fileFilter: (relPosix) => {
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
@@ -6423,7 +6669,8 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     maxFiles: 8e3,
     fileFilter: matchesType,
     timeoutMs: walkRemainingMs,
-    maxDirs: budget.walkMaxDirs
+    maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache
   });
   const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path5.resolve(searchRoot, file)));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
@@ -7194,7 +7441,7 @@ async function runBatchSearch(input, options = {}) {
   } catch {
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8500);
+  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9400);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const needsTextSearch = queries.some(
     (q) => q.type === "text" || q.type === "regex"
@@ -7206,7 +7453,8 @@ async function runBatchSearch(input, options = {}) {
   const budget = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
-    walkMaxDirs
+    walkMaxDirs,
+    dirCache: /* @__PURE__ */ new Map()
   };
   const executed = await Promise.all(
     queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget))
@@ -7318,6 +7566,16 @@ function globTargetsDir(glob, dir) {
   const normalized = glob.replace(/\\/g, "/").replace(/(^|[,{])(?:\.\/)+/g, "$1");
   const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:^|[/,{])${escaped}(?:$|[/},])`).test(normalized);
+}
+function globTargetsNoiseFile(glob) {
+  const lower = glob.toLowerCase();
+  if (lower.includes(".lock") || lower.includes("lock.") || lower.includes("shrinkwrap") || lower.includes(".min.") || lower.includes(".bundle.") || lower.includes(".chunk.") || lower.includes(".map")) {
+    return true;
+  }
+  for (const name of DEFAULT_IGNORE_FILE_NAMES) {
+    if (lower.includes(name.toLowerCase())) return true;
+  }
+  return false;
 }
 function clampInt(val, min, max, fallback = min) {
   const num = typeof val === "number" ? val : typeof val === "string" && val.trim() !== "" ? Number(val) : NaN;
@@ -9814,8 +10072,58 @@ function extractSymbolsFromLines(filePath, lines) {
 }
 var MAX_OUTLINES = 40;
 var MAX_SLICE_FILES = 30;
-var SLICE_TRUNCATION_TIP = "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
-var OUTLINE_BATCH_TIP = "\n[tip: outlining >20 files splits the 8.8KB cap thinly; batch 10-20 files per call for fuller outlines]";
+var MAX_SYMBOL_SPECS = 30;
+var SLICE_TRUNCATION_TIP = "\n[tip: MCP responses are hard-capped <=9.6KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
+var OUTLINE_BATCH_TIP = "\n[tip: outlining >20 files splits the 9.6KB cap thinly; prefer 3-8 large files per call or pass filter]";
+function buildQualifiedSymbolNames(symbols) {
+  const stack = [];
+  return symbols.map((sym) => {
+    while (stack.length > 0 && stack[stack.length - 1].depth >= sym.depth) {
+      stack.pop();
+    }
+    const cleanName = sym.name.replace(/^impl\s+(?:<[^>]+>\s+)?(?:[A-Za-z0-9_:]+\s+for\s+)?/, "").replace(/<.*$/, "").trim() || sym.name;
+    const qualified = stack.length > 0 ? `${stack.map((s) => s.name).join(".")}.${cleanName}` : cleanName;
+    stack.push({ depth: sym.depth, name: cleanName });
+    return qualified;
+  });
+}
+function normalizeSymbolQuery(name) {
+  return name.trim().replace(/::/g, ".");
+}
+function parseSymbolShorthand(raw) {
+  const trimmed = raw.trim();
+  const doubleColonIdx = trimmed.indexOf("::");
+  if (doubleColonIdx > 0) {
+    const filePath = trimmed.slice(0, doubleColonIdx).trim();
+    const namesRaw = trimmed.slice(doubleColonIdx + 2).trim();
+    const names = namesRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (filePath && names.length > 0) {
+      return { path: filePath, names };
+    }
+    return null;
+  }
+  const hashIdx = trimmed.lastIndexOf("#");
+  if (hashIdx > 0) {
+    const filePath = trimmed.slice(0, hashIdx).trim();
+    const namesRaw = trimmed.slice(hashIdx + 1).trim();
+    const names = namesRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (filePath && names.length > 0) {
+      return { path: filePath, names };
+    }
+  }
+  return null;
+}
+function compileOutlineFilter(rawFilter) {
+  if (typeof rawFilter !== "string" || !rawFilter.trim()) return null;
+  const trimmed = rawFilter.trim();
+  try {
+    const re = new RegExp(trimmed, "i");
+    return (sym, qualified) => re.test(sym.name) || re.test(qualified) || re.test(sym.kind) || (sym.detail ? re.test(sym.detail) : false);
+  } catch {
+    const lower = trimmed.toLowerCase();
+    return (sym, qualified) => sym.name.toLowerCase().includes(lower) || qualified.toLowerCase().includes(lower) || sym.kind.toLowerCase().includes(lower) || (sym.detail ? sym.detail.toLowerCase().includes(lower) : false);
+  }
+}
 function formatSymbolLine(s) {
   const indent = "  ".repeat(s.depth);
   const span = s.endLine > s.startLine ? `L${s.startLine}-L${s.endLine}` : `L${s.startLine}`;
@@ -10181,6 +10489,69 @@ async function runReadSlices(input) {
       }
     }
   }
+  const symbolReqs = [];
+  if (input?.symbols !== void 0) {
+    const parsedSyms = parseMaybeStringOrJsonArray(input.symbols);
+    if (!parsedSyms.ok) {
+      if (parsedSyms.kind === "corrupted_literal" || input.symbols === null || typeof input.symbols === "boolean") {
+        corruptedItems.push({
+          label: "symbols",
+          value: parsedSyms.kind === "corrupted_literal" ? parsedSyms.value : input.symbols,
+          expected: "an array of 'path::sym1,sym2' strings or { path, names } objects"
+        });
+      } else if (sliceFormatError === null) {
+        sliceFormatError = withValidationExample(
+          `Error: 'symbols' must be an array of 'path::sym1,sym2' strings or { path, names } objects (${parsedSyms.detail}).`,
+          TOOL_VALIDATION_EXAMPLES.read_slices
+        );
+      }
+    } else {
+      for (let i = 0; i < parsedSyms.value.length; i++) {
+        const item = parsedSyms.value[i];
+        if (item === null || typeof item === "boolean") {
+          corruptedItems.push({
+            label: `symbols[${i}]`,
+            value: item,
+            expected: "a 'path::sym1,sym2' string or { path, names } object"
+          });
+        } else if (typeof item === "string") {
+          const parsed = parseSymbolShorthand(item);
+          if (!parsed) {
+            if (sliceFormatError === null) {
+              sliceFormatError = withValidationExample(
+                `Error: symbols[${i}] must use 'path::sym1,sym2' or 'path#sym' format (got ${JSON.stringify(item)}).`,
+                TOOL_VALIDATION_EXAMPLES.read_slices
+              );
+            }
+          } else {
+            symbolReqs.push(parsed);
+          }
+        } else if (isPlainObject(item)) {
+          const rawPath = item.path;
+          const rawNames = item.names;
+          const parsedNames = Array.isArray(rawNames) ? rawNames : typeof rawNames === "string" ? rawNames.split(",").map((s) => s.trim()).filter(Boolean) : null;
+          if (typeof rawPath !== "string" || !rawPath.trim() || !parsedNames || parsedNames.length === 0 || parsedNames.some((n) => typeof n !== "string" || !n.trim())) {
+            if (sliceFormatError === null) {
+              sliceFormatError = withValidationExample(
+                `Error: symbols[${i}] object must have non-empty 'path' and 'names' string array.`,
+                TOOL_VALIDATION_EXAMPLES.read_slices
+              );
+            }
+          } else {
+            symbolReqs.push({
+              path: rawPath.trim(),
+              names: parsedNames.map((n) => n.trim())
+            });
+          }
+        } else if (sliceFormatError === null) {
+          sliceFormatError = withValidationExample(
+            `Error: symbols[${i}] must be a 'path::sym1,sym2' string or { path, names } object.`,
+            TOOL_VALIDATION_EXAMPLES.read_slices
+          );
+        }
+      }
+    }
+  }
   if (corruptedItems.length > 0) {
     return {
       text: formatCorruptedArrayError({
@@ -10195,25 +10566,26 @@ async function runReadSlices(input) {
   if (sliceFormatError !== null) {
     return { text: sliceFormatError, isError: true };
   }
-  if (outlines.length === 0 && slices.length === 0) {
+  if (outlines.length === 0 && slices.length === 0 && symbolReqs.length === 0) {
     return {
       text: withValidationExample(
-        "Error: provide at least one entry in 'outlines', 'slices', or 'lineRanges'.",
+        "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', or 'symbols'.",
         TOOL_VALIDATION_EXAMPLES.read_slices
       ),
       isError: true
     };
   }
-  if (outlines.length > MAX_OUTLINES || slices.length > MAX_SLICE_FILES) {
+  if (outlines.length > MAX_OUTLINES || slices.length > MAX_SLICE_FILES || symbolReqs.length > MAX_SYMBOL_SPECS) {
     return {
-      text: `Error: limits exceeded (max ${MAX_OUTLINES} outlines and ${MAX_SLICE_FILES} slice files per call).`,
+      text: `Error: limits exceeded (max ${MAX_OUTLINES} outlines, ${MAX_SLICE_FILES} slice files, and ${MAX_SYMBOL_SPECS} symbol specs per call).`,
       isError: true
     };
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
-  const rawMaxChars = Number(input.maxChars ?? 8500);
-  const maxChars = Number.isFinite(rawMaxChars) ? Math.max(1e3, Math.min(DEFAULT_INLINE_MAX_BYTES, Math.trunc(rawMaxChars))) : 8500;
+  const rawMaxChars = Number(input.maxChars ?? 9400);
+  const maxChars = Number.isFinite(rawMaxChars) ? Math.max(1e3, Math.min(DEFAULT_INLINE_MAX_BYTES, Math.trunc(rawMaxChars))) : 9400;
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
+  const outlineFilterFn = compileOutlineFilter(input.filter);
   const fileCache = /* @__PURE__ */ new Map();
   async function loadLines(absPath) {
     const cached = fileCache.get(absPath);
@@ -10232,12 +10604,20 @@ async function runReadSlices(input) {
         const relPath = toPosixPath(path6.relative(baseCwd, absPath)) || path6.basename(absPath);
         try {
           const { lines } = await loadLines(absPath);
-          const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const allSymbols = extractSymbolsFromLines(absPath, lines);
+          let symbols = allSymbols;
+          let filterNote = "";
+          if (outlineFilterFn) {
+            const qualified = buildQualifiedSymbolNames(allSymbols);
+            symbols = allSymbols.filter((sym, idx) => outlineFilterFn(sym, qualified[idx]));
+            filterNote = `, filtered ${symbols.length}/${allSymbols.length}`;
+          }
+          const header = `## Outline: ${relPath} (${lines.length} lines${filterNote})`;
           if (symbols.length === 0) {
             return {
               kind: "static",
-              fullText: `${header}
+              fullText: outlineFilterFn ? `${header}
+(no symbols matched filter ${JSON.stringify(input.filter)})` : `${header}
 (no top-level symbols detected)`
             };
           }
@@ -10331,6 +10711,88 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
     );
     sectionEntries.push(...sliceResults);
   }
+  if (symbolReqs.length > 0) {
+    const symbolResults = await Promise.all(
+      symbolReqs.map(async (req) => {
+        const absPath = resolvePath(req.path, baseCwd);
+        const relPath = toPosixPath(path6.relative(baseCwd, absPath)) || path6.basename(absPath);
+        try {
+          const { lines } = await loadLines(absPath);
+          const totalLines = lines.length;
+          const allSymbols = extractSymbolsFromLines(absPath, lines);
+          const qualifiedNames = buildQualifiedSymbolNames(allSymbols);
+          const blocks = [];
+          for (const rawName of req.names) {
+            const queryNorm = normalizeSymbolQuery(rawName);
+            const queryLower = queryNorm.toLowerCase();
+            let matchedIdx = [];
+            for (let i = 0; i < allSymbols.length; i++) {
+              if (normalizeSymbolQuery(qualifiedNames[i]) === queryNorm) {
+                matchedIdx.push(i);
+              }
+            }
+            if (matchedIdx.length === 0) {
+              for (let i = 0; i < allSymbols.length; i++) {
+                if (normalizeSymbolQuery(allSymbols[i].name) === queryNorm) {
+                  matchedIdx.push(i);
+                }
+              }
+            }
+            if (matchedIdx.length === 0) {
+              const dotSuffix = `.${queryNorm}`;
+              for (let i = 0; i < allSymbols.length; i++) {
+                if (normalizeSymbolQuery(qualifiedNames[i]).endsWith(dotSuffix)) {
+                  matchedIdx.push(i);
+                }
+              }
+            }
+            if (matchedIdx.length === 0) {
+              for (let i = 0; i < allSymbols.length; i++) {
+                if (normalizeSymbolQuery(qualifiedNames[i]).toLowerCase() === queryLower || normalizeSymbolQuery(allSymbols[i].name).toLowerCase() === queryLower) {
+                  matchedIdx.push(i);
+                }
+              }
+            }
+            if (matchedIdx.length === 0) {
+              const available = qualifiedNames.slice(0, 15).join(", ");
+              const more = qualifiedNames.length > 15 ? `, +${qualifiedNames.length - 15} more` : "";
+              blocks.push(
+                `ERROR: symbol '${rawName}' not found in ${relPath}. Available: ${available || "(none)"}${more}`
+              );
+              continue;
+            }
+            for (const idx of matchedIdx) {
+              const sym = allSymbols[idx];
+              const start = Math.max(1, sym.startLine);
+              const end = Math.min(totalLines, sym.endLine);
+              const width = String(end).length;
+              const label = qualifiedNames[idx] !== sym.name ? qualifiedNames[idx] : sym.name;
+              const snippet = [
+                `--- [${sym.kind}] ${label} L${start}-L${end} (of ${totalLines}) ---`
+              ];
+              for (let ln = start; ln <= end; ln++) {
+                const num = String(ln).padStart(width, " ");
+                snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+              }
+              blocks.push(snippet.join("\n"));
+            }
+          }
+          return {
+            kind: "static",
+            fullText: `## Symbols: ${relPath} (${totalLines} lines)
+${blocks.join("\n")}`
+          };
+        } catch (err) {
+          return {
+            kind: "static",
+            fullText: `## Symbols: ${relPath}
+ERROR: ${err instanceof Error ? err.message : String(err)}`
+          };
+        }
+      })
+    );
+    sectionEntries.push(...symbolResults);
+  }
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, sectionEntries.length - 1);
@@ -10347,7 +10809,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
       isError: false
     };
   }
-  const activeTip = slices.length > 0 ? SLICE_TRUNCATION_TIP : outlines.length > 20 ? OUTLINE_BATCH_TIP : null;
+  const activeTip = slices.length > 0 || symbolReqs.length > 0 ? SLICE_TRUNCATION_TIP : outlines.length > 20 ? OUTLINE_BATCH_TIP : null;
   const applyTip = activeTip !== null && maxChars > activeTip.length + 200;
   const tipChars = applyTip ? activeTip.length : 0;
   const tipBytes = applyTip ? Buffer.byteLength(activeTip, "utf8") : 0;
@@ -10459,6 +10921,7 @@ async function runQuickOutline(input) {
   return runReadSlices({
     cwd: input?.cwd,
     outlines: paths,
+    filter: input?.filter,
     maxChars: input?.maxChars
   });
 }
@@ -10466,6 +10929,36 @@ async function runQuickOutline(input) {
 // src/tools/run-checks.ts
 import { promises as fs5 } from "node:fs";
 import { performance } from "node:perf_hooks";
+var CHECK_SPEC_ALLOWED_KEYS = /* @__PURE__ */ new Set(["name", "command", "cwd", "timeoutSec"]);
+function tryParseStringifiedCommandSpec(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!isPlainObject(parsed)) return null;
+    if (typeof parsed.command !== "string" || !parsed.command.trim()) return null;
+    for (const key of Object.keys(parsed)) {
+      if (!CHECK_SPEC_ALLOWED_KEYS.has(key)) return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+function formatEchoCommand(cmd, hasCustomName) {
+  const nlIdx = cmd.indexOf("\n");
+  if (nlIdx !== -1) {
+    const lines = cmd.split("\n");
+    const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() ?? "";
+    const cap = hasCustomName ? 72 : 100;
+    const head = firstNonEmpty.length > cap ? `${sliceSafeChars(firstNonEmpty, cap - 3)}...` : firstNonEmpty;
+    return `${head} ... (${lines.length} lines)`;
+  }
+  if (hasCustomName && cmd.length > 100) {
+    return `${sliceSafeChars(cmd, 97)}...`;
+  }
+  return cmd;
+}
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
   let nextIdx = 0;
@@ -10634,12 +11127,13 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const concurrency = clampInt2(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt2(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
-  const maxChars = clampInt2(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8e3);
+  const failFast = input.failFast === true;
+  const maxChars = clampInt2(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9400);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const normalized = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
-    const spec = typeof raw === "string" ? { command: raw } : raw;
+    const spec = typeof raw === "string" ? tryParseStringifiedCommandSpec(raw) ?? { command: raw } : raw;
     if (!spec || typeof spec.command !== "string" || !spec.command.trim()) {
       return {
         text: withValidationExample(
@@ -10679,9 +11173,11 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       MCP_CALL_BUDGET_SEC,
       defaultTimeoutSec
     );
+    const customName = typeof spec.name === "string" ? spec.name.trim() : "";
     normalized.push({
       index: i,
-      name: spec.name?.trim() || `check-${i + 1}`,
+      name: customName || `check-${i + 1}`,
+      hasCustomName: customName.length > 0,
       command: spec.command.trim(),
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1e3
@@ -10690,26 +11186,39 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const safeBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? Math.max(100, Math.trunc(budgetMs)) : MCP_CALL_BUDGET_SEC * 1e3;
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
+  const abortController = failFast ? new AbortController() : null;
   const outcomes = await mapWithConcurrency(
     normalized,
     concurrency,
     async (spec) => {
+      if (abortController?.signal.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const remainingMs = deadline - performance.now();
       if (remainingMs < 100) return { spec, result: null, passed: false };
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
-        timeoutMs: Math.min(spec.timeoutMs, remainingMs)
+        timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        signal: abortController?.signal
       });
+      if (result.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
+      if (!passed && abortController && !abortController.signal.aborted) {
+        abortController.abort();
+      }
       return { spec, result, passed };
     }
   );
   const wallMs = Math.round(performance.now() - wallStart);
   const passedCount = outcomes.filter((o) => o.passed).length;
-  const notRunCount = outcomes.filter((o) => !o.result).length;
-  const failedCount = outcomes.length - passedCount - notRunCount;
+  const skippedCount = outcomes.filter((o) => o.skippedByFailFast).length;
+  const notRunCount = outcomes.filter((o) => !o.result && !o.skippedByFailFast).length;
+  const failedCount = outcomes.length - passedCount - notRunCount - skippedCount;
   const counts = [`${passedCount}/${outcomes.length} passed`];
   if (failedCount > 0) counts.push(`${failedCount} failed`);
+  if (skippedCount > 0) counts.push(`${skippedCount} skipped (failFast)`);
   if (notRunCount > 0) {
     counts.push(
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1e3)}s used up; run them in another call)`
@@ -10725,12 +11234,14 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const byteCap = Math.max(8, maxCmdBytes - 3);
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
   };
-  const formatNotRunBlock = (spec, availChars) => {
-    const baseHeader = `## [NOT RUN] ${spec.name}`;
+  const formatNotRunBlock = (spec, availChars, skippedByFailFast = false) => {
+    const baseHeader = skippedByFailFast ? `## [SKIPPED] ${spec.name} (failFast)` : `## [NOT RUN] ${spec.name}`;
+    const totalPending = Math.max(1, notRunCount + skippedCount);
     const notRunBudgetTotal = failedCount > 0 ? Math.min(availChars, Math.floor(availChars * 0.35)) : availChars;
-    const perNotRunShare = Math.floor(
-      notRunBudgetTotal / Math.max(1, notRunCount)
-    );
+    const perNotRunShare = Math.floor(notRunBudgetTotal / totalPending);
+    if (skippedByFailFast) {
+      return baseHeader.length <= perNotRunShare || perNotRunShare < 16 ? baseHeader : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
+    }
     const cmdRoom = perNotRunShare - baseHeader.length - 3;
     if (cmdRoom < 16) {
       return baseHeader.length <= perNotRunShare || perNotRunShare < 16 ? baseHeader : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
@@ -10740,46 +11251,48 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     return `${baseHeader}
 $ ${shortCmd}`;
   };
-  const formatCmdHeaderPrefix = (headerLine, cmd, blockCharShare, blockByteShare) => {
+  const formatCmdHeaderPrefix = (headerLine, cmd, hasCustomName, blockCharShare, blockByteShare) => {
+    const compactCmd = formatEchoCommand(cmd, hasCustomName);
     const fullPrefix = `${headerLine}
-$ ${cmd}
+$ ${compactCmd}
 `;
     const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
     const fullPrefixBytes = Buffer.byteLength(fullPrefix, "utf8");
     const maxPrefixChars = Math.max(
       headerLine.length + 24,
-      Math.floor(blockCharShare * 0.35)
+      Math.floor(blockCharShare * 0.22)
     );
     const maxPrefixBytes = Math.max(
       headerLineBytes + 24,
-      Math.floor(blockByteShare * 0.35)
+      Math.floor(blockByteShare * 0.22)
     );
     if (fullPrefix.length <= maxPrefixChars && fullPrefixBytes <= maxPrefixBytes) {
       return fullPrefix;
     }
     const remChars = blockCharShare - headerLine.length - 1;
     const remBytes = blockByteShare - headerLineBytes - 1;
-    if (remChars < 48 || remBytes < 48) {
+    if (remChars < 48 || remBytes < 48 || hasCustomName && remChars < 220) {
       return `${headerLine}
 `;
     }
     const maxCmdChars = Math.max(20, maxPrefixChars - headerLine.length - 4);
     const maxCmdBytes = Math.max(20, maxPrefixBytes - headerLineBytes - 4);
-    const displayCmd = capCmdDisplay(cmd, maxCmdChars, maxCmdBytes);
+    const displayCmd = capCmdDisplay(compactCmd, maxCmdChars, maxCmdBytes);
     return `${headerLine}
 $ ${displayCmd}
 `;
   };
   const fullModeTip = '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
   const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
-  const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed }) => {
+  const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed, skippedByFailFast }) => {
     if (!result) {
-      return { notRun: true, spec };
+      return { notRun: true, spec, skippedByFailFast: Boolean(skippedByFailFast) };
     }
     const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : passed ? "PASS" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
     const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
+    const echoCmd = formatEchoCommand(spec.command, spec.hasCustomName);
     const fullPrefix = `${headerLine}
-$ ${spec.command}
+$ ${echoCmd}
 `;
     const combined = [
       normalizeTerminalOutput(result.stdout),
@@ -10832,7 +11345,7 @@ $ ${spec.command}
       const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
       const header = `${badgeLine}
-$ ${spec.command}
+$ ${formatEchoCommand(spec.command, spec.hasCustomName)}
 `;
       const prepared = prepareCompactCommandOutput({
         stdout: result.stdout,
@@ -10872,7 +11385,7 @@ $ ${spec.command}
     if (outputMode === "full" && fullPreparedEntries) {
       const rawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
-          const block = formatNotRunBlock(entry.spec, availChars);
+          const block = formatNotRunBlock(entry.spec, availChars, entry.skippedByFailFast);
           return {
             notRun: true,
             block,
@@ -10885,7 +11398,7 @@ $ ${spec.command}
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull = totalRawFullChars > availChars || totalRawFullBytes > availBytes;
-      const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+      const canReserveFullTip = willTruncateFull && failedCount > 0 && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
       const fullCharBudgets = computeWaterFillBudgets(
@@ -10908,6 +11421,7 @@ $ ${spec.command}
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.spec.command,
+          entry.spec.hasCustomName,
           charShare,
           byteShare
         );
@@ -10934,9 +11448,9 @@ $ ${spec.command}
       let passChars = 0;
       let passBytes = 0;
       for (let i = 0; i < outcomes.length; i++) {
-        const { spec, result } = outcomes[i];
+        const { spec, result, skippedByFailFast } = outcomes[i];
         if (!result) {
-          const block = formatNotRunBlock(spec, availChars);
+          const block = formatNotRunBlock(spec, availChars, Boolean(skippedByFailFast));
           blocks[i] = block;
           notRunChars += block.length;
           notRunBytes += Buffer.byteLength(block, "utf8");
@@ -11025,6 +11539,7 @@ $ ${spec.command}
           const effectiveHeader = formatCmdHeaderPrefix(
             entry.badgeLine,
             entry.spec.command,
+            entry.spec.hasCustomName,
             blockCharBudget,
             blockByteBudget
           );
@@ -11090,7 +11605,7 @@ $ ${spec.command}
         if (passShrink.truncated) truncated = true;
       }
     }
-    const appendFullTip = outputMode === "full" && fullModeTruncated && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+    const appendFullTip = outputMode === "full" && fullModeTruncated && failedCount > 0 && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
@@ -11151,10 +11666,13 @@ $ ${spec.command}
 }
 function buildRunChecksSpillContent(summaryHeader, outcomes) {
   const sections = [summaryHeader];
-  for (const { spec, result, passed } of outcomes) {
+  for (const { spec, result, passed, skippedByFailFast } of outcomes) {
     if (!result) {
-      sections.push(`## [NOT RUN] ${spec.name}
-$ ${spec.command}`);
+      sections.push(
+        skippedByFailFast ? `## [SKIPPED] ${spec.name} (failFast)
+$ ${spec.command}` : `## [NOT RUN] ${spec.name}
+$ ${spec.command}`
+      );
       continue;
     }
     const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : passed ? "PASS" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
@@ -11213,15 +11731,15 @@ function formatCliUsage() {
     "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
-    "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
+    "  outline | quick_outline <file...> [--filter <pat>] [--cwd <dir>] [--max-chars <N>]",
+    "  slice   | read_slices   <path:start-end,...|path::sym> [--symbol|-s <path::sym>] [--outline <file>] [--filter <pat>] [--cwd <dir>]",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
@@ -11229,7 +11747,7 @@ function formatCliUsage() {
     "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
     "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
     "  --cwd <dir>             Override working directory (defaults to shell CWD)",
-    "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)"
+    "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 9600 bytes)"
   ].join("\n");
 }
 function parseIntFlag(flag, raw) {
@@ -11392,6 +11910,8 @@ var VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--context",
   "--max-results",
   "--outline",
+  "--symbol",
+  "--filter",
   "--concurrency",
   "--timeout",
   "--verify",
@@ -11436,10 +11956,10 @@ function getMisusedFlagHint(tool, flag) {
 }
 var VALID_FLAGS_HINT = {
   batch_search: "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
-  quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
-  read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
+  quick_outline: "--cwd --filter --max-chars --json --file --from-file --stdin",
+  read_slices: "--cwd --outline -o --symbol -s --filter --max-chars --json --file --from-file --stdin",
   apply_edits: "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
-  run_checks: "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin"
+  run_checks: "--cwd --compact --full --fail-fast --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin"
 };
 function parseToolFlags(tool, rawArgs) {
   const opts = {
@@ -11449,7 +11969,8 @@ function parseToolFlags(tool, rawArgs) {
     searchQueries: [],
     implicitTypeQueryIndices: /* @__PURE__ */ new Set(),
     trailingSearchMods: {},
-    outlineFiles: []
+    outlineFiles: [],
+    symbolSpecs: []
   };
   let pendingMods = {};
   let pendingType;
@@ -11615,9 +12136,22 @@ function parseToolFlags(tool, rawArgs) {
         pendingMods.multiline = true;
         continue;
       }
+    } else if (tool === "quick_outline") {
+      if (arg === "--filter") {
+        opts.outlineFilter = consumeValue();
+        continue;
+      }
     } else if (tool === "read_slices") {
       if (arg === "--outline" || arg === "-o") {
         opts.outlineFiles.push(consumeValue());
+        continue;
+      }
+      if (arg === "--symbol" || arg === "-s") {
+        opts.symbolSpecs.push(consumeValue());
+        continue;
+      }
+      if (arg === "--filter") {
+        opts.outlineFilter = consumeValue();
         continue;
       }
     } else if (tool === "run_checks") {
@@ -11627,6 +12161,10 @@ function parseToolFlags(tool, rawArgs) {
       }
       if (arg === "--full") {
         opts.outputMode = "full";
+        continue;
+      }
+      if (arg === "--fail-fast") {
+        opts.failFast = true;
         continue;
       }
       if (arg === "--output-mode") {
@@ -11720,7 +12258,7 @@ async function runAgyFastCli(argv, io = {}) {
 `);
     return 0;
   }
-  const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0 || opts.trailingSearchType !== void 0 || Object.keys(opts.trailingSearchMods).length > 0;
+  const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0 || opts.symbolSpecs.length > 0 || opts.trailingSearchType !== void 0 || Object.keys(opts.trailingSearchMods).length > 0;
   let jsonInput = null;
   try {
     const explicitJsonSources = [
@@ -11860,6 +12398,7 @@ async function runAgyFastCli(argv, io = {}) {
       payload = {
         ...jsonInput,
         cwd: effectiveCwd,
+        ...opts.outlineFilter !== void 0 ? { filter: opts.outlineFilter } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     } else {
@@ -11872,6 +12411,7 @@ async function runAgyFastCli(argv, io = {}) {
       payload = {
         cwd: effectiveCwd,
         paths: opts.positionals,
+        ...opts.outlineFilter !== void 0 ? { filter: opts.outlineFilter } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     }
@@ -11882,19 +12422,31 @@ async function runAgyFastCli(argv, io = {}) {
       payload = {
         ...jsonInput,
         cwd: effectiveCwd,
+        ...opts.outlineFilter !== void 0 ? { filter: opts.outlineFilter } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     } else {
-      if (opts.positionals.length === 0 && opts.outlineFiles.length === 0) {
+      const lineRanges = [];
+      const symbols = [...opts.symbolSpecs];
+      for (const pos of opts.positionals) {
+        if (pos.includes("::") || pos.includes("#") && !/:\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(pos)) {
+          symbols.push(pos);
+        } else {
+          lineRanges.push(pos);
+        }
+      }
+      if (lineRanges.length === 0 && opts.outlineFiles.length === 0 && symbols.length === 0) {
         stderr.write(
-          "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), --outline <file>, or JSON input.\n"
+          "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::myFn), --outline <file>, or JSON input.\n"
         );
         return 1;
       }
       payload = {
         cwd: effectiveCwd,
         ...opts.outlineFiles.length > 0 ? { outlines: opts.outlineFiles } : {},
-        ...opts.positionals.length > 0 ? { lineRanges: opts.positionals } : {},
+        ...lineRanges.length > 0 ? { lineRanges } : {},
+        ...symbols.length > 0 ? { symbols } : {},
+        ...opts.outlineFilter !== void 0 ? { filter: opts.outlineFilter } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     }
@@ -11907,7 +12459,7 @@ async function runAgyFastCli(argv, io = {}) {
       );
       return 1;
     }
-    const effectiveMaxVerifyChars = opts.maxVerifyChars ?? (opts.maxChars !== void 0 ? Math.max(300, Math.min(7500, opts.maxChars)) : void 0);
+    const effectiveMaxVerifyChars = opts.maxVerifyChars ?? (opts.maxChars !== void 0 ? Math.max(300, Math.min(8200, opts.maxChars)) : void 0);
     const payload = {
       ...jsonInput,
       cwd: effectiveCwd,
@@ -11926,6 +12478,7 @@ async function runAgyFastCli(argv, io = {}) {
         ...jsonInput,
         cwd: effectiveCwd,
         ...opts.outputMode !== void 0 ? { outputMode: opts.outputMode } : {},
+        ...opts.failFast !== void 0 ? { failFast: opts.failFast } : {},
         ...opts.concurrency !== void 0 ? { concurrency: opts.concurrency } : {},
         ...opts.timeoutSec !== void 0 ? { timeoutSec: opts.timeoutSec } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
@@ -11942,6 +12495,7 @@ async function runAgyFastCli(argv, io = {}) {
         cwd: effectiveCwd,
         commands: opts.positionals.map((command) => ({ command })),
         ...opts.outputMode !== void 0 ? { outputMode: opts.outputMode } : {},
+        ...opts.failFast !== void 0 ? { failFast: opts.failFast } : {},
         ...opts.concurrency !== void 0 ? { concurrency: opts.concurrency } : {},
         ...opts.timeoutSec !== void 0 ? { timeoutSec: opts.timeoutSec } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
@@ -13369,10 +13923,10 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Multi-file edits & creates. One edits entry per file; copy exact target. Omit line bounds for a unique target (1-based). bestEffort (auto >=3 files) writes valid files. dryRun validates. verify cmd after writes (60s/4000c, ${MCP_CALL_BUDGET_SEC}s max). diff +-2 lines. 9600B max. Absolute cwd if no roots/list.`;
   return {
     name: "apply_edits",
-    description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
+    description: preferStringEdits ? baseDesc : `${baseDesc} create XOR hunks; overwrite replaces; replaceAll covers scope.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -13390,7 +13944,7 @@ function buildApplyEditsToolDefinition(compat) {
         maxVerifyChars: {
           type: "integer",
           minimum: 300,
-          maximum: 7500
+          maximum: 8200
         }
       },
       required: ["edits"]
@@ -13528,7 +14082,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+        description: "Parallel search: text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles & minified bundles unless targeted. Absolute cwd if no roots/list. path rel/abs; glob/fileType filter text/regex; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=9400 (9600B max); glob sortBy=path|mtime.",
         inputSchema: {
           type: "object",
           properties: {
@@ -13561,7 +14115,7 @@ function createAgyFastServer(options = {}) {
                 required: ["type", "pattern"]
               }
             },
-            maxChars: { type: "integer", minimum: 500, maximum: 8800 }
+            maxChars: { type: "integer", minimum: 500, maximum: 9600 }
           },
           required: ["queries"]
         }
@@ -13587,16 +14141,22 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "read_slices",
-        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+        description: "Direct symbol bodies ('path::fn,Cls.m' or 'path#sym'), batch outlines (filterable), & tiny <=120L slices. For >150 known lines, use parallel read_file (46KB/call, 0 remote check). Absolute cwd if no roots/list. lineRanges: 'path:s-e,s2-e2'. maxChars=9400 (9600B max).",
         inputSchema: {
           type: "object",
           properties: {
             cwd: { type: "string" },
+            symbols: {
+              type: "array",
+              maxItems: 30,
+              items: { type: "string" }
+            },
             outlines: {
               type: "array",
               maxItems: 40,
               items: { type: "string" }
             },
+            filter: { type: "string" },
             slices: {
               type: "array",
               maxItems: 30,
@@ -13623,7 +14183,7 @@ function createAgyFastServer(options = {}) {
               maxItems: 30,
               items: { type: "string" }
             },
-            maxChars: { type: "integer", minimum: 1e3, maximum: 8800 }
+            maxChars: { type: "integer", minimum: 1e3, maximum: 9600 }
           }
         }
       }),
@@ -13638,7 +14198,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "quick_outline",
-        description: "Fast symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) before parallel ranged read_file(StartLine, EndLine). Flat paths-only schema. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800 UTF-8 bytes total.",
+        description: "Symbol line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GD/Go/Rust/Java/MD/JSON/YAML; prefer 3-8 files, or pass filter for up to 40) before ranged read_file or read_slices(symbols). Absolute cwd if no roots/list. maxChars=9400 (9600B max).",
         inputSchema: {
           type: "object",
           properties: {
@@ -13649,7 +14209,8 @@ function createAgyFastServer(options = {}) {
               maxItems: 40,
               items: { type: "string" }
             },
-            maxChars: { type: "integer", minimum: 1e3, maximum: 8800 }
+            filter: { type: "string" },
+            maxChars: { type: "integer", minimum: 1e3, maximum: 9600 }
           },
           required: ["paths"]
         }
@@ -13665,7 +14226,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; commands that cannot start are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        description: `Run >=2 independent non-interactive shell commands concurrently (for 1 short cmd, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps passing stdout. failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Absolute cwd if no roots/list; command.cwd overrides. maxChars=9400 (9600B max).`,
         inputSchema: {
           type: "object",
           properties: {
@@ -13688,7 +14249,8 @@ function createAgyFastServer(options = {}) {
             concurrency: { type: "integer", minimum: 1, maximum: 8 },
             timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
             outputMode: { type: "string", enum: ["compact", "full"] },
-            maxChars: { type: "integer", minimum: 500, maximum: 8800 }
+            failFast: { type: "boolean" },
+            maxChars: { type: "integer", minimum: 500, maximum: 9600 }
           },
           required: ["commands"]
         }

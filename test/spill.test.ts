@@ -132,7 +132,7 @@ describe("spill-on-overflow (Issue #80)", () => {
         ],
       });
       assert.equal(compactRes.isError, false);
-      assert.ok(compactRes.text.length <= 8_000, `got ${compactRes.text.length}`);
+      assert.ok(compactRes.text.length <= 9_400, `got ${compactRes.text.length}`);
       assert.ok(Buffer.byteLength(compactRes.text, "utf8") <= DEFAULT_INLINE_MAX_BYTES);
       assert.match(compactRes.text, /ROOT_HEAD_MARKER/);
       assert.match(compactRes.text, /TAIL_END_MARKER/);
@@ -159,7 +159,7 @@ describe("spill-on-overflow (Issue #80)", () => {
         ],
       });
       assert.equal(fullRes.isError, false);
-      assert.ok(fullRes.text.length <= 8_000);
+      assert.ok(fullRes.text.length <= 9_400);
       assert.ok(Buffer.byteLength(fullRes.text, "utf8") <= DEFAULT_INLINE_MAX_BYTES);
       assert.match(fullRes.text, /\[truncated: folded /);
       const fullSpillPath = extractSpillPath(fullRes.text);
@@ -306,7 +306,7 @@ describe("spill-on-overflow (Issue #80)", () => {
         ],
       });
       assert.equal(asciiMulti.isError, false);
-      assert.ok(asciiMulti.text.length <= 8_500);
+      assert.ok(asciiMulti.text.length <= 9_400);
       assert.ok(Buffer.byteLength(asciiMulti.text, "utf8") <= DEFAULT_INLINE_MAX_BYTES);
       assert.equal(asciiMulti.text.split("\n\n").length, 3);
       const asciiSpill = extractSpillPath(asciiMulti.text);

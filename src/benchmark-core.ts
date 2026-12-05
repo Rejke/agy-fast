@@ -1411,6 +1411,26 @@ function countReadSlicesOps(inner: Record<string, unknown>): number {
   } else if (typeof lineRanges === "string" && lineRanges.trim().length > 0) {
     ops += countLineRangeSpecOps(lineRanges);
   }
+  const symbols = maybeParseJsonValue(inner.symbols);
+  if (Array.isArray(symbols)) {
+    for (const item of symbols) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        const delim = item.includes("::") ? "::" : item.includes("#") ? "#" : "";
+        if (delim) {
+          const tail = item.slice(item.indexOf(delim) + delim.length);
+          const count = tail.split(",").filter((s) => s.trim().length > 0).length;
+          ops += Math.max(1, count);
+        } else {
+          ops += 1;
+        }
+      } else if (isPlainRecord(item)) {
+        const names = maybeParseJsonValue(item.names);
+        ops += Array.isArray(names) && names.length > 0 ? names.length : 1;
+      }
+    }
+  } else if (typeof symbols === "string" && symbols.trim().length > 0) {
+    ops += 1;
+  }
   return Math.max(1, ops);
 }
 

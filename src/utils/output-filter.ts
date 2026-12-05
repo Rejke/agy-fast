@@ -61,16 +61,36 @@ export function normalizeTerminalOutput(raw: string): string {
     normalizedLines.push(currentFrame);
   }
 
-  return normalizedLines.join("\n").trimEnd();
+  // Collapse runs of 2+ blank lines into a single blank line and strip trailing horizontal whitespace in O(N)
+  const compacted: string[] = [];
+  let blankRun = 0;
+  for (const line of normalizedLines) {
+    let end = line.length;
+    while (end > 0) {
+      const ch = line.charCodeAt(end - 1);
+      if (ch === 32 || ch === 9) end--;
+      else break;
+    }
+    const trimmed = end === line.length ? line : line.slice(0, end);
+    if (trimmed.length === 0) {
+      blankRun++;
+      if (blankRun <= 1) compacted.push("");
+    } else {
+      blankRun = 0;
+      compacted.push(trimmed);
+    }
+  }
+  return compacted.join("\n").trimEnd();
 }
 
 /**
- * Antigravity spills call_mcp_tool responses over ~10 KB UTF-8 to disk
- * (`The output was large and was saved to: ...`), forcing an extra LLM turn
- * to read_file(output.txt). Keeping default tool responses <= 8,800 UTF-8 bytes
- * guarantees inline delivery with headroom for timestamp/JSON wrappers.
+ * Antigravity spills MCP tool responses over 10 KiB (10,240 B) UTF-8 to disk
+ * (`The tool's output was truncated due to being too long`), forcing an extra
+ * LLM turn to read_file(output.txt). Keeping default tool responses <= 9,600
+ * UTF-8 bytes guarantees inline delivery with 640 B headroom for timestamp and
+ * JSON wrappers while cutting agy-fast self-spills dramatically.
  */
-export const DEFAULT_INLINE_MAX_BYTES = 8_800;
+export const DEFAULT_INLINE_MAX_BYTES = 9_600;
 
 export type TruncateMode = "head" | "head-tail";
 

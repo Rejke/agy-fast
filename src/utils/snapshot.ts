@@ -712,11 +712,26 @@ function shortEntryName(name: string, maxLen = 28): string {
   return name.length > maxLen ? `${sliceSafeChars(name, maxLen - 3)}...` : name;
 }
 
+type SubdirDirentCache = Map<string, Promise<Dirent[] | null>>;
+
+function readSubdirCached(
+  dirPath: string,
+  cache: SubdirDirentCache,
+): Promise<Dirent[] | null> {
+  let pending = cache.get(dirPath);
+  if (!pending) {
+    pending = fs.readdir(dirPath, { withFileTypes: true }).catch(() => null);
+    cache.set(dirPath, pending);
+  }
+  return pending;
+}
+
 async function getTwoLevelTree(
   workspaceDir: string,
   topRes: { ok: true; value: Dirent[] } | { ok: false; timedOut: boolean },
   isHomeRoot: boolean,
   deadlineMs: number,
+  subdirCache: SubdirDirentCache,
 ): Promise<string | null> {
   if (!topRes.ok) {
     return topRes.timedOut
@@ -807,19 +822,17 @@ async function getTwoLevelTree(
           continue;
         }
         const subRes = await raceWithDeadline(
-          fs.readdir(path.join(workspaceDir, entry.name), {
-            withFileTypes: true,
-          }),
+          readSubdirCached(path.join(workspaceDir, entry.name), subdirCache),
           deadlineMs,
         );
-        if (!subRes.ok) {
+        if (!subRes.ok || subRes.value === null) {
           subResults[idx] = {
             name: `${entry.name}/`,
             isDir: true,
             collapsedCount: null,
             children: [],
             more: 0,
-            timedOut: subRes.timedOut,
+            timedOut: !subRes.ok && subRes.timedOut,
           };
           continue;
         }
@@ -1042,6 +1055,7 @@ async function getProjectManifestSummary(
   topRes: { ok: true; value: Dirent[] } | { ok: false; timedOut: boolean },
   isHomeRoot: boolean,
   deadlineMs: number,
+  subdirCache: SubdirDirentCache,
 ): Promise<string | null> {
   const rootKnownFiles = topRes.ok
     ? new Set(topRes.value.filter((e) => !e.isDirectory()).map((e) => e.name))
@@ -1074,8 +1088,17 @@ async function getProjectManifestSummary(
           const idx = nextIdx++;
           if (idx >= subdirs.length || performance.now() >= deadlineMs) break;
           const d = subdirs[idx]!;
+          const subPath = path.join(workspaceDir, d.name);
+          const dirRes = await raceWithDeadline(
+            readSubdirCached(subPath, subdirCache),
+            deadlineMs,
+          );
+          if (!dirRes.ok) continue;
+          const knownFiles = dirRes.value
+            ? new Set(dirRes.value.filter((e) => !e.isDirectory()).map((e) => e.name))
+            : undefined;
           const res = await raceWithDeadline(
-            detectManifestsInDir(path.join(workspaceDir, d.name), `${d.name}/`),
+            detectManifestsInDir(subPath, `${d.name}/`, knownFiles),
             deadlineMs,
           );
           if (res.ok) {
@@ -1170,10 +1193,11 @@ export async function buildWorkspaceSnapshot(
     ),
   ]);
 
+  const subdirCache: SubdirDirentCache = new Map();
   const [gitSummary, treeSummary, projectSummary] = await Promise.all([
     gitPromise,
-    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, scanDeadline),
-    getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, scanDeadline),
+    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, scanDeadline, subdirCache),
+    getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, scanDeadline, subdirCache),
   ]);
 
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;

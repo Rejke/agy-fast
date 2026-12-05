@@ -6,6 +6,7 @@ export interface ExecResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  aborted?: boolean;
   durationMs: number;
   stdout: string;
   stderr: string;
@@ -18,6 +19,7 @@ export interface ExecOptions {
   timeoutMs: number;
   maxOutputBytes?: number;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB
@@ -920,6 +922,18 @@ function spawnAndCollect(
   options: ExecOptions,
 ): Promise<ExecResult> {
   const startMs = Date.now();
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false,
+    });
+  }
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
 
@@ -929,6 +943,7 @@ function spawnAndCollect(
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
 
     const stdoutChunks: Buffer[] = [];
@@ -960,8 +975,8 @@ function spawnAndCollect(
 
     let settleFallbackTimer: NodeJS.Timeout | null = null;
     let sigkillTimer: NodeJS.Timeout | null = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const triggerKill = (): void => {
+      if (settled || sigkillTimer || settleFallbackTimer) return;
       sigkillTimer = killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -969,6 +984,22 @@ function spawnAndCollect(
         finish(null, "SIGKILL");
       }, 1500);
       settleFallbackTimer.unref();
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      aborted = true;
+      triggerKill();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
     }, Math.max(100, options.timeoutMs));
     timer.unref();
 
@@ -980,12 +1011,16 @@ function spawnAndCollect(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
       if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       resolve({
         exitCode,
         signal,
         timedOut,
+        ...(aborted ? { aborted: true } : {}),
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),

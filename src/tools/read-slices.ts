@@ -21,17 +21,25 @@ export interface SliceRequest {
   ranges: Array<[number, number]>;
 }
 
+export interface SymbolRequest {
+  path: string;
+  names: string[];
+}
+
 export interface ReadSlicesInput {
   cwd?: string;
   outlines?: string[];
   slices?: Array<SliceRequest | string>;
   lineRanges?: string[];
+  symbols?: Array<string | SymbolRequest>;
+  filter?: string;
   maxChars?: number;
 }
 
 export interface QuickOutlineInput {
   cwd?: string;
   paths?: string[];
+  filter?: string;
   maxChars?: number;
 }
 
@@ -3062,10 +3070,80 @@ export function extractSymbols(filePath: string, content: string): SymbolEntry[]
 
 const MAX_OUTLINES = 40;
 const MAX_SLICE_FILES = 30;
+const MAX_SYMBOL_SPECS = 30;
 const SLICE_TRUNCATION_TIP =
-  "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
+  "\n[tip: MCP responses are hard-capped <=9.6KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
 const OUTLINE_BATCH_TIP =
-  "\n[tip: outlining >20 files splits the 8.8KB cap thinly; batch 10-20 files per call for fuller outlines]";
+  "\n[tip: outlining >20 files splits the 9.6KB cap thinly; prefer 3-8 large files per call or pass filter]";
+
+function buildQualifiedSymbolNames(symbols: SymbolEntry[]): string[] {
+  const stack: Array<{ depth: number; name: string }> = [];
+  return symbols.map((sym) => {
+    while (stack.length > 0 && stack[stack.length - 1]!.depth >= sym.depth) {
+      stack.pop();
+    }
+    const cleanName = sym.name.replace(/^impl\s+(?:<[^>]+>\s+)?(?:[A-Za-z0-9_:]+\s+for\s+)?/, "").replace(/<.*$/, "").trim() || sym.name;
+    const qualified =
+      stack.length > 0
+        ? `${stack.map((s) => s.name).join(".")}.${cleanName}`
+        : cleanName;
+    stack.push({ depth: sym.depth, name: cleanName });
+    return qualified;
+  });
+}
+
+function normalizeSymbolQuery(name: string): string {
+  return name.trim().replace(/::/g, ".");
+}
+
+function parseSymbolShorthand(raw: string): SymbolRequest | null {
+  const trimmed = raw.trim();
+  // Prefer `::` delimiter first (handles Windows drive paths like C:\foo\bar.ts::MyFn,Cls.run)
+  // Avoid splitting Rust paths inside the symbol portion by finding the LAST path-like `::` or first `::` after a file extension / separator.
+  const doubleColonIdx = trimmed.indexOf("::");
+  if (doubleColonIdx > 0) {
+    const filePath = trimmed.slice(0, doubleColonIdx).trim();
+    const namesRaw = trimmed.slice(doubleColonIdx + 2).trim();
+    const names = namesRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (filePath && names.length > 0) {
+      return { path: filePath, names };
+    }
+    return null;
+  }
+  const hashIdx = trimmed.lastIndexOf("#");
+  if (hashIdx > 0) {
+    const filePath = trimmed.slice(0, hashIdx).trim();
+    const namesRaw = trimmed.slice(hashIdx + 1).trim();
+    const names = namesRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (filePath && names.length > 0) {
+      return { path: filePath, names };
+    }
+  }
+  return null;
+}
+
+function compileOutlineFilter(rawFilter: string | undefined): ((sym: SymbolEntry, qualified: string) => boolean) | null {
+  if (typeof rawFilter !== "string" || !rawFilter.trim()) return null;
+  const trimmed = rawFilter.trim();
+  try {
+    const re = new RegExp(trimmed, "i");
+    return (sym, qualified) =>
+      re.test(sym.name) || re.test(qualified) || re.test(sym.kind) || (sym.detail ? re.test(sym.detail) : false);
+  } catch {
+    const lower = trimmed.toLowerCase();
+    return (sym, qualified) =>
+      sym.name.toLowerCase().includes(lower) ||
+      qualified.toLowerCase().includes(lower) ||
+      sym.kind.toLowerCase().includes(lower) ||
+      (sym.detail ? sym.detail.toLowerCase().includes(lower) : false);
+  }
+}
 
 function formatSymbolLine(s: SymbolEntry): string {
   const indent = "  ".repeat(s.depth);
@@ -3515,6 +3593,84 @@ export async function runReadSlices(
     }
   }
 
+  const symbolReqs: SymbolRequest[] = [];
+  if (input?.symbols !== undefined) {
+    const parsedSyms = parseMaybeStringOrJsonArray(input.symbols);
+    if (!parsedSyms.ok) {
+      if (
+        parsedSyms.kind === "corrupted_literal" ||
+        input.symbols === null ||
+        typeof input.symbols === "boolean"
+      ) {
+        corruptedItems.push({
+          label: "symbols",
+          value: parsedSyms.kind === "corrupted_literal" ? parsedSyms.value : input.symbols,
+          expected: "an array of 'path::sym1,sym2' strings or { path, names } objects",
+        });
+      } else if (sliceFormatError === null) {
+        sliceFormatError = withValidationExample(
+          `Error: 'symbols' must be an array of 'path::sym1,sym2' strings or { path, names } objects (${parsedSyms.detail}).`,
+          TOOL_VALIDATION_EXAMPLES.read_slices,
+        );
+      }
+    } else {
+      for (let i = 0; i < parsedSyms.value.length; i++) {
+        const item = parsedSyms.value[i];
+        if (item === null || typeof item === "boolean") {
+          corruptedItems.push({
+            label: `symbols[${i}]`,
+            value: item,
+            expected: "a 'path::sym1,sym2' string or { path, names } object",
+          });
+        } else if (typeof item === "string") {
+          const parsed = parseSymbolShorthand(item);
+          if (!parsed) {
+            if (sliceFormatError === null) {
+              sliceFormatError = withValidationExample(
+                `Error: symbols[${i}] must use 'path::sym1,sym2' or 'path#sym' format (got ${JSON.stringify(item)}).`,
+                TOOL_VALIDATION_EXAMPLES.read_slices,
+              );
+            }
+          } else {
+            symbolReqs.push(parsed);
+          }
+        } else if (isPlainObject(item)) {
+          const rawPath = item.path;
+          const rawNames = item.names;
+          const parsedNames = Array.isArray(rawNames)
+            ? rawNames
+            : typeof rawNames === "string"
+              ? rawNames.split(",").map((s) => s.trim()).filter(Boolean)
+              : null;
+          if (
+            typeof rawPath !== "string" ||
+            !rawPath.trim() ||
+            !parsedNames ||
+            parsedNames.length === 0 ||
+            parsedNames.some((n) => typeof n !== "string" || !n.trim())
+          ) {
+            if (sliceFormatError === null) {
+              sliceFormatError = withValidationExample(
+                `Error: symbols[${i}] object must have non-empty 'path' and 'names' string array.`,
+                TOOL_VALIDATION_EXAMPLES.read_slices,
+              );
+            }
+          } else {
+            symbolReqs.push({
+              path: rawPath.trim(),
+              names: parsedNames.map((n) => (n as string).trim()),
+            });
+          }
+        } else if (sliceFormatError === null) {
+          sliceFormatError = withValidationExample(
+            `Error: symbols[${i}] must be a 'path::sym1,sym2' string or { path, names } object.`,
+            TOOL_VALIDATION_EXAMPLES.read_slices,
+          );
+        }
+      }
+    }
+  }
+
   if (corruptedItems.length > 0) {
     return {
       text: formatCorruptedArrayError({
@@ -3531,28 +3687,33 @@ export async function runReadSlices(
     return { text: sliceFormatError, isError: true };
   }
 
-  if (outlines.length === 0 && slices.length === 0) {
+  if (outlines.length === 0 && slices.length === 0 && symbolReqs.length === 0) {
     return {
       text: withValidationExample(
-        "Error: provide at least one entry in 'outlines', 'slices', or 'lineRanges'.",
+        "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', or 'symbols'.",
         TOOL_VALIDATION_EXAMPLES.read_slices,
       ),
       isError: true,
     };
   }
-  if (outlines.length > MAX_OUTLINES || slices.length > MAX_SLICE_FILES) {
+  if (
+    outlines.length > MAX_OUTLINES ||
+    slices.length > MAX_SLICE_FILES ||
+    symbolReqs.length > MAX_SYMBOL_SPECS
+  ) {
     return {
-      text: `Error: limits exceeded (max ${MAX_OUTLINES} outlines and ${MAX_SLICE_FILES} slice files per call).`,
+      text: `Error: limits exceeded (max ${MAX_OUTLINES} outlines, ${MAX_SLICE_FILES} slice files, and ${MAX_SYMBOL_SPECS} symbol specs per call).`,
       isError: true,
     };
   }
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
-  const rawMaxChars = Number(input.maxChars ?? 8_500);
+  const rawMaxChars = Number(input.maxChars ?? 9_400);
   const maxChars = Number.isFinite(rawMaxChars)
     ? Math.max(1000, Math.min(DEFAULT_INLINE_MAX_BYTES, Math.trunc(rawMaxChars)))
-    : 8_500;
+    : 9_400;
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
+  const outlineFilterFn = compileOutlineFilter(input.filter);
 
   const fileCache = new Map<string, { lines: string[]; size: number }>();
   async function loadLines(absPath: string): Promise<{ lines: string[]; size: number }> {
@@ -3580,12 +3741,21 @@ export async function runReadSlices(
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
           const { lines } = await loadLines(absPath);
-          const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const allSymbols = extractSymbolsFromLines(absPath, lines);
+          let symbols = allSymbols;
+          let filterNote = "";
+          if (outlineFilterFn) {
+            const qualified = buildQualifiedSymbolNames(allSymbols);
+            symbols = allSymbols.filter((sym, idx) => outlineFilterFn(sym, qualified[idx]!));
+            filterNote = `, filtered ${symbols.length}/${allSymbols.length}`;
+          }
+          const header = `## Outline: ${relPath} (${lines.length} lines${filterNote})`;
           if (symbols.length === 0) {
             return {
               kind: "static",
-              fullText: `${header}\n(no top-level symbols detected)`,
+              fullText: outlineFilterFn
+                ? `${header}\n(no symbols matched filter ${JSON.stringify(input.filter)})`
+                : `${header}\n(no top-level symbols detected)`,
             };
           }
           const formatted = symbols.map(formatSymbolLine);
@@ -3682,6 +3852,101 @@ export async function runReadSlices(
     sectionEntries.push(...sliceResults);
   }
 
+  // Process direct symbol-body requests concurrently
+  if (symbolReqs.length > 0) {
+    const symbolResults = await Promise.all(
+      symbolReqs.map(async (req): Promise<RenderedSection> => {
+        const absPath = resolvePath(req.path, baseCwd);
+        const relPath =
+          toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
+        try {
+          const { lines } = await loadLines(absPath);
+          const totalLines = lines.length;
+          const allSymbols = extractSymbolsFromLines(absPath, lines);
+          const qualifiedNames = buildQualifiedSymbolNames(allSymbols);
+          const blocks: string[] = [];
+
+          for (const rawName of req.names) {
+            const queryNorm = normalizeSymbolQuery(rawName);
+            const queryLower = queryNorm.toLowerCase();
+            // 1. Exact qualified match (normalizing :: to .)
+            let matchedIdx: number[] = [];
+            for (let i = 0; i < allSymbols.length; i++) {
+              if (normalizeSymbolQuery(qualifiedNames[i]!) === queryNorm) {
+                matchedIdx.push(i);
+              }
+            }
+            // 2. Exact unqualified symbol name match
+            if (matchedIdx.length === 0) {
+              for (let i = 0; i < allSymbols.length; i++) {
+                if (normalizeSymbolQuery(allSymbols[i]!.name) === queryNorm) {
+                  matchedIdx.push(i);
+                }
+              }
+            }
+            // 3. Qualified suffix match (e.g. `Cls.run` matching `Outer.Cls.run`)
+            if (matchedIdx.length === 0) {
+              const dotSuffix = `.${queryNorm}`;
+              for (let i = 0; i < allSymbols.length; i++) {
+                if (normalizeSymbolQuery(qualifiedNames[i]!).endsWith(dotSuffix)) {
+                  matchedIdx.push(i);
+                }
+              }
+            }
+            // 4. Case-insensitive exact fallback
+            if (matchedIdx.length === 0) {
+              for (let i = 0; i < allSymbols.length; i++) {
+                if (
+                  normalizeSymbolQuery(qualifiedNames[i]!).toLowerCase() === queryLower ||
+                  normalizeSymbolQuery(allSymbols[i]!.name).toLowerCase() === queryLower
+                ) {
+                  matchedIdx.push(i);
+                }
+              }
+            }
+
+            if (matchedIdx.length === 0) {
+              const available = qualifiedNames.slice(0, 15).join(", ");
+              const more =
+                qualifiedNames.length > 15 ? `, +${qualifiedNames.length - 15} more` : "";
+              blocks.push(
+                `ERROR: symbol '${rawName}' not found in ${relPath}. Available: ${available || "(none)"}${more}`,
+              );
+              continue;
+            }
+
+            for (const idx of matchedIdx) {
+              const sym = allSymbols[idx]!;
+              const start = Math.max(1, sym.startLine);
+              const end = Math.min(totalLines, sym.endLine);
+              const width = String(end).length;
+              const label = qualifiedNames[idx]! !== sym.name ? qualifiedNames[idx]! : sym.name;
+              const snippet: string[] = [
+                `--- [${sym.kind}] ${label} L${start}-L${end} (of ${totalLines}) ---`,
+              ];
+              for (let ln = start; ln <= end; ln++) {
+                const num = String(ln).padStart(width, " ");
+                snippet.push(`${num}: ${lines[ln - 1] ?? ""}`);
+              }
+              blocks.push(snippet.join("\n"));
+            }
+          }
+
+          return {
+            kind: "static",
+            fullText: `## Symbols: ${relPath} (${totalLines} lines)\n${blocks.join("\n")}`,
+          };
+        } catch (err) {
+          return {
+            kind: "static",
+            fullText: `## Symbols: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }),
+    );
+    sectionEntries.push(...symbolResults);
+  }
+
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes =
@@ -3703,7 +3968,7 @@ export async function runReadSlices(
   }
 
   const activeTip =
-    slices.length > 0
+    slices.length > 0 || symbolReqs.length > 0
       ? SLICE_TRUNCATION_TIP
       : outlines.length > 20
         ? OUTLINE_BATCH_TIP
@@ -3844,6 +4109,7 @@ export async function runQuickOutline(
   return runReadSlices({
     cwd: input?.cwd,
     outlines: paths,
+    filter: input?.filter,
     maxChars: input?.maxChars,
   });
 }

@@ -7,7 +7,7 @@ import path6 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
-var DEFAULT_INLINE_MAX_BYTES = 8800;
+var DEFAULT_INLINE_MAX_BYTES = 9600;
 function sliceUtf8Bytes(text, maxBytes) {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return "";
   const limit = Math.trunc(maxBytes);
@@ -270,6 +270,18 @@ function withNonInteractiveGitEnv(baseEnv = process.env, platform = process.plat
 }
 function spawnAndCollect(commandOrBin, args, shell, options) {
   const startMs = Date.now();
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    });
+  }
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
   return new Promise((resolve) => {
@@ -278,6 +290,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -306,8 +319,8 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     }
     let settleFallbackTimer = null;
     let sigkillTimer = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const triggerKill = () => {
+      if (settled || sigkillTimer || settleFallbackTimer) return;
       sigkillTimer = killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -315,18 +328,38 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         finish(null, "SIGKILL");
       }, 1500);
       settleFallbackTimer.unref();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      aborted = true;
+      triggerKill();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
     }, Math.max(100, options.timeoutMs));
     timer.unref();
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
       if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       resolve({
         exitCode,
         signal,
         timedOut,
+        ...aborted ? { aborted: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -1232,7 +1265,15 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 function shortEntryName(name, maxLen = 28) {
   return name.length > maxLen ? `${sliceSafeChars(name, maxLen - 3)}...` : name;
 }
-async function getTwoLevelTree(workspaceDir, topRes, isHomeRoot, deadlineMs) {
+function readSubdirCached(dirPath, cache) {
+  let pending = cache.get(dirPath);
+  if (!pending) {
+    pending = fs.readdir(dirPath, { withFileTypes: true }).catch(() => null);
+    cache.set(dirPath, pending);
+  }
+  return pending;
+}
+async function getTwoLevelTree(workspaceDir, topRes, isHomeRoot, deadlineMs, subdirCache) {
   if (!topRes.ok) {
     return topRes.timedOut ? "Layout (2 levels):\n  ... (scan timed out)" : null;
   }
@@ -1299,19 +1340,17 @@ ${lines.join("\n")}`;
           continue;
         }
         const subRes = await raceWithDeadline(
-          fs.readdir(path3.join(workspaceDir, entry.name), {
-            withFileTypes: true
-          }),
+          readSubdirCached(path3.join(workspaceDir, entry.name), subdirCache),
           deadlineMs
         );
-        if (!subRes.ok) {
+        if (!subRes.ok || subRes.value === null) {
           subResults[idx] = {
             name: `${entry.name}/`,
             isDir: true,
             collapsedCount: null,
             children: [],
             more: 0,
-            timedOut: subRes.timedOut
+            timedOut: !subRes.ok && subRes.timedOut
           };
           continue;
         }
@@ -1487,7 +1526,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
   ]);
   return hints;
 }
-async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadlineMs) {
+async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadlineMs, subdirCache) {
   const rootKnownFiles = topRes.ok ? new Set(topRes.value.filter((e) => !e.isDirectory()).map((e) => e.name)) : void 0;
   const rootRes = await raceWithDeadline(
     detectManifestsInDir(workspaceDir, "", rootKnownFiles),
@@ -1507,8 +1546,15 @@ async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadl
           const idx = nextIdx++;
           if (idx >= subdirs.length || performance.now() >= deadlineMs) break;
           const d = subdirs[idx];
+          const subPath = path3.join(workspaceDir, d.name);
+          const dirRes = await raceWithDeadline(
+            readSubdirCached(subPath, subdirCache),
+            deadlineMs
+          );
+          if (!dirRes.ok) continue;
+          const knownFiles = dirRes.value ? new Set(dirRes.value.filter((e) => !e.isDirectory()).map((e) => e.name)) : void 0;
           const res = await raceWithDeadline(
-            detectManifestsInDir(path3.join(workspaceDir, d.name), `${d.name}/`),
+            detectManifestsInDir(subPath, `${d.name}/`, knownFiles),
             deadlineMs
           );
           if (res.ok) {
@@ -1576,10 +1622,11 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
       scanDeadline
     )
   ]);
+  const subdirCache = /* @__PURE__ */ new Map();
   const [gitSummary, treeSummary, projectSummary] = await Promise.all([
     gitPromise,
-    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, scanDeadline),
-    getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, scanDeadline)
+    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, scanDeadline, subdirCache),
+    getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, scanDeadline, subdirCache)
   ]);
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [header, gitSummary, projectSummary, treeSummary].filter(

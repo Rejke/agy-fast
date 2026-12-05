@@ -729,6 +729,37 @@ function hasOverlappingMatch(
   return next !== -1 && next + target.length <= limitEnd;
 }
 
+function formatAmbiguousMatchPreviews(
+  fileLines: readonly string[],
+  lineStarts: number[],
+  foundOffsets: readonly number[],
+  targetLength: number,
+): string {
+  const maxPreviews = 4;
+  const shown = foundOffsets.slice(0, maxPreviews);
+  const blocks: string[] = [];
+  for (const offset of shown) {
+    const startLine = offsetToLine(lineStarts, offset);
+    const endOffset = targetLength > 0 ? offset + targetLength - 1 : offset;
+    const endLine = offsetToLine(lineStarts, endOffset);
+    const from = Math.max(1, startLine - 1);
+    const to = Math.min(fileLines.length, Math.min(endLine + 1, startLine + 2));
+    const lines: string[] = [];
+    for (let ln = from; ln <= to; ln++) {
+      const raw = fileLines[ln - 1] ?? "";
+      const clipped = raw.length > 96 ? `${sliceSafeChars(raw, 93)}...` : raw;
+      const mark = ln >= startLine && ln <= endLine ? ">" : " ";
+      lines.push(`  ${mark}${ln}: ${clipped}`);
+    }
+    blocks.push(lines.join("\n"));
+  }
+  const extra =
+    foundOffsets.length > maxPreviews
+      ? `\n  ... (+${foundOffsets.length - maxPreviews} more matches)`
+      : "";
+  return `\n  Match previews:\n${blocks.join("\n  ---\n")}${extra}`;
+}
+
 function planHunksForContent(
   normalizedContent: string,
   hunks: EditHunk[],
@@ -1022,8 +1053,14 @@ function planHunksForContent(
           `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). Include more surrounding text to make the match unambiguous. Set replaceAll: true only if non-overlapping matches in scope should all change.`,
         );
       } else {
+        const preview = formatAmbiguousMatchPreviews(
+          getFileLines(),
+          lineStarts,
+          foundOffsets,
+          normTarget.length,
+        );
         errors.push(
-          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`,
+          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.${preview}`,
         );
       }
       continue;
@@ -2148,7 +2185,7 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
   }
 
   const footer =
-    "\n... [diff truncated to fit 8800B budget; line stats above remain complete]";
+    `\n... [diff truncated to fit ${DEFAULT_INLINE_MAX_BYTES}B budget; line stats above remain complete]`;
   const contentBudget = maxBytes - Buffer.byteLength(footer, "utf8");
   if (contentBudget < 80) return "";
 
@@ -2199,7 +2236,7 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
 
   if (kept.length === 0) {
     return truncated
-      ? "... [diff omitted to fit 8800B budget; line stats above remain complete]"
+      ? `... [diff omitted to fit ${DEFAULT_INLINE_MAX_BYTES}B budget; line stats above remain complete]`
       : "";
   }
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
@@ -2424,9 +2461,22 @@ export async function runApplyEdits(
   >();
   const errors: string[] = [];
 
+  // Pre-canonicalize all valid paths concurrently before deterministic merging
+  const preResolved = await Promise.all(
+    normalizedEdits.map(async (entry) => {
+      if (typeof entry.path !== "string" || !entry.path.trim()) {
+        return null;
+      }
+      const absPath = resolvePath(entry.path, baseCwd);
+      const writeTargetPath = await canonicalizeTargetPath(absPath);
+      return { absPath, writeTargetPath };
+    }),
+  );
+
   for (let i = 0; i < normalizedEdits.length; i++) {
     const entry = normalizedEdits[i]!;
-    if (typeof entry.path !== "string" || !entry.path.trim()) {
+    const resolvedEntry = preResolved[i];
+    if (!resolvedEntry) {
       errors.push(`edits[${i}]: 'path' must be a non-empty string`);
       if (entry.hunkAliasErrors) {
         for (const err of entry.hunkAliasErrors) {
@@ -2436,8 +2486,7 @@ export async function runApplyEdits(
       continue;
     }
 
-    const absPath = resolvePath(entry.path, baseCwd);
-    const writeTargetPath = await canonicalizeTargetPath(absPath);
+    const { absPath, writeTargetPath } = resolvedEntry;
     const relPath = toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
@@ -2504,29 +2553,73 @@ export async function runApplyEdits(
     };
   }
 
-  // Phase 1: validate and plan every file in memory
-  const plans: PlannedWrite[] = [];
-  for (const item of mergedByPath.values()) {
-    if (item.create !== undefined) {
-      let exists = false;
-      let originalBuffer: Buffer | null = null;
-      let originalMode: number | null = null;
-      let originalSymlinkTarget: string | null = null;
-      try {
-        const lst = await fs.lstat(item.writeTargetPath);
-        if (lst.isSymbolicLink()) {
-          try {
+  // Phase 1: validate and plan every file in memory concurrently (preserving original order)
+  const mergedItems = [...mergedByPath.values()];
+  const phase1Results = await Promise.all(
+    mergedItems.map(async (item): Promise<{ plan?: PlannedWrite; errors: string[] }> => {
+      if (item.create !== undefined) {
+        let exists = false;
+        let originalBuffer: Buffer | null = null;
+        let originalMode: number | null = null;
+        let originalSymlinkTarget: string | null = null;
+        try {
+          const lst = await fs.lstat(item.writeTargetPath);
+          if (lst.isSymbolicLink()) {
+            try {
+              const st = await fs.stat(item.writeTargetPath);
+              if (st.isDirectory()) {
+                return { errors: [`${item.relPath}: target path is a directory`] };
+              }
+              exists = true;
+              if (!item.overwrite) {
+                return {
+                  errors: [
+                    `${item.relPath}: file already exists (set overwrite: true to replace it)`,
+                  ],
+                };
+              }
+              originalMode = st.mode & 0o7777;
+              const origRes = await readOverwriteOriginal(
+                item.writeTargetPath,
+                st.size,
+                item.relPath,
+              );
+              if (!origRes.ok) {
+                return { errors: [origRes.error] };
+              }
+              originalBuffer = origRes.buffer;
+            } catch (statErr) {
+              if ((statErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+                // Dangling symlink: never clobber without overwrite: true, and preserve target for rollback
+                exists = true;
+                if (!item.overwrite) {
+                  return {
+                    errors: [
+                      `${item.relPath}: dangling symlink already exists (set overwrite: true to replace it)`,
+                    ],
+                  };
+                }
+                originalSymlinkTarget = await fs.readlink(item.writeTargetPath);
+              } else {
+                return {
+                  errors: [
+                    `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`,
+                  ],
+                };
+              }
+            }
+          } else {
             const st = await fs.stat(item.writeTargetPath);
             if (st.isDirectory()) {
-              errors.push(`${item.relPath}: target path is a directory`);
-              continue;
+              return { errors: [`${item.relPath}: target path is a directory`] };
             }
             exists = true;
             if (!item.overwrite) {
-              errors.push(
-                `${item.relPath}: file already exists (set overwrite: true to replace it)`,
-              );
-              continue;
+              return {
+                errors: [
+                  `${item.relPath}: file already exists (set overwrite: true to replace it)`,
+                ],
+              };
             }
             originalMode = st.mode & 0o7777;
             const origRes = await readOverwriteOriginal(
@@ -2535,179 +2628,152 @@ export async function runApplyEdits(
               item.relPath,
             );
             if (!origRes.ok) {
-              errors.push(origRes.error);
-              continue;
+              return { errors: [origRes.error] };
             }
             originalBuffer = origRes.buffer;
-          } catch (statErr) {
-            if ((statErr as NodeJS.ErrnoException)?.code === "ENOENT") {
-              // Dangling symlink: never clobber without overwrite: true, and preserve target for rollback
-              exists = true;
-              if (!item.overwrite) {
-                errors.push(
-                  `${item.relPath}: dangling symlink already exists (set overwrite: true to replace it)`,
-                );
-                continue;
-              }
-              originalSymlinkTarget = await fs.readlink(item.writeTargetPath);
-            } else {
-              errors.push(
-                `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`,
-              );
-              continue;
-            }
           }
-        } else {
-          const st = await fs.stat(item.writeTargetPath);
-          if (st.isDirectory()) {
-            errors.push(`${item.relPath}: target path is a directory`);
-            continue;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            exists = false;
+            originalBuffer = null;
+            originalMode = null;
+          } else {
+            return {
+              errors: [`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`],
+            };
           }
-          exists = true;
-          if (!item.overwrite) {
-            errors.push(
-              `${item.relPath}: file already exists (set overwrite: true to replace it)`,
-            );
-            continue;
-          }
-          originalMode = st.mode & 0o7777;
-          const origRes = await readOverwriteOriginal(
-            item.writeTargetPath,
-            st.size,
-            item.relPath,
-          );
-          if (!origRes.ok) {
-            errors.push(origRes.error);
-            continue;
-          }
-          originalBuffer = origRes.buffer;
         }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-          exists = false;
-          originalBuffer = null;
-          originalMode = null;
-        } else {
-          errors.push(
-            `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          continue;
-        }
+
+        const originalHadBom = originalBuffer ? hasUtf8Bom(originalBuffer) : false;
+        const oldLines = originalBuffer
+          ? countLines((originalHadBom ? originalBuffer.subarray(3) : originalBuffer).toString("utf8"))
+          : 0;
+        const newContent =
+          originalHadBom && !item.create.startsWith("\uFEFF")
+            ? `\uFEFF${item.create}`
+            : item.create;
+        const createBody = item.create.startsWith("\uFEFF") ? item.create.slice(1) : item.create;
+        const newLines = countLines(createBody);
+        const diffText = includeDiff
+          ? buildCompactDiffForCreate(
+              item.relPath,
+              originalBuffer,
+              createBody.replace(/\r\n/g, "\n"),
+              exists,
+            )
+          : undefined;
+        return {
+          plan: {
+            absPath: item.absPath,
+            writeTargetPath: item.writeTargetPath,
+            relPath: item.relPath,
+            existed: exists,
+            originalBuffer,
+            originalMode,
+            originalSymlinkTarget,
+            newContent,
+            hunkCount: 1,
+            lineDelta: newLines - oldLines,
+            created: !exists,
+            isNoOp: false,
+            diffText,
+          },
+          errors: [],
+        };
       }
 
-      const originalHadBom = originalBuffer ? hasUtf8Bom(originalBuffer) : false;
-      const oldLines = originalBuffer
-        ? countLines((originalHadBom ? originalBuffer.subarray(3) : originalBuffer).toString("utf8"))
-        : 0;
-      const newContent =
-        originalHadBom && !item.create.startsWith("\uFEFF")
-          ? `\uFEFF${item.create}`
-          : item.create;
-      const createBody = item.create.startsWith("\uFEFF") ? item.create.slice(1) : item.create;
-      const newLines = countLines(createBody);
-      const diffText = includeDiff
-        ? buildCompactDiffForCreate(
-            item.relPath,
-            originalBuffer,
-            createBody.replace(/\r\n/g, "\n"),
-            exists,
-          )
-        : undefined;
-      plans.push({
-        absPath: item.absPath,
-        writeTargetPath: item.writeTargetPath,
-        relPath: item.relPath,
-        existed: exists,
-        originalBuffer,
-        originalMode,
-        originalSymlinkTarget,
-        newContent,
-        hunkCount: 1,
-        lineDelta: newLines - oldLines,
-        created: !exists,
-        isNoOp: false,
-        diffText,
-      });
-      continue;
-    }
+      // Existing file hunks
+      let fileData;
+      try {
+        fileData = await readTextFile(item.writeTargetPath);
+      } catch (err) {
+        return {
+          errors: [`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`],
+        };
+      }
+      if (!isUtf8(fileData.rawBuffer)) {
+        return {
+          errors: [
+            `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
+          ],
+        };
+      }
 
-    // Existing file hunks
-    let fileData;
-    try {
-      fileData = await readTextFile(item.writeTargetPath);
-    } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      continue;
-    }
-    if (!isUtf8(fileData.rawBuffer)) {
-      errors.push(
-        `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
-      );
-      continue;
-    }
+      const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
+      const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
+      if (planned.errors.length > 0) {
+        return { errors: planned.errors };
+      }
 
-    const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
-    const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
-    if (planned.errors.length > 0) {
-      errors.push(...planned.errors);
-      continue;
+      const normalizedUnchanged = planned.newNormalized === normalizedOriginal;
+      let newContent = "";
+      let isNoOp = normalizedUnchanged;
+      if (!normalizedUnchanged) {
+        const finalContent = fileData.mixedEol
+          ? applySpansPreservingMixedEol(
+              fileData.rawContent,
+              normalizedOriginal.length,
+              planned.spans,
+              fileData.eol,
+            )
+          : fileData.eol === "\r\n"
+            ? planned.newNormalized.replace(/\n/g, "\r\n")
+            : planned.newNormalized;
+        newContent =
+          fileData.hasBom && !finalContent.startsWith("\uFEFF")
+            ? `\uFEFF${finalContent}`
+            : finalContent;
+        isNoOp =
+          Buffer.byteLength(newContent, "utf8") === fileData.rawBuffer.length &&
+          Buffer.from(newContent, "utf8").equals(fileData.rawBuffer);
+      }
+
+      const lineDelta = normalizedUnchanged
+        ? 0
+        : countLines(planned.newNormalized) - countLines(normalizedOriginal);
+      const diffText =
+        includeDiff && !isNoOp
+          ? buildCompactDiffForHunkPlans(
+              item.relPath,
+              normalizedOriginal,
+              planned.spans,
+            )
+          : undefined;
+
+      return {
+        plan: {
+          absPath: item.absPath,
+          writeTargetPath: item.writeTargetPath,
+          relPath: item.relPath,
+          existed: true,
+          originalBuffer: fileData.rawBuffer,
+          originalMode: fileData.mode,
+          newContent,
+          hunkCount: planned.appliedMatches,
+          lineDelta,
+          created: false,
+          isNoOp,
+          ...(planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {}),
+          diffText,
+        },
+        errors: [],
+      };
+    }),
+  );
+
+  const plans: PlannedWrite[] = [];
+  for (const r of phase1Results) {
+    if (r.errors.length > 0) {
+      errors.push(...r.errors);
+    } else if (r.plan) {
+      plans.push(r.plan);
     }
-
-    const normalizedUnchanged = planned.newNormalized === normalizedOriginal;
-    let newContent = "";
-    let isNoOp = normalizedUnchanged;
-    if (!normalizedUnchanged) {
-      const finalContent = fileData.mixedEol
-        ? applySpansPreservingMixedEol(
-            fileData.rawContent,
-            normalizedOriginal.length,
-            planned.spans,
-            fileData.eol,
-          )
-        : fileData.eol === "\r\n"
-          ? planned.newNormalized.replace(/\n/g, "\r\n")
-          : planned.newNormalized;
-      newContent =
-        fileData.hasBom && !finalContent.startsWith("\uFEFF")
-          ? `\uFEFF${finalContent}`
-          : finalContent;
-      isNoOp =
-        Buffer.byteLength(newContent, "utf8") === fileData.rawBuffer.length &&
-        Buffer.from(newContent, "utf8").equals(fileData.rawBuffer);
-    }
-
-    const lineDelta = normalizedUnchanged
-      ? 0
-      : countLines(planned.newNormalized) - countLines(normalizedOriginal);
-    const diffText =
-      includeDiff && !isNoOp
-        ? buildCompactDiffForHunkPlans(
-            item.relPath,
-            normalizedOriginal,
-            planned.spans,
-          )
-        : undefined;
-
-    plans.push({
-      absPath: item.absPath,
-      writeTargetPath: item.writeTargetPath,
-      relPath: item.relPath,
-      existed: true,
-      originalBuffer: fileData.rawBuffer,
-      originalMode: fileData.mode,
-      newContent,
-      hunkCount: planned.appliedMatches,
-      lineDelta,
-      created: false,
-      isNoOp,
-      ...(planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {}),
-      diffText,
-    });
   }
 
-  const bestEffort = Boolean(input.bestEffort);
+  // Default to bestEffort for >=3 distinct files unless the caller explicitly passed bestEffort: false,
+  // avoiding discarding large multi-file batches on a single missed hunk.
+  const bestEffort =
+    input.bestEffort !== undefined ? Boolean(input.bestEffort) : mergedByPath.size >= 3;
 
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort
@@ -2812,7 +2878,7 @@ export async function runApplyEdits(
         : 60) * 1000;
     const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4000);
     const maxVerifyChars = Number.isFinite(rawMaxVerifyChars)
-      ? Math.max(300, Math.min(7_500, Math.trunc(rawMaxVerifyChars)))
+      ? Math.max(300, Math.min(8_200, Math.trunc(rawMaxVerifyChars)))
       : 4000;
 
     const res = await runShellCommandAsync(verifySpec.command, {

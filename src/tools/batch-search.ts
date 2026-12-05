@@ -17,11 +17,15 @@ import {
 import { rankFuzzyPaths } from "../utils/fuzzy-match.js";
 import {
   DEFAULT_IGNORE_DIRS,
+  DEFAULT_IGNORE_FILE_NAMES,
+  DEFAULT_IGNORE_FILE_SUFFIXES,
   globToRegExp,
+  isDefaultIgnoredFile,
   isLikelyBinary,
   resolvePath,
   toPosixPath,
   walkFiles,
+  type WalkDirEntry,
 } from "../utils/fs-utils.js";
 import {
   computeWaterFillBudgets,
@@ -72,6 +76,7 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
+  dirCache: Map<string, Promise<WalkDirEntry[] | null>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -637,22 +642,24 @@ async function runTextOrRegexWithRg(
     : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob =
     query.glob && !query.glob.startsWith("!") ? query.glob : null;
-  for (const dir of [
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "target",
-    "coverage",
-    "__pycache__",
-    ".venv",
-    ".next",
-  ]) {
+  for (const dir of DEFAULT_IGNORE_DIRS) {
     if (
       !rootSegments.includes(dir) &&
       !(positiveGlob && globTargetsDir(positiveGlob, dir))
     ) {
       args.push(`--glob=!**/${dir}/**`);
+    }
+  }
+  const targetsNoiseFile =
+    isFileTarget ||
+    isDefaultIgnoredFile(searchRoot) ||
+    Boolean(positiveGlob && globTargetsNoiseFile(positiveGlob));
+  if (!targetsNoiseFile) {
+    for (const fileName of DEFAULT_IGNORE_FILE_NAMES) {
+      args.push(`--glob=!${fileName}`);
+    }
+    for (const suffix of DEFAULT_IGNORE_FILE_SUFFIXES) {
+      args.push(`--glob=!**/*${suffix}`);
     }
   }
 
@@ -738,8 +745,104 @@ async function runTextOrRegexWithRg(
 
   // Request perFileCap + 1 so hitting the per-file cap still shows as `truncated`.
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
+  const parseRgJsonInto = (
+    stdout: string,
+    byFile: Map<string, Map<number, SearchLine>>,
+    filterByType: boolean,
+  ): void => {
+    for (const rawLine of stdout.split("\n")) {
+      if (!rawLine.trim()) continue;
+      let ev: {
+        type?: string;
+        data?: {
+          path?: { text?: string; bytes?: string };
+          line_number?: number;
+          lines?: { text?: string; bytes?: string };
+          submatches?: Array<{ start?: number; end?: number }>;
+        };
+      };
+      try {
+        ev = JSON.parse(rawLine);
+      } catch {
+        continue;
+      }
+      if (ev.type !== "match" && ev.type !== "context") continue;
+      const rawFile =
+        ev.data?.path?.text ??
+        (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : undefined);
+      const lineNumber = ev.data?.line_number;
+      const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
+      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
+      if (!rawFile || typeof lineNumber !== "number") continue;
+      if (filterByType && !matchesType(rawFile)) continue;
+
+      const relFile = relativeFile(baseCwd, rawFile);
+      let lineMap = byFile.get(relFile);
+      if (!lineMap) {
+        lineMap = new Map<number, SearchLine>();
+        byFile.set(relFile, lineMap);
+      }
+      const isMatch = ev.type === "match";
+      const submatchRanges: Array<{ start: number; end: number }> = [];
+      if (isMatch && Array.isArray(ev.data?.submatches) && ev.data.submatches.length > 0) {
+        let utf8Buf = rawBuf;
+        const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
+        const byteToChar = (byteOffset: number): number => {
+          if (byteOffset <= 0) return 0;
+          if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
+          if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
+          const clamped = Math.min(byteOffset, utf8Buf.length);
+          return utf8Buf.subarray(0, clamped).toString("utf8").length;
+        };
+        for (const sm of ev.data.submatches) {
+          if (typeof sm?.start !== "number") continue;
+          const start = byteToChar(sm.start);
+          const end = typeof sm.end === "number" ? Math.max(start, byteToChar(sm.end)) : start;
+          submatchRanges.push({ start, end });
+        }
+      }
+
+      const lineText = rawText.replace(/\r?\n$/, "");
+      // A multiline match event spans several lines; each one counts as a match.
+      const segments = isMatch && query.multiline ? lineText.split(/\r?\n/) : [lineText];
+      let segStart = 0;
+      for (const [offset, text] of segments.entries()) {
+        const segEnd = segStart + text.length;
+        const line = lineNumber + offset;
+        if (!lineMap.get(line)?.isMatch) {
+          let matchStart: number | undefined;
+          let matchEnd: number | undefined;
+          if (isMatch && submatchRanges.length > 0) {
+            const hit = submatchRanges.find((r) =>
+              r.start === r.end
+                ? r.start >= segStart && r.start <= segEnd
+                : r.start <= segEnd && r.end > segStart,
+            );
+            if (hit) {
+              matchStart = Math.max(0, Math.min(hit.start - segStart, text.length));
+              matchEnd = Math.max(matchStart, Math.min(hit.end - segStart, text.length));
+            }
+          }
+          lineMap.set(line, {
+            lineNumber: line,
+            text,
+            isMatch,
+            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+          });
+        }
+        segStart = segEnd;
+        if (rawText[segStart] === "\r" && rawText[segStart + 1] === "\n") {
+          segStart += 2;
+        } else if (rawText[segStart] === "\n") {
+          segStart += 1;
+        }
+      }
+    }
+  };
+
   let chosen: Array<{ rawFile: string; relFile: string; count: number }>;
   let truncated = false;
+  const byFile = new Map<string, Map<number, SearchLine>>();
 
   if (isFileTarget) {
     // Single-file searches have no multi-file thread ordering nondeterminism;
@@ -752,6 +855,70 @@ async function runTextOrRegexWithRg(
       },
     ];
   } else {
+    // Fast single-pass multithreaded rg --json: avoids spawning rg twice on 99% of queries.
+    // Only fall back to 2-pass (--count -> sorted targeted --json) when stdout hits the
+    // 2 MiB output cap and thread ordering could drop lexicographically earlier files.
+    const singlePass = await runRg([
+      ...args,
+      ...maxCountArgs,
+      "--json",
+      ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
+      "--",
+      query.pattern,
+      rgSearchTarget,
+    ]);
+    if (!cutShort(singlePass)) {
+      parseRgJsonInto(singlePass.stdout, byFile, true);
+      const sortedRelFiles = [...byFile.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const files: FileMatches[] = [];
+      let totalMatches = 0;
+      for (const relFile of sortedRelFiles) {
+        const sorted = [...(byFile.get(relFile)?.values() ?? [])].sort(
+          (a, b) => a.lineNumber - b.lineNumber,
+        );
+        const fileMatchCount = sorted.reduce((acc, l) => acc + (l.isMatch ? 1 : 0), 0);
+        if (fileMatchCount === 0) continue;
+        if (totalMatches >= maxResults) {
+          truncated = true;
+          break;
+        }
+        const fileCap = query.multiline ? maxResults : perFileCap;
+        const budgetForFile = Math.min(fileCap, maxResults - totalMatches);
+        const lines: SearchLine[] = [];
+        let kept = 0;
+        let lastKeptMatchLine = -1;
+        for (const line of sorted) {
+          if (line.isMatch) {
+            if (kept === budgetForFile) {
+              truncated = true;
+              if (
+                lastKeptMatchLine !== -1 &&
+                line.lineNumber <= lastKeptMatchLine + contextLines
+              ) {
+                lines.push({ lineNumber: line.lineNumber, text: line.text, isMatch: false });
+              }
+              continue;
+            }
+            kept += 1;
+            lastKeptMatchLine = line.lineNumber;
+            lines.push(line);
+          } else if (kept < budgetForFile || line.lineNumber <= lastKeptMatchLine + contextLines) {
+            lines.push(line);
+          }
+        }
+        if (kept === 0) continue;
+        files.push({ file: relFile, lines });
+        totalMatches += kept;
+      }
+      return {
+        files,
+        totalMatches,
+        truncated,
+        ...(rgTimedOut ? { budgetExceeded: true } : {}),
+      };
+    }
+
+    // Fallback 2-pass for ultra-broad queries whose JSON exceeded maxOutputBytes:
     // rg reports files in thread order, so the kept files are chosen from per-file
     // counts in path order, and only those files are searched for lines.
     const counts = await runRg([
@@ -824,7 +991,6 @@ async function runTextOrRegexWithRg(
   }
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
 
-  const byFile = new Map<string, Map<number, SearchLine>>();
   for (const chunk of rgChunks) {
     const res = await runRg(
       [
@@ -839,94 +1005,7 @@ async function runTextOrRegexWithRg(
       { allowPartialError: !isFileTarget },
     );
     if (cutShort(res)) truncated = true;
-
-    for (const rawLine of res.stdout.split("\n")) {
-      if (!rawLine.trim()) continue;
-      let ev: {
-        type?: string;
-        data?: {
-          path?: { text?: string; bytes?: string };
-          line_number?: number;
-          lines?: { text?: string; bytes?: string };
-          submatches?: Array<{ start?: number; end?: number }>;
-        };
-      };
-      try {
-        ev = JSON.parse(rawLine);
-      } catch {
-        continue;
-      }
-      if (ev.type !== "match" && ev.type !== "context") continue;
-      const rawFile =
-        ev.data?.path?.text ??
-        (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : undefined);
-      const lineNumber = ev.data?.line_number;
-      const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
-      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
-      if (!rawFile || typeof lineNumber !== "number") continue;
-
-      const relFile = relativeFile(baseCwd, rawFile);
-      let lineMap = byFile.get(relFile);
-      if (!lineMap) {
-        lineMap = new Map<number, SearchLine>();
-        byFile.set(relFile, lineMap);
-      }
-      const isMatch = ev.type === "match";
-      const submatchRanges: Array<{ start: number; end: number }> = [];
-      if (isMatch && Array.isArray(ev.data?.submatches) && ev.data.submatches.length > 0) {
-        let utf8Buf = rawBuf;
-        const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
-        const byteToChar = (byteOffset: number): number => {
-          if (byteOffset <= 0) return 0;
-          if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
-          if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
-          const clamped = Math.min(byteOffset, utf8Buf.length);
-          return utf8Buf.subarray(0, clamped).toString("utf8").length;
-        };
-        for (const sm of ev.data.submatches) {
-          if (typeof sm?.start !== "number") continue;
-          const start = byteToChar(sm.start);
-          const end = typeof sm.end === "number" ? Math.max(start, byteToChar(sm.end)) : start;
-          submatchRanges.push({ start, end });
-        }
-      }
-
-      const lineText = rawText.replace(/\r?\n$/, "");
-      // A multiline match event spans several lines; each one counts as a match.
-      const segments = isMatch && query.multiline ? lineText.split(/\r?\n/) : [lineText];
-      let segStart = 0;
-      for (const [offset, text] of segments.entries()) {
-        const segEnd = segStart + text.length;
-        const line = lineNumber + offset;
-        if (!lineMap.get(line)?.isMatch) {
-          let matchStart: number | undefined;
-          let matchEnd: number | undefined;
-          if (isMatch && submatchRanges.length > 0) {
-            const hit = submatchRanges.find((r) =>
-              r.start === r.end
-                ? r.start >= segStart && r.start <= segEnd
-                : r.start <= segEnd && r.end > segStart,
-            );
-            if (hit) {
-              matchStart = Math.max(0, Math.min(hit.start - segStart, text.length));
-              matchEnd = Math.max(matchStart, Math.min(hit.end - segStart, text.length));
-            }
-          }
-          lineMap.set(line, {
-            lineNumber: line,
-            text,
-            isMatch,
-            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
-          });
-        }
-        segStart = segEnd;
-        if (rawText[segStart] === "\r" && rawText[segStart + 1] === "\n") {
-          segStart += 2;
-        } else if (rawText[segStart] === "\n") {
-          segStart += 1;
-        }
-      }
-    }
+    parseRgJsonInto(res.stdout, byFile, false);
   }
 
   // Keep matches in path and line order up to maxResults. Without multiline, a
@@ -1079,8 +1158,10 @@ async function runTextOrRegexWithNode(
   const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
   const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
+  const allowNoiseFiles = Boolean(rawGlob && !globNegated && globTargetsNoiseFile(rawGlob));
   const globMatchesFile = (relPosix: string): boolean => {
     if (!matchesType(relPosix)) return false;
+    if (!allowNoiseFiles && isDefaultIgnoredFile(relPosix)) return false;
     if (!globRegex) return true;
     let matched = globRegex.test(relPosix);
     // Also match basename when pattern has no slash (like '*.ts' or '!*.ts')
@@ -1098,7 +1179,17 @@ async function runTextOrRegexWithNode(
   if (stat.isFile()) {
     const relPosix =
       toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix)
+    const fileTypeAndGlobOk =
+      matchesType(relPosix) &&
+      (!globRegex ||
+        (() => {
+          let m = globRegex.test(relPosix);
+          if (!m && !rawGlob!.includes("/")) {
+            m = globRegex.test(path.basename(searchRoot));
+          }
+          return globNegated ? !m : m;
+        })());
+    targetFiles = fileTypeAndGlobOk
       ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }]
       : [];
   } else {
@@ -1126,6 +1217,7 @@ async function runTextOrRegexWithNode(
       fileFilter: globMatchesFile,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -1484,6 +1576,7 @@ async function runGlobQuery(
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache,
     fileFilter: (relPosix) => {
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
@@ -1513,6 +1606,7 @@ async function runGlobQuery(
       includeHidden,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
       fileFilter: (relPosix) => {
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
@@ -1563,6 +1657,7 @@ async function runFuzzyQuery(
         fileFilter: matchesType,
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
+        dirCache: budget.dirCache,
       });
   const candidates = walked.files
     .filter(matchesType)
@@ -2550,7 +2645,7 @@ export async function runBatchSearch(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
+  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9_400);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const needsTextSearch = queries.some(
     (q) => q.type === "text" || q.type === "regex",
@@ -2580,6 +2675,7 @@ export async function runBatchSearch(
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    dirCache: new Map<string, Promise<WalkDirEntry[] | null>>(),
   };
 
   const executed = await Promise.all(
@@ -2741,6 +2837,25 @@ function globTargetsDir(glob: string, dir: string): boolean {
     .replace(/(^|[,{])(?:\.\/)+/g, "$1");
   const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:^|[/,{])${escaped}(?:$|[/},])`).test(normalized);
+}
+
+function globTargetsNoiseFile(glob: string): boolean {
+  const lower = glob.toLowerCase();
+  if (
+    lower.includes(".lock") ||
+    lower.includes("lock.") ||
+    lower.includes("shrinkwrap") ||
+    lower.includes(".min.") ||
+    lower.includes(".bundle.") ||
+    lower.includes(".chunk.") ||
+    lower.includes(".map")
+  ) {
+    return true;
+  }
+  for (const name of DEFAULT_IGNORE_FILE_NAMES) {
+    if (lower.includes(name.toLowerCase())) return true;
+  }
+  return false;
 }
 
 function clampInt(val: unknown, min: number, max: number, fallback = min): number {

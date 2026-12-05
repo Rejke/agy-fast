@@ -876,8 +876,8 @@ describe("MCP Stdio Server end-to-end", () => {
     for (const item of parsed) {
       const text = item.result.content[0]?.text ?? "";
       assert.ok(
-        Buffer.byteLength(text, "utf8") <= 8_800,
-        `Expected per-call inline cap <= 8800B, got ${Buffer.byteLength(text, "utf8")}`,
+        Buffer.byteLength(text, "utf8") <= 9_600,
+        `Expected per-call inline cap <= 9600B, got ${Buffer.byteLength(text, "utf8")}`,
       );
       assert.match(text, /use parallel read_file/);
     }

@@ -209,6 +209,18 @@ function withNonInteractiveGitEnv(baseEnv = process.env, platform = process.plat
 }
 function spawnAndCollect(commandOrBin, args, shell, options) {
   const startMs = Date.now();
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    });
+  }
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
   return new Promise((resolve) => {
@@ -217,6 +229,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -245,8 +258,8 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     }
     let settleFallbackTimer = null;
     let sigkillTimer = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const triggerKill = () => {
+      if (settled || sigkillTimer || settleFallbackTimer) return;
       sigkillTimer = killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
@@ -254,18 +267,38 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         finish(null, "SIGKILL");
       }, 1500);
       settleFallbackTimer.unref();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      aborted = true;
+      triggerKill();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
     }, Math.max(100, options.timeoutMs));
     timer.unref();
     const finish = (exitCode, signal, error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
       if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       resolve({
         exitCode,
         signal,
         timedOut,
+        ...aborted ? { aborted: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),

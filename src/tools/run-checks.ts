@@ -42,12 +42,14 @@ export interface RunChecksInput {
   concurrency?: number;
   timeoutSec?: number;
   outputMode?: "compact" | "full";
+  failFast?: boolean;
   maxChars?: number;
 }
 
 interface NormalizedCommand {
   index: number;
   name: string;
+  hasCustomName: boolean;
   command: string;
   cwd: string;
   timeoutMs: number;
@@ -55,9 +57,46 @@ interface NormalizedCommand {
 
 interface CheckRunOutcome {
   spec: NormalizedCommand;
-  /** null when the call budget ran out before the command could start. */
+  /** null when the call budget ran out or failFast skipped the command before it could start. */
   result: ExecResult | null;
   passed: boolean;
+  skippedByFailFast?: boolean;
+}
+
+const CHECK_SPEC_ALLOWED_KEYS = new Set(["name", "command", "cwd", "timeoutSec"]);
+
+function tryParseStringifiedCommandSpec(raw: string): CheckCommandSpec | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!isPlainObject(parsed)) return null;
+    if (typeof parsed.command !== "string" || !parsed.command.trim()) return null;
+    for (const key of Object.keys(parsed)) {
+      if (!CHECK_SPEC_ALLOWED_KEYS.has(key)) return null;
+    }
+    return parsed as unknown as CheckCommandSpec;
+  } catch {
+    return null;
+  }
+}
+
+function formatEchoCommand(cmd: string, hasCustomName: boolean): string {
+  const nlIdx = cmd.indexOf("\n");
+  if (nlIdx !== -1) {
+    const lines = cmd.split("\n");
+    const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() ?? "";
+    const cap = hasCustomName ? 72 : 100;
+    const head =
+      firstNonEmpty.length > cap
+        ? `${sliceSafeChars(firstNonEmpty, cap - 3)}...`
+        : firstNonEmpty;
+    return `${head} ... (${lines.length} lines)`;
+  }
+  if (hasCustomName && cmd.length > 100) {
+    return `${sliceSafeChars(cmd, 97)}...`;
+  }
+  return cmd;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -282,14 +321,17 @@ export async function runChecks(
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
+  const failFast = input.failFast === true;
+  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9_400);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 
   const normalized: NormalizedCommand[] = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     const spec: CheckCommandSpec =
-      typeof raw === "string" ? { command: raw } : (raw as unknown as CheckCommandSpec);
+      typeof raw === "string"
+        ? (tryParseStringifiedCommandSpec(raw) ?? { command: raw })
+        : (raw as unknown as CheckCommandSpec);
     if (!spec || typeof spec.command !== "string" || !spec.command.trim()) {
       return {
         text: withValidationExample(
@@ -329,9 +371,11 @@ export async function runChecks(
       MCP_CALL_BUDGET_SEC,
       defaultTimeoutSec,
     );
+    const customName = typeof spec.name === "string" ? spec.name.trim() : "";
     normalized.push({
       index: i,
-      name: spec.name?.trim() || `check-${i + 1}`,
+      name: customName || `check-${i + 1}`,
+      hasCustomName: customName.length > 0,
       command: spec.command.trim(),
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1000,
@@ -344,29 +388,42 @@ export async function runChecks(
       : MCP_CALL_BUDGET_SEC * 1000;
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
+  const abortController = failFast ? new AbortController() : null;
   const outcomes = await mapWithConcurrency<NormalizedCommand, CheckRunOutcome>(
     normalized,
     concurrency,
     async (spec) => {
+      if (abortController?.signal.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const remainingMs = deadline - performance.now();
       // exec-utils clamps timeouts to >=100ms plus kill grace; avoid starting doomed commands
       if (remainingMs < 100) return { spec, result: null, passed: false };
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        signal: abortController?.signal,
       });
+      if (result.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
+      if (!passed && abortController && !abortController.signal.aborted) {
+        abortController.abort();
+      }
       return { spec, result, passed };
     },
   );
   const wallMs = Math.round(performance.now() - wallStart);
 
   const passedCount = outcomes.filter((o) => o.passed).length;
-  const notRunCount = outcomes.filter((o) => !o.result).length;
-  const failedCount = outcomes.length - passedCount - notRunCount;
+  const skippedCount = outcomes.filter((o) => o.skippedByFailFast).length;
+  const notRunCount = outcomes.filter((o) => !o.result && !o.skippedByFailFast).length;
+  const failedCount = outcomes.length - passedCount - notRunCount - skippedCount;
 
   const counts = [`${passedCount}/${outcomes.length} passed`];
   if (failedCount > 0) counts.push(`${failedCount} failed`);
+  if (skippedCount > 0) counts.push(`${skippedCount} skipped (failFast)`);
   if (notRunCount > 0) {
     counts.push(
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1000)}s used up; run them in another call)`,
@@ -384,15 +441,25 @@ export async function runChecks(
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
   };
 
-  const formatNotRunBlock = (spec: NormalizedCommand, availChars: number): string => {
-    const baseHeader = `## [NOT RUN] ${spec.name}`;
+  const formatNotRunBlock = (
+    spec: NormalizedCommand,
+    availChars: number,
+    skippedByFailFast = false,
+  ): string => {
+    const baseHeader = skippedByFailFast
+      ? `## [SKIPPED] ${spec.name} (failFast)`
+      : `## [NOT RUN] ${spec.name}`;
+    const totalPending = Math.max(1, notRunCount + skippedCount);
     const notRunBudgetTotal =
       failedCount > 0
         ? Math.min(availChars, Math.floor(availChars * 0.35))
         : availChars;
-    const perNotRunShare = Math.floor(
-      notRunBudgetTotal / Math.max(1, notRunCount),
-    );
+    const perNotRunShare = Math.floor(notRunBudgetTotal / totalPending);
+    if (skippedByFailFast) {
+      return baseHeader.length <= perNotRunShare || perNotRunShare < 16
+        ? baseHeader
+        : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
+    }
     const cmdRoom = perNotRunShare - baseHeader.length - 3; // "\n$ "
     if (cmdRoom < 16) {
       return baseHeader.length <= perNotRunShare || perNotRunShare < 16
@@ -407,31 +474,33 @@ export async function runChecks(
   const formatCmdHeaderPrefix = (
     headerLine: string,
     cmd: string,
+    hasCustomName: boolean,
     blockCharShare: number,
     blockByteShare: number,
   ): string => {
-    const fullPrefix = `${headerLine}\n$ ${cmd}\n`;
+    const compactCmd = formatEchoCommand(cmd, hasCustomName);
+    const fullPrefix = `${headerLine}\n$ ${compactCmd}\n`;
     const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
     const fullPrefixBytes = Buffer.byteLength(fullPrefix, "utf8");
     const maxPrefixChars = Math.max(
       headerLine.length + 24,
-      Math.floor(blockCharShare * 0.35),
+      Math.floor(blockCharShare * 0.22),
     );
     const maxPrefixBytes = Math.max(
       headerLineBytes + 24,
-      Math.floor(blockByteShare * 0.35),
+      Math.floor(blockByteShare * 0.22),
     );
     if (fullPrefix.length <= maxPrefixChars && fullPrefixBytes <= maxPrefixBytes) {
       return fullPrefix;
     }
     const remChars = blockCharShare - headerLine.length - 1;
     const remBytes = blockByteShare - headerLineBytes - 1;
-    if (remChars < 48 || remBytes < 48) {
+    if (remChars < 48 || remBytes < 48 || (hasCustomName && remChars < 220)) {
       return `${headerLine}\n`;
     }
     const maxCmdChars = Math.max(20, maxPrefixChars - headerLine.length - 4);
     const maxCmdBytes = Math.max(20, maxPrefixBytes - headerLineBytes - 4);
-    const displayCmd = capCmdDisplay(cmd, maxCmdChars, maxCmdBytes);
+    const displayCmd = capCmdDisplay(compactCmd, maxCmdChars, maxCmdBytes);
     return `${headerLine}\n$ ${displayCmd}\n`;
   };
 
@@ -442,9 +511,9 @@ export async function runChecks(
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
     outputMode === "full"
-      ? outcomes.map(({ spec, result, passed }) => {
+      ? outcomes.map(({ spec, result, passed, skippedByFailFast }) => {
           if (!result) {
-            return { notRun: true as const, spec };
+            return { notRun: true as const, spec, skippedByFailFast: Boolean(skippedByFailFast) };
           }
           const badge = result.error
             ? "ERROR"
@@ -454,7 +523,8 @@ export async function runChecks(
                 ? "PASS"
                 : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
           const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
-          const fullPrefix = `${headerLine}\n$ ${spec.command}\n`;
+          const echoCmd = formatEchoCommand(spec.command, spec.hasCustomName);
+          const fullPrefix = `${headerLine}\n$ ${echoCmd}\n`;
           const combined = [
             normalizeTerminalOutput(result.stdout),
             normalizeTerminalOutput(result.stderr),
@@ -534,7 +604,7 @@ export async function runChecks(
           ? "TIMEOUT"
           : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
-      const header = `${badgeLine}\n$ ${spec.command}\n`;
+      const header = `${badgeLine}\n$ ${formatEchoCommand(spec.command, spec.hasCustomName)}\n`;
 
       // Prepare & fold ONCE per failing command to measure true folded size
       const prepared = prepareCompactCommandOutput({
@@ -586,7 +656,7 @@ export async function runChecks(
       // to rich commands) combined with single-pass Head-Tail folding + header capping.
       const rawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
-          const block = formatNotRunBlock(entry.spec, availChars);
+          const block = formatNotRunBlock(entry.spec, availChars, entry.skippedByFailFast);
           return {
             notRun: true as const,
             block,
@@ -603,6 +673,7 @@ export async function runChecks(
         totalRawFullChars > availChars || totalRawFullBytes > availBytes;
       const canReserveFullTip =
         willTruncateFull &&
+        failedCount > 0 &&
         hasPassingOutputInFullMode &&
         bodyBudget >= 400 + fullModeTip.length &&
         bodyByteBudget >= 400 + fullModeTipBytes;
@@ -630,6 +701,7 @@ export async function runChecks(
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.spec.command,
+          entry.spec.hasCustomName,
           charShare,
           byteShare,
         );
@@ -660,9 +732,9 @@ export async function runChecks(
       let passBytes = 0;
 
       for (let i = 0; i < outcomes.length; i++) {
-        const { spec, result } = outcomes[i]!;
+        const { spec, result, skippedByFailFast } = outcomes[i]!;
         if (!result) {
-          const block = formatNotRunBlock(spec, availChars);
+          const block = formatNotRunBlock(spec, availChars, Boolean(skippedByFailFast));
           blocks[i] = block;
           notRunChars += block.length;
           notRunBytes += Buffer.byteLength(block, "utf8");
@@ -766,6 +838,7 @@ export async function runChecks(
           const effectiveHeader = formatCmdHeaderPrefix(
             entry.badgeLine,
             entry.spec.command,
+            entry.spec.hasCustomName,
             blockCharBudget,
             blockByteBudget,
           );
@@ -851,6 +924,7 @@ export async function runChecks(
     const appendFullTip =
       outputMode === "full" &&
       fullModeTruncated &&
+      failedCount > 0 &&
       hasPassingOutputInFullMode &&
       bodyBudget >= 400 + fullModeTip.length &&
       bodyByteBudget >= 400 + fullModeTipBytes;
@@ -929,9 +1003,13 @@ function buildRunChecksSpillContent(
   outcomes: CheckRunOutcome[],
 ): string {
   const sections: string[] = [summaryHeader];
-  for (const { spec, result, passed } of outcomes) {
+  for (const { spec, result, passed, skippedByFailFast } of outcomes) {
     if (!result) {
-      sections.push(`## [NOT RUN] ${spec.name}\n$ ${spec.command}`);
+      sections.push(
+        skippedByFailFast
+          ? `## [SKIPPED] ${spec.name} (failFast)\n$ ${spec.command}`
+          : `## [NOT RUN] ${spec.name}\n$ ${spec.command}`,
+      );
       continue;
     }
     const badge = result.error

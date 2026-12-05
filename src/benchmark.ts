@@ -92,24 +92,42 @@ async function discoverLocalBrainDirs(
     }
   };
 
-  // Also discover ACP / T3 Code Antigravity provider brains under ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain
-  const t3ProvidersDir = path.join(
-    home,
-    ".t3",
-    "userdata",
-    "providers",
-    "antigravity",
-  );
+  // Also discover ACP / Rejke Code / T3 Code Antigravity provider brains
+  let realUserHome = "";
   try {
-    const entries = await fs.readdir(t3ProvidersDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      await addIfExistingDir(
-        path.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain"),
-      );
-    }
+    realUserHome = os.userInfo().homedir;
   } catch {
-    // ~/.t3 not present
+    realUserHome = "";
+  }
+  const isDefaultHostHome =
+    Boolean(realUserHome) &&
+    path.resolve(home) === path.resolve(realUserHome) &&
+    !env.GEMINI_HOME?.trim() &&
+    !env.ANTIGRAVITY_APP_DATA_DIR?.trim();
+  const providerRoots = [
+    path.join(home, ".t3", "userdata", "providers", "antigravity"),
+    ...(env.T3_HOME?.trim()
+      ? [path.join(env.T3_HOME.trim(), "userdata", "providers", "antigravity")]
+      : []),
+    ...(env.REJKE_CODE_HOME?.trim()
+      ? [path.join(env.REJKE_CODE_HOME.trim(), "userdata", "providers", "antigravity")]
+      : []),
+    ...(isDefaultHostHome
+      ? ["/srv/apps/rejke-code/t3home/userdata/providers/antigravity"]
+      : []),
+  ];
+  for (const providersDir of providerRoots) {
+    try {
+      const entries = await fs.readdir(providersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        await addIfExistingDir(
+          path.join(providersDir, entry.name, "antigravity-acp", "brain"),
+        );
+      }
+    } catch {
+      // Provider root not present
+    }
   }
 
   // Also discover brains under an explicit isolated GEMINI_HOME or ANTIGRAVITY_APP_DATA_DIR

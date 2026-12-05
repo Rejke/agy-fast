@@ -370,8 +370,8 @@ describe("apply_edits", () => {
       /^Applied edits to 1 file\(s\): \[VERIFY FAIL \(exit 1\) — fix before proceeding\]$/,
     );
     assert.ok(
-      Buffer.byteLength(bigFailRes.text, "utf8") <= 8800,
-      `Expected <= 8800 bytes, got ${Buffer.byteLength(bigFailRes.text, "utf8")}`,
+      Buffer.byteLength(bigFailRes.text, "utf8") <= 9600,
+      `Expected <= 9600 bytes, got ${Buffer.byteLength(bigFailRes.text, "utf8")}`,
     );
     assert.match(bigFailRes.text, /Verify \[FAIL \(exit 1\)/);
     assert.equal(await fs.readFile(f, "utf8"), "const x = 4;\n");
@@ -956,7 +956,7 @@ describe("apply_edits", () => {
         assert.match(res.text, /write failed/);
         assert.match(res.text, /first\.txt: restore failed/);
         assert.doesNotMatch(res.text, /changes rolled back/);
-        assert.ok(Buffer.byteLength(res.text, "utf8") <= 8800);
+        assert.ok(Buffer.byteLength(res.text, "utf8") <= 9600);
       } finally {
         fs.writeFile = origWriteFile;
       }
@@ -1391,8 +1391,8 @@ describe("apply_edits", () => {
 
     assert.equal(res.isError, true);
     assert.ok(
-      Buffer.byteLength(res.text, "utf8") <= 8_800,
-      `Expected <= 8800 bytes, got ${Buffer.byteLength(res.text, "utf8")}`,
+      Buffer.byteLength(res.text, "utf8") <= 9_600,
+      `Expected <= 9600 bytes, got ${Buffer.byteLength(res.text, "utf8")}`,
     );
     assert.match(res.text, /Partial edit applied \(48\/49 file\(s\) written; 1 file\(s\) failed/);
     assert.match(res.text, /Failed \(retry all intended edits for these failed files; skip applied files\):/);
@@ -1481,7 +1481,7 @@ describe("apply_edits", () => {
     }
     const multiAbort = await runApplyEdits({ cwd: subDir, edits: multiFailEdits });
     assert.equal(multiAbort.isError, true);
-    assert.ok(Buffer.byteLength(multiAbort.text, "utf8") <= 8_800);
+    assert.ok(Buffer.byteLength(multiAbort.text, "utf8") <= 9_600);
     for (let i = 1; i <= 6; i++) {
       assert.match(multiAbort.text, new RegExp(`- fail_${i}\\.ts hunk #1:`));
     }
@@ -1500,18 +1500,18 @@ describe("apply_edits", () => {
     }
     const verifyScript = [
       "console.error('error TS2322: 首条核心类型错误根因诊断');",
-      "for (let i = 0; i < 60; i++) console.error('  at middleFrame_' + i + ' (中文路径模块文件_' + i + '.ts:' + i + ':5)');",
+      "for (let i = 0; i < 85; i++) console.error('  at middleFrame_' + i + ' (中文路径模块文件_' + i + '.ts:' + i + ':5)');",
       "console.error('FINAL_SUMMARY_TAIL_MARKER: Found 1 error in 1 file.');",
       "process.exitCode = 1;",
     ].join(" ");
     const verifyFailRes = await runApplyEdits({
       cwd: subDir,
-      maxVerifyChars: 6500,
+      maxVerifyChars: 7500,
       verify: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(verifyScript)}`,
       edits: manyEdits,
     });
     assert.equal(verifyFailRes.isError, false);
-    assert.ok(Buffer.byteLength(verifyFailRes.text, "utf8") <= 8_800);
+    assert.ok(Buffer.byteLength(verifyFailRes.text, "utf8") <= 9_600);
     assert.match(verifyFailRes.text, /more applied file\(s\) omitted; total 40 written/);
     assert.match(verifyFailRes.text, /Verify \[FAIL/);
     assert.match(verifyFailRes.text, /error TS2322: 首条核心类型错误根因诊断/);
@@ -2335,8 +2335,8 @@ describe("apply_edits", () => {
     });
     assert.equal(massiveValidation.isError, true);
     assert.ok(
-      Buffer.byteLength(massiveValidation.text, "utf8") <= 8800,
-      `Expected <= 8800 B, got ${Buffer.byteLength(massiveValidation.text, "utf8")}`,
+      Buffer.byteLength(massiveValidation.text, "utf8") <= 9600,
+      `Expected <= 9600 B, got ${Buffer.byteLength(massiveValidation.text, "utf8")}`,
     );
     assert.match(massiveValidation.text, /\nExample: \{"edits":/);
 
@@ -2418,7 +2418,7 @@ describe("apply_edits", () => {
       assert.equal(passVerifyDiff.isError, false);
       assert.match(passVerifyDiff.text, /Verify \[PASS in \d+ms\]/);
       assert.match(passVerifyDiff.text, /@@ -2,5 \+2,5 @@/);
-      assert.ok(Buffer.byteLength(passVerifyDiff.text, "utf8") <= 8800);
+      assert.ok(Buffer.byteLength(passVerifyDiff.text, "utf8") <= 9600);
 
       // 4. diff=true with FAILING verify prioritizes verify diagnostics + summary and degrades diff to line stats
       const failVerifyDiff = await runApplyEdits({
@@ -2459,10 +2459,10 @@ describe("apply_edits", () => {
         ],
       });
       assert.equal(bulkDiffRes.isError, false);
-      assert.ok(Buffer.byteLength(bulkDiffRes.text, "utf8") <= 8800);
+      assert.ok(Buffer.byteLength(bulkDiffRes.text, "utf8") <= 9600);
       assert.match(bulkDiffRes.text, /- big\.ts: updated \(25 matches\), lines \+0/);
       assert.match(bulkDiffRes.text, /- created\.ts: created, lines \+1/);
-      assert.match(bulkDiffRes.text, /diff truncated to fit 8800B budget/);
+      assert.match(bulkDiffRes.text, /diff truncated to fit 9600B budget/);
 
       // 6. Empty-replacement newline deletions joining two lines emit accurate diff & cumulative delta
       const joinFile = path.join(diffDir, "join.txt");
@@ -2537,8 +2537,8 @@ describe("apply_edits", () => {
         /@@ -8,3 \+6,3 @@\n hhh\n iii\n-jjj\n\+JJJ/,
       );
 
-      // 7. Oversized >8.5 KB single-line diff block does not silently hide smaller subsequent diffs
-      await fs.writeFile(path.join(diffDir, "minified.js"), `const x="${"a".repeat(8700)}";\n`, "utf8");
+      // 7. Oversized >9.5 KB single-line diff block does not silently hide smaller subsequent diffs
+      await fs.writeFile(path.join(diffDir, "minified.js"), `const x="${"a".repeat(9600)}";\n`, "utf8");
       const mixedOversize = await runApplyEdits({
         cwd: diffDir,
         dryRun: true,
@@ -2546,7 +2546,7 @@ describe("apply_edits", () => {
         edits: [
           {
             path: "minified.js",
-            hunks: [{ target: `"${"a".repeat(8700)}"`, replacement: `"${"b".repeat(8700)}"` }],
+            hunks: [{ target: `"${"a".repeat(9600)}"`, replacement: `"${"b".repeat(9600)}"` }],
           },
           {
             path: "small.ts",
@@ -2556,7 +2556,7 @@ describe("apply_edits", () => {
       });
       assert.equal(mixedOversize.isError, false, mixedOversize.text);
       assert.match(mixedOversize.text, /\+\+\+ b\/small\.ts/);
-      assert.match(mixedOversize.text, /diff truncated to fit 8800B budget/);
+      assert.match(mixedOversize.text, /diff truncated to fit 9600B budget/);
 
       // 7b. Truncation keeps deleted `--...` / added `++...` source lines (not misclassified as ---/+++ headers)
       const sqlPrefixContent =
@@ -2581,10 +2581,10 @@ describe("apply_edits", () => {
         ],
       });
       assert.equal(sqlTrunc.isError, false, sqlTrunc.text);
-      assert.ok(Buffer.byteLength(sqlTrunc.text, "utf8") <= 8800);
+      assert.ok(Buffer.byteLength(sqlTrunc.text, "utf8") <= 9600);
 
       // Single truncated block where only `--- keep` / `+++keep` fit inside budget
-      const bigBody = "x".repeat(8700);
+      const bigBody = "x".repeat(9600);
       await fs.writeFile(
         path.join(diffDir, "tiny-head.sql"),
         `-- keep\npad1\npad2\npad3\npad4\npad5\npad6\nconst big = "${bigBody}";\n`,
@@ -2599,16 +2599,16 @@ describe("apply_edits", () => {
             path: "tiny-head.sql",
             hunks: [
               { target: "-- keep", replacement: "++keep" },
-              { target: `"${bigBody}"`, replacement: `"${"y".repeat(8700)}"` },
+              { target: `"${bigBody}"`, replacement: `"${"y".repeat(9600)}"` },
             ],
           },
         ],
       });
       assert.equal(tinyHeadTrunc.isError, false, tinyHeadTrunc.text);
       assert.match(tinyHeadTrunc.text, /\n--- keep\n\+\+\+keep\n/);
-      assert.match(tinyHeadTrunc.text, /diff truncated to fit 8800B budget/);
+      assert.match(tinyHeadTrunc.text, /diff truncated to fit 9600B budget/);
 
-      // Block where ONLY `--- keep` fits before an >8.7 KB line overflows (must not be misclassified as a header)
+      // Block where ONLY `--- keep` fits before an >9.5 KB line overflows (must not be misclassified as a header)
       await fs.writeFile(
         path.join(diffDir, "only-dash-fits.sql"),
         `-- keep\nconst big = "${bigBody}";\n`,
@@ -2623,14 +2623,14 @@ describe("apply_edits", () => {
             path: "only-dash-fits.sql",
             hunks: [
               { target: "-- keep", replacement: "++keep" },
-              { target: `"${bigBody}"`, replacement: `"${"y".repeat(8700)}"` },
+              { target: `"${bigBody}"`, replacement: `"${"y".repeat(9600)}"` },
             ],
           },
         ],
       });
       assert.equal(onlyDashTrunc.isError, false, onlyDashTrunc.text);
       assert.match(onlyDashTrunc.text, /\n--- a\/only-dash-fits\.sql\n\+\+\+ b\/only-dash-fits\.sql\n@@ -1,2 \+1,2 @@\n--- keep\n/);
-      assert.match(onlyDashTrunc.text, /diff truncated to fit 8800B budget/);
+      assert.match(onlyDashTrunc.text, /diff truncated to fit 9600B budget/);
 
       // 8. create+overwrite with trailing-newline-only change emits trailing-newline diff
       await fs.writeFile(path.join(diffDir, "nl.txt"), "hello\n", "utf8");
@@ -3510,5 +3510,56 @@ describe("apply_edits", () => {
       narrowRes.text,
       /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
     );
+  });
+
+  it("auto-defaults bestEffort=true for >=3 distinct files (respecting explicit bestEffort=false) and emits ambiguous match previews", async () => {
+    const subDir = path.join(tmpDir, "auto-best-effort-and-previews");
+    await fs.mkdir(subDir, { recursive: true });
+    await fs.writeFile(path.join(subDir, "a.ts"), "export const a = 1;\n", "utf8");
+    await fs.writeFile(path.join(subDir, "b.ts"), "export const b = 1;\n", "utf8");
+    await fs.writeFile(
+      path.join(subDir, "c.ts"),
+      [
+        "function alpha() {",
+        "  return compute();",
+        "}",
+        "function beta() {",
+        "  return compute();",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Omitted bestEffort on 3 files auto-applies valid files (a.ts, b.ts) and prints match previews for c.ts
+    const autoRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [
+        { path: "a.ts", hunks: [{ target: "a = 1", replacement: "a = 2" }] },
+        { path: "b.ts", hunks: [{ target: "b = 1", replacement: "b = 2" }] },
+        { path: "c.ts", hunks: [{ target: "return compute();", replacement: "return 42;" }] },
+      ],
+    });
+    assert.equal(autoRes.isError, true);
+    assert.match(autoRes.text, /Partial edit applied \(2\/3 file\(s\) written; 1 file\(s\) failed/);
+    assert.match(autoRes.text, /Match previews:/);
+    assert.match(autoRes.text, /function alpha\(\)/);
+    assert.match(autoRes.text, /function beta\(\)/);
+    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 2;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 2;\n");
+
+    // 2. Explicit bestEffort: false on 3 files remains strictly atomic (0 files modified)
+    const strictRes = await runApplyEdits({
+      cwd: subDir,
+      bestEffort: false,
+      edits: [
+        { path: "a.ts", hunks: [{ target: "a = 2", replacement: "a = 3" }] },
+        { path: "b.ts", hunks: [{ target: "b = 2", replacement: "b = 3" }] },
+        { path: "c.ts", hunks: [{ target: "NONEXISTENT_TOKEN", replacement: "x" }] },
+      ],
+    });
+    assert.equal(strictRes.isError, true);
+    assert.match(strictRes.text, /Atomic edit aborted \(0 files modified\)/);
+    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 2;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 2;\n");
   });
 });

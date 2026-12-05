@@ -29,6 +29,44 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   "vendor",
 ]);
 
+export const DEFAULT_IGNORE_FILE_NAMES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "poetry.lock",
+  "uv.lock",
+  "flake.lock",
+  "npm-shrinkwrap.json",
+  "shrinkwrap.yaml",
+]);
+
+export const DEFAULT_IGNORE_FILE_SUFFIXES = [
+  ".min.js",
+  ".min.mjs",
+  ".min.cjs",
+  ".min.css",
+  ".bundle.js",
+  ".chunk.js",
+  ".js.map",
+  ".css.map",
+  ".mjs.map",
+] as const;
+
+export function isDefaultIgnoredFile(filePath: string): boolean {
+  const base = path.basename(filePath);
+  if (DEFAULT_IGNORE_FILE_NAMES.has(base)) return true;
+  const lower = base.toLowerCase();
+  for (const suffix of DEFAULT_IGNORE_FILE_SUFFIXES) {
+    if (lower.endsWith(suffix)) return true;
+  }
+  return false;
+}
+
 export function expandHome(inputPath: string): string {
   if (inputPath === "~") return os.homedir();
   if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
@@ -292,6 +330,12 @@ function splitBraceAlternatives(inner: string): string[] {
   return parts;
 }
 
+export interface WalkDirEntry {
+  name: string;
+  isDirectory: boolean;
+  isFile: boolean;
+}
+
 export interface WalkOptions {
   maxFiles?: number;
   maxDepth?: number;
@@ -302,6 +346,10 @@ export interface WalkOptions {
   timeoutMs?: number;
   /** Optional cap on visited directories (readdir calls) to prevent runaway walks when few files match. */
   maxDirs?: number;
+  /** Optional bounded per-call directory listing cache shared across concurrent walkFiles calls. */
+  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  /** Maximum entries stored in `dirCache` (default 10,000). */
+  maxDirCacheEntries?: number;
 }
 
 export interface WalkResult {
@@ -320,6 +368,14 @@ export async function walkFiles(
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
+  const dirCache = options.dirCache;
+  const maxDirCacheEntries =
+    options.maxDirCacheEntries !== undefined &&
+    Number.isFinite(options.maxDirCacheEntries) &&
+    options.maxDirCacheEntries > 0
+      ? Math.max(1, Math.trunc(options.maxDirCacheEntries))
+      : 10_000;
+  const normalizedRootDir = path.resolve(rootDir);
   const timeoutMs =
     options.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
@@ -395,22 +451,52 @@ export async function walkFiles(
   timeoutTimer?.unref();
 
   type ReadDirOutcome =
-    | { status: "scanned"; entries: Dirent[] }
+    | { status: "scanned"; entries: WalkDirEntry[] }
     | { status: "error" }
     | { status: "dirs_limit" }
     | { status: "timed_out" }
     | { status: "stopped" };
+
+  const toSortedWalkEntries = (raw: Dirent[]): WalkDirEntry[] => {
+    const mapped: WalkDirEntry[] = raw.map((e) => ({
+      name: e.name,
+      isDirectory: e.isDirectory(),
+      isFile: e.isFile(),
+    }));
+    mapped.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return mapped;
+  };
 
   const readDirBounded = async (dir: string): Promise<ReadDirOutcome> => {
     if (!canStartRead()) return { status: stoppedStatus() };
     if (maxDirs !== null && visitedDirs >= maxDirs) {
       return { status: "dirs_limit" };
     }
+    const cachedPromise = dirCache?.get(dir);
+    if (cachedPromise) {
+      visitedDirs++;
+      if (maxDirs !== null && visitedDirs >= maxDirs) {
+        drainWaiters();
+      }
+      const entries = await cachedPromise;
+      if (!canStartRead()) return { status: stoppedStatus() };
+      return entries === null ? { status: "error" } : { status: "scanned", entries };
+    }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise<void>((resolve) => waitQueue.push(resolve));
       if (!canStartRead()) return { status: stoppedStatus() };
       if (maxDirs !== null && visitedDirs >= maxDirs) {
         return { status: "dirs_limit" };
+      }
+      const afterWaitCached = dirCache?.get(dir);
+      if (afterWaitCached) {
+        visitedDirs++;
+        if (maxDirs !== null && visitedDirs >= maxDirs) {
+          drainWaiters();
+        }
+        const entries = await afterWaitCached;
+        if (!canStartRead()) return { status: stoppedStatus() };
+        return entries === null ? { status: "error" } : { status: "scanned", entries };
       }
     }
     if (!canStartRead()) return { status: stoppedStatus() };
@@ -422,11 +508,17 @@ export async function walkFiles(
       drainWaiters();
     }
     activeReaddirs++;
+    let readPromise: Promise<WalkDirEntry[] | null>;
     try {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
-      return { status: "scanned", entries };
-    } catch {
-      return { status: "error" };
+      readPromise = fs
+        .readdir(dir, { withFileTypes: true })
+        .then(toSortedWalkEntries)
+        .catch(() => null);
+      if (dirCache && dirCache.size < maxDirCacheEntries && !dirCache.has(dir)) {
+        dirCache.set(dir, readPromise);
+      }
+      const entries = await readPromise;
+      return entries === null ? { status: "error" } : { status: "scanned", entries };
     } finally {
       activeReaddirs--;
       if (truncated || (maxDirs !== null && visitedDirs >= maxDirs)) {
@@ -453,22 +545,21 @@ export async function walkFiles(
       return { status: "stopped", localFiles: [], subdirs: [] };
     }
     const entries = readRes.entries;
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     const localFiles: string[] = [];
     const subdirs: Array<{ abs: string; rel: string }> = [];
     for (const entry of entries) {
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
-        if (!(entry.isDirectory() && name === ".agents")) {
+        if (!(entry.isDirectory && name === ".agents")) {
           continue;
         }
       }
       const relPosix = relDir ? `${relDir}/${name}` : name;
-      if (entry.isDirectory()) {
+      if (entry.isDirectory) {
         if (ignoreDirs.has(name)) continue;
         subdirs.push({ abs: path.join(dir, name), rel: relPosix });
-      } else if (entry.isFile()) {
+      } else if (entry.isFile) {
         if (fileFilter && !fileFilter(relPosix)) continue;
         localFiles.push(relPosix);
       }
@@ -565,7 +656,7 @@ export async function walkFiles(
   }
 
   try {
-    await visit(rootDir, "", 0);
+    await visit(normalizedRootDir, "", 0);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }

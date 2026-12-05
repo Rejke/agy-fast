@@ -541,12 +541,12 @@ describe("read_slices", () => {
     });
     assert.equal(capped.isError, false);
     assert.ok(
-      Buffer.byteLength(capped.text, "utf8") <= 8_800,
-      `Expected <= 8800B, got ${Buffer.byteLength(capped.text, "utf8")}`,
+      Buffer.byteLength(capped.text, "utf8") <= 9_600,
+      `Expected <= 9600B, got ${Buffer.byteLength(capped.text, "utf8")}`,
     );
     assert.match(capped.text, /use parallel read_file/);
 
-    // Outlining >20 dense files stays <= 8800 bytes and surfaces batch-size tip when over budget
+    // Outlining >20 dense files stays <= 9600 bytes and surfaces batch-size tip when over budget
     const denseDir = path.join(tmpDir, "dense-outlines");
     await fs.mkdir(denseDir, { recursive: true });
     const densePaths: string[] = [];
@@ -562,12 +562,12 @@ describe("read_slices", () => {
     const denseRes = await runReadSlices({ cwd: tmpDir, outlines: densePaths });
     assert.equal(denseRes.isError, false);
     assert.ok(
-      Buffer.byteLength(denseRes.text, "utf8") <= 8_800,
-      `Expected <= 8800B, got ${Buffer.byteLength(denseRes.text, "utf8")}`,
+      Buffer.byteLength(denseRes.text, "utf8") <= 9_600,
+      `Expected <= 9600B, got ${Buffer.byteLength(denseRes.text, "utf8")}`,
     );
     assert.match(denseRes.text, /module_29\.ts/);
     assert.match(denseRes.text, /more top-level symbols in L\d+-L25 omitted; use batch_search or read_file/);
-    assert.match(denseRes.text, /batch 10-20 files per call/);
+    assert.match(denseRes.text, /prefer 3-8 large files per call or pass filter/);
   });
 
   it("extracts Godot GDScript (.gd) outlines across comments, triple strings, nested inner classes, multiline enums, and Windows BOM/CRLF", async () => {
@@ -1123,7 +1123,7 @@ describe("read_slices", () => {
     await fs.writeFile(path.join(tmpDir, asciiRel), asciiLines.join("\n"), "utf8");
     const asciiRes = await runReadSlices({ cwd: tmpDir, outlines: [asciiRel] });
     assert.equal(asciiRes.isError, false);
-    assert.ok(Buffer.byteLength(asciiRes.text, "utf8") <= 8_800);
+    assert.ok(Buffer.byteLength(asciiRes.text, "utf8") <= 9_600);
     const asciiMatch = /\n\.\.\. \(\+(\d+) more top-level symbols in L(\d+)-L(\d+) omitted; use batch_search or read_file\)$/.exec(asciiRes.text);
     assert.ok(asciiMatch);
     assert.equal(Number(asciiMatch[2]), (300 - Number(asciiMatch[1])) * 3 + 1);
@@ -1573,6 +1573,60 @@ describe("read_slices", () => {
       assert.match(edge.text, /odd\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
       assert.match(edge.text, /lone\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
       assert.match(edge.text, /bin\.dat\nERROR: Binary file cannot be read as text:/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads exact symbol bodies via read_slices(symbols) and filters quick_outline via filter", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-symbols-"));
+    try {
+      await fs.writeFile(
+        path.join(dir, "auth.ts"),
+        [
+          "export class AuthService {",
+          "  verifyToken(tok: string): boolean {",
+          "    return tok.startsWith('ok_');",
+          "  }",
+          "  revokeToken(tok: string): void {",
+          "    void tok;",
+          "  }",
+          "}",
+          "export function helperUtil(x: number): number {",
+          "  return x + 1;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const symRes = await runReadSlices({
+        cwd: dir,
+        symbols: ["auth.ts::AuthService.verifyToken,helperUtil"],
+      });
+      assert.equal(symRes.isError, false);
+      assert.match(symRes.text, /## Symbols: auth\.ts/);
+      assert.match(symRes.text, /AuthService\.verifyToken L2-L4/);
+      assert.match(symRes.text, /return tok\.startsWith\('ok_'\);/);
+      assert.match(symRes.text, /helperUtil L9-L11/);
+      assert.doesNotMatch(symRes.text, /revokeToken/);
+
+      const missRes = await runReadSlices({
+        cwd: dir,
+        symbols: ["auth.ts#noSuchFn"],
+      });
+      assert.equal(missRes.isError, false);
+      assert.match(missRes.text, /symbol 'noSuchFn' not found.*Available:.*AuthService/);
+
+      const filteredOutline = await runQuickOutline({
+        cwd: dir,
+        paths: ["auth.ts"],
+        filter: "verify|helper",
+      });
+      assert.equal(filteredOutline.isError, false);
+      assert.match(filteredOutline.text, /filtered 2\/4/);
+      assert.match(filteredOutline.text, /verifyToken/);
+      assert.match(filteredOutline.text, /helperUtil/);
+      assert.doesNotMatch(filteredOutline.text, /revokeToken/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

@@ -684,20 +684,20 @@ describe("batch_search", () => {
     assert.equal(cjkRes.isError, false);
     const cjkBytes = Buffer.byteLength(cjkRes.text, "utf8");
     assert.ok(
-      cjkBytes <= 8_800,
-      `Expected default batch_search UTF-8 bytes <= 8800, got ${cjkBytes}`,
+      cjkBytes <= 9_600,
+      `Expected default batch_search UTF-8 bytes <= 9600, got ${cjkBytes}`,
     );
     assert.match(cjkRes.text, /## Query 2/);
     assert.match(cjkRes.text, /getUsers/);
 
-    // Explicit maxChars > 8800 is still hard-capped <= 8800 UTF-8 bytes
+    // Explicit maxChars > 9600 is still hard-capped <= 9600 UTF-8 bytes
     const explicitLarge = await runBatchSearch({
       cwd: tmpDir,
       maxChars: 50_000,
       queries: [{ type: "text", pattern: "CJK_MATCH", path: "cjk-heavy.txt", maxResults: 120 }],
     });
     assert.equal(explicitLarge.isError, false);
-    assert.ok(Buffer.byteLength(explicitLarge.text, "utf8") <= 8_800);
+    assert.ok(Buffer.byteLength(explicitLarge.text, "utf8") <= 9_600);
 
     // Glob truncation reports omitted top-level directories
     const globDir = path.join(tmpDir, "glob-many");
@@ -1194,8 +1194,8 @@ describe("batch_search", () => {
       );
       assert.equal(normalizeSpillPath(rgManyDefault.text), normalizeSpillPath(nodeManyDefault.text));
       assert.ok(
-        Buffer.byteLength(rgManyDefault.text, "utf8") <= 8_800,
-        `Expected <= 8800 UTF-8 bytes, got ${Buffer.byteLength(rgManyDefault.text, "utf8")}`,
+        Buffer.byteLength(rgManyDefault.text, "utf8") <= 9_600,
+        `Expected <= 9600 UTF-8 bytes, got ${Buffer.byteLength(rgManyDefault.text, "utf8")}`,
       );
       assert.match(rgManyDefault.text, /more files: mod_\d+\.ts \(3\)/);
       assert.match(rgManyDefault.text, /use outputMode: "files_with_matches"/);
@@ -1701,6 +1701,73 @@ describe("batch_search", () => {
       assert.match(literalRes.text, /\.\.\. \[tip: for broad scans, use outputMode: "files_with_matches" or "count"\]/);
     } finally {
       await fs.rm(tipDir, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes lockfiles and minified bundles by default in both rg and Node fallback unless explicitly targeted, and deduplicates walkFiles via dirCache", async () => {
+    const noiseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-noise-"));
+    try {
+      await fs.mkdir(path.join(noiseDir, "src"), { recursive: true });
+      await fs.writeFile(path.join(noiseDir, "src", "app.ts"), "export const TARGET_NEEDLE = 1;\n", "utf8");
+      await fs.writeFile(path.join(noiseDir, "package-lock.json"), '{"note":"TARGET_NEEDLE"}\n', "utf8");
+      await fs.writeFile(path.join(noiseDir, "bundle.min.js"), 'var x="TARGET_NEEDLE";\n', "utf8");
+      await fs.writeFile(path.join(noiseDir, "app.js.map"), '{"mappings":"TARGET_NEEDLE"}\n', "utf8");
+
+      for (const forceNodeFallback of [false, true]) {
+        // Default search skips lockfile, minified, and sourcemap noise
+        const clean = await runBatchSearch(
+          { cwd: noiseDir, queries: [{ type: "text", pattern: "TARGET_NEEDLE" }] },
+          { forceNodeFallback },
+        );
+        assert.equal(clean.isError, false);
+        assert.match(clean.text, /src\/app\.ts/);
+        assert.doesNotMatch(clean.text, /package-lock\.json/);
+        assert.doesNotMatch(clean.text, /bundle\.min\.js/);
+        assert.doesNotMatch(clean.text, /app\.js\.map/);
+
+        // Explicitly targeting via path or glob still finds lockfile / minified files
+        const targeted = await runBatchSearch(
+          {
+            cwd: noiseDir,
+            queries: [
+              { type: "text", pattern: "TARGET_NEEDLE", path: "package-lock.json" },
+              { type: "text", pattern: "TARGET_NEEDLE", glob: "*.min.js" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(targeted.isError, false);
+        assert.match(targeted.text, /package-lock\.json/);
+        assert.match(targeted.text, /bundle\.min\.js/);
+      }
+
+      // Shared dirCache deduplicates fs.readdir across 6 concurrent glob queries
+      const origReaddir = fs.readdir;
+      let readdirCalls = 0;
+      fs.readdir = ((...args: Parameters<typeof origReaddir>) => {
+        readdirCalls++;
+        return origReaddir(...args);
+      }) as typeof fs.readdir;
+      try {
+        const multiGlob = await runBatchSearch({
+          cwd: noiseDir,
+          queries: [
+            { type: "glob", pattern: "**/*.ts" },
+            { type: "glob", pattern: "**/*.json" },
+            { type: "glob", pattern: "**/*.js" },
+            { type: "glob", pattern: "**/*.map" },
+            { type: "glob", pattern: "src/*" },
+            { type: "fuzzy", pattern: "app" },
+          ],
+        });
+        assert.equal(multiGlob.isError, false);
+        // Only 2 directories exist (root + src), so shared dirCache must issue <= 2 readdir calls instead of 12
+        assert.ok(readdirCalls <= 2, `Expected <=2 deduplicated readdir calls, got ${readdirCalls}`);
+      } finally {
+        fs.readdir = origReaddir;
+      }
+    } finally {
+      await fs.rm(noiseDir, { recursive: true, force: true });
     }
   });
 });

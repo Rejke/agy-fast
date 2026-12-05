@@ -638,7 +638,7 @@ describe("run_checks", () => {
       commands: [{ name: "cjk-mixed", command: `${nodeBin} -e ${JSON.stringify(mixedCjkScript)}` }],
     });
     assert.equal(cjkRes.isError, false);
-    assert.ok(Buffer.byteLength(cjkRes.text, "utf8") <= 8_800);
+    assert.ok(Buffer.byteLength(cjkRes.text, "utf8") <= 9_600);
     assert.match(cjkRes.text, /首个中文根因_CJK_ROOT/);
     assert.match(cjkRes.text, /最终中文尾部_CJK_TAIL_FINAL/);
     assert.doesNotMatch(cjkRes.text, /\uFFFD/);
@@ -1218,8 +1218,8 @@ describe("run_checks", () => {
       assert.equal(allPassSpillRes.isError, false);
       assert.ok(allPassSpillRes.text.length <= 8000, `got ${allPassSpillRes.text.length} chars`);
       assert.ok(
-        Buffer.byteLength(allPassSpillRes.text, "utf8") <= 8_800,
-        `Expected <= 8800B, got ${Buffer.byteLength(allPassSpillRes.text, "utf8")}B`,
+        Buffer.byteLength(allPassSpillRes.text, "utf8") <= 9_600,
+        `Expected <= 9600B, got ${Buffer.byteLength(allPassSpillRes.text, "utf8")}B`,
       );
       assert.doesNotMatch(allPassSpillRes.text, /\[truncated: folded \d+ middle/);
       for (let i = 1; i <= 12; i++) {
@@ -1257,8 +1257,8 @@ describe("run_checks", () => {
       assert.equal(allPassOverflow.isError, false);
       assert.ok(allPassOverflow.text.length <= 8000);
       assert.ok(
-        Buffer.byteLength(allPassOverflow.text, "utf8") <= 8_800,
-        `Expected <= 8800B, got ${Buffer.byteLength(allPassOverflow.text, "utf8")}B`,
+        Buffer.byteLength(allPassOverflow.text, "utf8") <= 9_600,
+        `Expected <= 9600B, got ${Buffer.byteLength(allPassOverflow.text, "utf8")}B`,
       );
       assert.doesNotMatch(allPassOverflow.text, /\[truncated: folded \d+ middle/);
       assert.equal(loneSurrogateRe.test(allPassOverflow.text), false);
@@ -1290,8 +1290,8 @@ describe("run_checks", () => {
       assert.equal(emojiFailRes.isError, false);
       assert.ok(emojiFailRes.text.length <= 8000);
       assert.ok(
-        Buffer.byteLength(emojiFailRes.text, "utf8") <= 8_800,
-        `Expected <= 8800B, got ${Buffer.byteLength(emojiFailRes.text, "utf8")}B`,
+        Buffer.byteLength(emojiFailRes.text, "utf8") <= 9_600,
+        `Expected <= 9600B, got ${Buffer.byteLength(emojiFailRes.text, "utf8")}B`,
       );
       assert.equal(loneSurrogateRe.test(emojiFailRes.text), false);
       assert.doesNotMatch(emojiFailRes.text, /\uFFFD/);
@@ -1311,5 +1311,48 @@ describe("run_checks", () => {
       else process.env.GEMINI_HOME = prevGeminiHome;
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("supports failFast abort/skip, compact multiline command echoes, and stringified JSON command object recovery", async () => {
+    const start = Date.now();
+    const ffRes = await runChecks({
+      failFast: true,
+      concurrency: 2,
+      commands: [
+        { name: "fast-fail", command: `${nodeBin} -e "console.error('BOOM_FAIL'); process.exit(1)"` },
+        { name: "slow-inflight", command: `${nodeBin} -e "setTimeout(() => console.log('TOO_LATE'), 8000)"` },
+        { name: "queued-cmd", command: `${nodeBin} -e "console.log('SHOULD_SKIP')"` },
+      ],
+    });
+    const elapsedMs = Date.now() - start;
+    assert.equal(ffRes.isError, false);
+    assert.ok(elapsedMs < 3500, `Expected failFast to abort quickly (<3500ms), took ${elapsedMs}ms`);
+    assert.match(ffRes.text, /1 failed, 2 skipped \(failFast\)/);
+    assert.match(ffRes.text, /BOOM_FAIL/);
+    assert.match(ffRes.text, /\[SKIPPED\] slow-inflight \(failFast\)/);
+    assert.match(ffRes.text, /\[SKIPPED\] queued-cmd \(failFast\)/);
+
+    // Stringified JSON command object recovery + compact multiline command echo
+    const multiLineScript = [
+      `${nodeBin} -e "`,
+      "const a = 1;",
+      "const b = 2;",
+      "console.log('SUM=' + (a + b));",
+      '"',
+    ].join("\n");
+    const recoverRes = await runChecks({
+      outputMode: "full",
+      commands: [
+        JSON.stringify({ name: "recovered-json", command: `${nodeBin} -e "console.log('JSON_SPEC_OK')"` }),
+        { name: "multiline-diag", command: multiLineScript },
+      ],
+    });
+    assert.equal(recoverRes.isError, false);
+    assert.match(recoverRes.text, /Checks: 2\/2 passed/);
+    assert.match(recoverRes.text, /JSON_SPEC_OK/);
+    assert.match(recoverRes.text, /SUM=3/);
+    assert.match(recoverRes.text, /\(5 lines\)/);
+    // All-passing diagnostic full mode must NOT burn bytes on the compact-mode tip
+    assert.doesNotMatch(recoverRes.text, /Tip: omit outputMode/);
   });
 });

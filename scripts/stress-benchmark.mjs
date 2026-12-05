@@ -36,7 +36,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const MCP_SERVER = path.join(REPO_ROOT, "dist", "mcp-server.mjs");
 const SESSION_START = path.join(REPO_ROOT, "dist", "session-start.mjs");
-const INLINE_MAX_BYTES = 8_800;
+const INLINE_MAX_BYTES = 9_600;
 
 const argvList = process.argv.slice(2);
 const args = new Set(argvList);
@@ -611,7 +611,7 @@ async function runScenario2ReadSlices(client, workDir) {
   assert.equal(dense40Res.isError, false);
   const dense40Bytes = assertInlineSafe(dense40Res.text, "S2-dense40");
   assert.match(dense40Res.text, /dense_39\.ts/);
-  assert.match(dense40Res.text, /batch 10-20 files per call/);
+  assert.match(dense40Res.text, /prefer 3-8 large files per call or pass filter/);
 
   // Test 2c: Pathological / ReDoS resilience (must finish fast, < 1000ms)
   const pathoRes = await client.callTool("read_slices", {
@@ -715,7 +715,7 @@ async function runScenario3ApplyEdits(client, workDir) {
     path: "file_49.ts",
     hunks: [{ target: "THIS_TARGET_DOES_NOT_EXIST_ANYWHERE", replacement: "boom" }],
   });
-  const rollbackRes = await client.callTool("apply_edits", { cwd: dir, edits: rollbackEdits });
+  const rollbackRes = await client.callTool("apply_edits", { cwd: dir, bestEffort: false, edits: rollbackEdits });
   assert.equal(rollbackRes.isError, true);
   assertInlineSafe(rollbackRes.text, "S3-rollback");
   assert.equal(await fs.readFile(path.join(dir, "file_00.ts"), "utf8"), snapBefore, "Atomic rollback failed: file_00 mutated!");

@@ -1018,6 +1018,26 @@ function countReadSlicesOps(inner) {
   } else if (typeof lineRanges === "string" && lineRanges.trim().length > 0) {
     ops += countLineRangeSpecOps(lineRanges);
   }
+  const symbols = maybeParseJsonValue(inner.symbols);
+  if (Array.isArray(symbols)) {
+    for (const item of symbols) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        const delim = item.includes("::") ? "::" : item.includes("#") ? "#" : "";
+        if (delim) {
+          const tail = item.slice(item.indexOf(delim) + delim.length);
+          const count = tail.split(",").filter((s) => s.trim().length > 0).length;
+          ops += Math.max(1, count);
+        } else {
+          ops += 1;
+        }
+      } else if (isPlainRecord(item)) {
+        const names = maybeParseJsonValue(item.names);
+        ops += Array.isArray(names) && names.length > 0 ? names.length : 1;
+      }
+    }
+  } else if (typeof symbols === "string" && symbols.trim().length > 0) {
+    ops += 1;
+  }
   return Math.max(1, ops);
 }
 function countMcpLogicalOps(fastTool, inner, corrupted) {
@@ -2956,22 +2976,30 @@ async function discoverLocalBrainDirs(env = process.env) {
     } catch {
     }
   };
-  const t3ProvidersDir = path2.join(
-    home,
-    ".t3",
-    "userdata",
-    "providers",
-    "antigravity"
-  );
+  let realUserHome = "";
   try {
-    const entries = await fs2.readdir(t3ProvidersDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      await addIfExistingDir(
-        path2.join(t3ProvidersDir, entry.name, "antigravity-acp", "brain")
-      );
-    }
+    realUserHome = os.userInfo().homedir;
   } catch {
+    realUserHome = "";
+  }
+  const isDefaultHostHome = Boolean(realUserHome) && path2.resolve(home) === path2.resolve(realUserHome) && !env.GEMINI_HOME?.trim() && !env.ANTIGRAVITY_APP_DATA_DIR?.trim();
+  const providerRoots = [
+    path2.join(home, ".t3", "userdata", "providers", "antigravity"),
+    ...env.T3_HOME?.trim() ? [path2.join(env.T3_HOME.trim(), "userdata", "providers", "antigravity")] : [],
+    ...env.REJKE_CODE_HOME?.trim() ? [path2.join(env.REJKE_CODE_HOME.trim(), "userdata", "providers", "antigravity")] : [],
+    ...isDefaultHostHome ? ["/srv/apps/rejke-code/t3home/userdata/providers/antigravity"] : []
+  ];
+  for (const providersDir of providerRoots) {
+    try {
+      const entries = await fs2.readdir(providersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        await addIfExistingDir(
+          path2.join(providersDir, entry.name, "antigravity-acp", "brain")
+        );
+      }
+    } catch {
+    }
   }
   const envGeminiHome = env.GEMINI_HOME?.trim();
   if (envGeminiHome) {
