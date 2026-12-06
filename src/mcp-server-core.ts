@@ -442,7 +442,9 @@ function inferCwdFromExplicitAbsoluteTargets(
       absTargets.push(p);
     }
   } else if (toolName === "apply_edits") {
+    const isDryRun = args.dryRun === true;
     const hasVerify =
+      !isDryRun &&
       args.verify !== undefined &&
       args.verify !== null &&
       (typeof args.verify !== "string" || args.verify.trim() !== "");
@@ -456,6 +458,16 @@ function inferCwdFromExplicitAbsoluteTargets(
         absTargets.push(((args.verify as Record<string, unknown>).cwd as string).trim());
       } else {
         return null;
+      }
+    }
+    if (!isDryRun && args.verifyCommands !== undefined && args.verifyCommands !== null) {
+      const cmds = parseMaybeArrayForCwdCheck(args.verifyCommands, false);
+      if (!cmds || cmds.length === 0) return null;
+      for (const c of cmds) {
+        if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+        const cCwd = (c as Record<string, unknown>).cwd;
+        if (typeof cCwd !== "string" || !isFullAbsolutePath(cCwd.trim())) return null;
+        absTargets.push(cCwd.trim());
       }
     }
     const edits = parseMaybeArrayForCwdCheck(args.edits, false);
@@ -502,7 +514,7 @@ function buildApplyEditsToolDefinition(
     ? {
         type: "string",
         description:
-          'JSON array string (1-50 files): [{"path","hunks"?:[{"target","replacement","startLine"?,"endLine"?,"replaceAll"?}],"create"?,"overwrite"?}]. Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create. Native arrays also work, but call_mcp_tool can turn long ones into [].',
+          'JSON array string (1-50): [{"path","hunks"?:[{"target","replacement","startLine"?,"endLine"?,"replaceAll"?}],"create"?,"overwrite"?}]. hunks XOR create; overwrite replaces. Arrays work too.',
       }
     : {
         type: "array",
@@ -519,8 +531,8 @@ function buildApplyEditsToolDefinition(
                 properties: {
                   target: { type: "string" },
                   replacement: { type: "string" },
-                  startLine: { type: "integer", minimum: 1 },
-                  endLine: { type: "integer", minimum: 1 },
+                  startLine: { type: "integer" },
+                  endLine: { type: "integer" },
                   replaceAll: { type: "boolean" },
                 },
                 required: ["target", "replacement"],
@@ -533,13 +545,11 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Multi-file edits & creates. One edits entry per file; copy exact target. Omit line bounds for a unique target (1-based). bestEffort (auto >=3 files) writes valid files. dryRun validates. verify cmd after writes (60s/4000c, ${MCP_CALL_BUDGET_SEC}s max). diff +-2 lines. 9600B max. Absolute cwd if no roots/list.`;
+  const baseDesc = `Multi-file OR 1-file edit/create + verify. One edits entry per file; exact target. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff, verify or verifyCommands (failFast default). <=9600B. Abs cwd if no roots.`;
 
   return {
     name: "apply_edits",
-    description: preferStringEdits
-      ? baseDesc
-      : `${baseDesc} create XOR hunks; overwrite replaces; replaceAll covers scope.`,
+    description: baseDesc,
     inputSchema: {
       type: "object",
       properties: {
@@ -549,16 +559,32 @@ function buildApplyEditsToolDefinition(
         bestEffort: { type: "boolean" },
         diff: { type: "boolean" },
         verify: { type: "string" },
+        verifyCommands: preferStringEdits
+          ? {
+              type: "string",
+              description:
+                'JSON array string of check specs: [{"name"?,"command","cwd"?,"timeoutSec"?}] (arrays work too).',
+            }
+          : {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  name: { type: "string" },
+                  command: { type: "string" },
+                  cwd: { type: "string" },
+                  timeoutSec: { type: "integer" },
+                },
+                required: ["command"],
+              },
+            },
+        verifyFailFast: { type: "boolean" },
         verifyTimeoutSec: {
           type: "integer",
           minimum: 1,
           maximum: MCP_CALL_BUDGET_SEC,
         },
-        maxVerifyChars: {
-          type: "integer",
-          minimum: 300,
-          maximum: 8200,
-        },
+        maxVerifyChars: { type: "integer" },
       },
       required: ["edits"],
     },
@@ -722,7 +748,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles & minified bundles unless targeted. Absolute cwd if no roots/list. path rel/abs; glob/fileType filter text/regex; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=9400 (9600B max); glob sortBy=path|mtime.",
+        "Parallel search (pack all queries): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles/minified. expand=symbol returns enclosing symbol bodies in 1 turn; broad scans: files_with_matches|count. Abs cwd if no roots. Defaults: content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=9400 (9600B max); glob sortBy=path|mtime.",
       inputSchema: {
         type: "object",
         properties: {
@@ -751,6 +777,7 @@ export function createAgyFastServer(
                 caseSensitive: { type: "boolean" },
                 contextLines: { type: "integer", minimum: 0, maximum: 10 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
+                expand: { type: "string", enum: ["none", "symbol"] },
               },
               required: ["type", "pattern"],
             },
@@ -784,7 +811,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "read_slices",
       description:
-        "Direct symbol bodies ('path::fn,Cls.m' or 'path#sym'), batch outlines (filterable), & tiny <=120L slices. For >150 known lines, use parallel read_file (46KB/call, 0 remote check). Absolute cwd if no roots/list. lineRanges: 'path:s-e,s2-e2'. maxChars=9400 (9600B max).",
+        "Direct symbol bodies ('path::fn,Cls.m' or 'path#sym'), filterable outlines, & tiny <=120L slices in 1 call. For >150 known lines, use parallel read_file (46KB/call, 0 remote check). Abs cwd if no roots/list. lineRanges: 'path:s-e,s2-e2'. maxChars=9400 (9600B max).",
       inputSchema: {
         type: "object",
         properties: {
@@ -873,7 +900,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Run >=2 independent non-interactive shell commands concurrently (for 1 short cmd, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps passing stdout. failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Absolute cwd if no roots/list; command.cwd overrides. maxChars=9400 (9600B max).`,
+        `Run >=2 independent shell cmds concurrently (1 short cmd -> run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps passing stdout (auto-folds noisy logs). failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd if no roots/list; command.cwd overrides. maxChars=9400 (9600B max).`,
       inputSchema: {
         type: "object",
         properties: {

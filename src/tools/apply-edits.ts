@@ -27,9 +27,11 @@ import {
   renderPreparedCompactCommandOutput,
   sliceSafeChars,
   truncateHeadTailWithByteNotice,
+  truncateHeadTailWithNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
+import { runChecks, type CheckCommandSpec } from "./run-checks.js";
 
 export interface EditHunk {
   target: string;
@@ -60,6 +62,8 @@ export interface ApplyEditsInput {
   bestEffort?: boolean;
   diff?: boolean;
   verify?: string | VerifySpec;
+  verifyCommands?: Array<string | CheckCommandSpec>;
+  verifyFailFast?: boolean;
   verifyTimeoutSec?: number;
   maxVerifyChars?: number;
 }
@@ -167,6 +171,7 @@ function getLineWindowOffsets(
 
 const MAX_NEARBY_LINES = 26;
 const MAX_DRIFT_RECOVERY_LINES = 50;
+const MAX_IN_FILE_DRIFT_RECOVERY_LINES = 500;
 const MAX_WS_SCAN_LINES = 50_000;
 const MAX_WS_COMPARISONS = 200_000;
 const MAX_EXTRA_WS_MATCHES = 50;
@@ -901,7 +906,15 @@ function planHunksForContent(
                 : matchStartLine > reqEnd
                   ? matchStartLine - reqEnd
                   : 0;
-            if (driftLines <= MAX_DRIFT_RECOVERY_LINES) {
+            const hasBoundedInFileWindow =
+              hunk.startLine !== undefined &&
+              hunk.endLine !== undefined &&
+              reqStart <= lineStarts.length &&
+              reqEnd <= lineStarts.length;
+            const maxAllowedDrift = hasBoundedInFileWindow
+              ? MAX_IN_FILE_DRIFT_RECOVERY_LINES
+              : MAX_DRIFT_RECOVERY_LINES;
+            if (driftLines <= maxAllowedDrift) {
               const fromLabel =
                 hunk.endLine === undefined && reqStart > lineStarts.length
                   ? `${reqStart}+`
@@ -1087,13 +1100,22 @@ function planHunksForContent(
   }
 
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  let overlapSnippetsEmitted = 0;
   for (let i = 1; i < spans.length; i++) {
     const prev = spans[i - 1]!;
     const curr = spans[i]!;
     if (curr.start < prev.end) {
       const line = offsetToLine(lineStarts, curr.start);
+      let snippet = "";
+      if (overlapSnippetsEmitted < 2) {
+        const fileLines = getFileLines();
+        const winStart = Math.max(1, line - 1);
+        const winEnd = Math.min(fileLines.length, line + 1);
+        snippet = formatNearbyLines(fileLines, winStart, winEnd);
+        overlapSnippetsEmitted += 1;
+      }
       errors.push(
-        `${displayPath}: hunk #${prev.hunkIndex + 1} and hunk #${curr.hunkIndex + 1} overlap near line ${line}. Combine them into one hunk using the current file text as the target.`,
+        `${displayPath}: hunk #${prev.hunkIndex + 1} and hunk #${curr.hunkIndex + 1} overlap near line ${line}. Combine them into one hunk using the current file text as the target.${snippet}`,
       );
     }
   }
@@ -2403,6 +2425,98 @@ export async function runApplyEdits(
     }
   }
 
+  if (input.verifyFailFast !== undefined && typeof input.verifyFailFast !== "boolean") {
+    return {
+      text: withValidationExample(
+        "Validation failed (0 files modified):\n- 'verifyFailFast' must be a boolean.",
+        TOOL_VALIDATION_EXAMPLES.apply_edits,
+      ),
+      isError: true,
+    };
+  }
+
+  let validatedVerifyCommands: CheckCommandSpec[] | null = null;
+  if (input.verifyCommands !== undefined) {
+    if (validatedVerify) {
+      return {
+        text: withValidationExample(
+          "Validation failed (0 files modified):\n- Cannot combine 'verify' and 'verifyCommands'; use one or the other.",
+          TOOL_VALIDATION_EXAMPLES.apply_edits,
+        ),
+        isError: true,
+      };
+    }
+    const parsedCmds = parseMaybeJsonArray(input.verifyCommands);
+    if (!parsedCmds.ok || parsedCmds.value.length === 0) {
+      return {
+        text: withValidationExample(
+          "Validation failed (0 files modified):\n- 'verifyCommands' must be a non-empty array of command strings or { name?, command, cwd?, timeoutSec? } objects.",
+          TOOL_VALIDATION_EXAMPLES.apply_edits,
+        ),
+        isError: true,
+      };
+    }
+    if (parsedCmds.value.length > 12) {
+      return {
+        text: "Validation failed (0 files modified):\n- 'verifyCommands' supports at most 12 commands per call.",
+        isError: true,
+      };
+    }
+    const specs: CheckCommandSpec[] = [];
+    for (let i = 0; i < parsedCmds.value.length; i++) {
+      const raw = parsedCmds.value[i];
+      if (typeof raw === "string") {
+        if (!raw.trim()) {
+          return {
+            text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}]' must be a non-empty command string.`,
+            isError: true,
+          };
+        }
+        specs.push({ command: raw });
+      } else if (isPlainObject(raw)) {
+        const cmd = raw.command;
+        if (typeof cmd !== "string" || !cmd.trim()) {
+          return {
+            text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}].command' must be a non-empty string.`,
+            isError: true,
+          };
+        }
+        if (raw.name !== undefined && typeof raw.name !== "string") {
+          return {
+            text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}].name' must be a string.`,
+            isError: true,
+          };
+        }
+        if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
+          return {
+            text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}].cwd' must be a string.`,
+            isError: true,
+          };
+        }
+        const rawTimeout = raw.timeoutSec as unknown;
+        const parsedTimeout =
+          typeof rawTimeout === "number" ||
+          (typeof rawTimeout === "string" && rawTimeout.trim() !== "")
+            ? Number(rawTimeout)
+            : undefined;
+        specs.push({
+          ...(raw.name !== undefined ? { name: raw.name } : {}),
+          command: cmd,
+          ...(raw.cwd !== undefined ? { cwd: raw.cwd } : {}),
+          ...(parsedTimeout !== undefined && Number.isFinite(parsedTimeout)
+            ? { timeoutSec: parsedTimeout }
+            : {}),
+        });
+      } else {
+        return {
+          text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}]' must be a command string or { name?, command, cwd?, timeoutSec? } object.`,
+          isError: true,
+        };
+      }
+    }
+    validatedVerifyCommands = specs;
+  }
+
   if (input.diff !== undefined && typeof input.diff !== "boolean") {
     return {
       text: withValidationExample(
@@ -2444,6 +2558,39 @@ export async function runApplyEdits(
         text: `Validation failed (0 files modified):\n- 'verify.cwd' directory not found: ${validatedVerify.cwd}`,
         isError: true,
       };
+    }
+  }
+
+  if (!input.dryRun && validatedVerifyCommands) {
+    for (let i = 0; i < validatedVerifyCommands.length; i++) {
+      const cmdCwd = validatedVerifyCommands[i]!.cwd;
+      if (!cmdCwd) continue;
+      const resolvedCmdCwd = resolvePath(cmdCwd, baseCwd);
+      const canonicalCmdCwd = await canonicalizeTargetPath(resolvedCmdCwd);
+      if (
+        !allowOutsideCwd &&
+        (!isPathWithinDir(resolvedCmdCwd, baseCwd) ||
+          !isPathWithinDir(canonicalCmdCwd, canonicalBaseCwd))
+      ) {
+        return {
+          text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}].cwd' escapes workspace cwd (${baseCwd}): ${cmdCwd}. Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace execution is intentional.`,
+          isError: true,
+        };
+      }
+      try {
+        const st = await fs.stat(resolvedCmdCwd);
+        if (!st.isDirectory()) {
+          return {
+            text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}].cwd' is not a directory: ${cmdCwd}`,
+            isError: true,
+          };
+        }
+      } catch {
+        return {
+          text: `Validation failed (0 files modified):\n- 'verifyCommands[${i}].cwd' directory not found: ${cmdCwd}`,
+          isError: true,
+        };
+      }
     }
   }
 
@@ -2848,7 +2995,7 @@ export async function runApplyEdits(
         summaryLines,
         noOpCount,
         dryRun: Boolean(input.dryRun),
-        verifySkipped: Boolean(!input.dryRun && validatedVerify),
+        verifySkipped: Boolean(!input.dryRun && (validatedVerify || validatedVerifyCommands)),
         maxBytes: DEFAULT_INLINE_MAX_BYTES,
       }),
       isError: true,
@@ -3050,6 +3197,78 @@ export async function runApplyEdits(
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
+    };
+  }
+
+  if (!input.dryRun && validatedVerifyCommands) {
+    const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4000);
+    const maxVerifyChars = Number.isFinite(rawMaxVerifyChars)
+      ? Math.max(300, Math.min(8_200, Math.trunc(rawMaxVerifyChars)))
+      : 4000;
+    const rawTimeoutSec =
+      typeof input.verifyTimeoutSec === "number" && Number.isFinite(input.verifyTimeoutSec)
+        ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(input.verifyTimeoutSec)))
+        : undefined;
+    const useFailFast = input.verifyFailFast ?? true;
+    const checkBudget = Math.max(
+      500,
+      Math.min(maxVerifyChars, DEFAULT_INLINE_MAX_BYTES - 512),
+    );
+    const checkRes = await runChecks({
+      cwd: baseCwd,
+      commands: validatedVerifyCommands,
+      failFast: useFailFast,
+      // When failFast is active, execute sequentially so a later check never runs
+      // with side effects if an earlier check fails.
+      ...(useFailFast ? { concurrency: 1 } : {}),
+      outputMode: "compact",
+      ...(rawTimeoutSec !== undefined ? { timeoutSec: rawTimeoutSec } : {}),
+      maxChars: checkBudget,
+    });
+    const checksSummaryMatch = /^Checks:\s+(\d+)\/(\d+)\s+passed\b/.exec(checkRes.text);
+    const checksFailed =
+      checkRes.isError ||
+      (checksSummaryMatch !== null &&
+        Number(checksSummaryMatch[1]) < Number(checksSummaryMatch[2]));
+    const boundedCheckText =
+      checkRes.text.length > maxVerifyChars
+        ? truncateHeadTailWithNotice(checkRes.text, maxVerifyChars)
+        : checkRes.text;
+    const verifyScopedHeader = checksFailed
+      ? `${header} [VERIFY FAIL — fix before proceeding]`
+      : header;
+    const verifyBlock = `\n\n${boundedCheckText}`;
+    const verifyBlockBytes = Buffer.byteLength(verifyBlock, "utf8");
+    const remainingForApplied = Math.max(
+      64,
+      DEFAULT_INLINE_MAX_BYTES - verifyBlockBytes,
+    );
+    const appliedSection = compactSummaryLinesToBytes(
+      verifyScopedHeader,
+      summaryLines,
+      noOpCount,
+      remainingForApplied,
+    );
+    let finalText = `${appliedSection}${verifyBlock}`;
+    if (Buffer.byteLength(finalText, "utf8") > DEFAULT_INLINE_MAX_BYTES) {
+      finalText = truncateWithByteNotice(finalText, DEFAULT_INLINE_MAX_BYTES);
+    }
+    if (includeDiff && !checksFailed && appliedSection === appliedFull) {
+      const diffBlocks = plans
+        .map((p) => p.diffText)
+        .filter((d): d is string => Boolean(d));
+      if (diffBlocks.length > 0) {
+        const remaining =
+          DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - 2;
+        const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
+        if (packedDiff) {
+          finalText = `${finalText}\n\n${packedDiff}`;
+        }
+      }
+    }
+    return {
+      text: finalText,
+      isError: checksFailed,
     };
   }
 

@@ -22,11 +22,13 @@ import {
   globToRegExp,
   isDefaultIgnoredFile,
   isLikelyBinary,
+  readTextFile,
   resolvePath,
   toPosixPath,
   walkFiles,
   type WalkDirEntry,
 } from "../utils/fs-utils.js";
+import { extractSymbols, type SymbolEntry } from "./read-slices.js";
 import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
@@ -49,6 +51,7 @@ export interface SearchQuery {
   caseSensitive?: boolean;
   contextLines?: number;
   maxResults?: number;
+  expand?: "none" | "symbol";
 }
 
 export interface BatchSearchInput {
@@ -1482,12 +1485,52 @@ function buildGlobFallbackPlan(pattern: string): GlobFallbackPlan | null {
   return null;
 }
 
+function formatCompactGlobBody(
+  selected: string[],
+  relPrefix: string,
+  sortBy: SearchQuery["sortBy"],
+  stripQueryPrefix: boolean,
+): string {
+  const flatItems = selected.map((f) =>
+    !relPrefix || relPrefix === "." ? f : `${relPrefix}/${f}`,
+  );
+  const flatBody = flatItems.join("\n");
+  if (
+    selected.length < 12 ||
+    sortBy === "mtime" ||
+    selected.some((f) => f.includes(",") || f.includes(": "))
+  ) {
+    return flatBody;
+  }
+
+  const displayPaths = stripQueryPrefix ? selected : flatItems;
+  const groups = new Map<string, string[]>();
+  for (const p of displayPaths) {
+    const lastSlash = p.lastIndexOf("/");
+    const dir = lastSlash === -1 ? "." : p.slice(0, lastSlash);
+    const base = lastSlash === -1 ? p : p.slice(lastSlash + 1);
+    let list = groups.get(dir);
+    if (!list) {
+      list = [];
+      groups.set(dir, list);
+    }
+    list.push(base);
+  }
+  const groupedLines: string[] = [];
+  for (const [dir, bases] of groups) {
+    groupedLines.push(dir === "." ? `./: ${bases.join(", ")}` : `${dir}/: ${bases.join(", ")}`);
+  }
+  const groupedBody = groupedLines.join("\n");
+  return groupedBody.length < flatBody.length ? groupedBody : flatBody;
+}
+
 async function formatGlobWalkResult(
   walked: { files: string[]; truncated: boolean; timedOut?: boolean; dirsTruncated?: boolean },
   searchRoot: string,
   baseCwd: string,
   maxResults: number,
   sortBy: SearchQuery["sortBy"],
+  queryPath?: string,
   notePrefix?: string,
 ): Promise<string> {
   const relPrefix = toPosixPath(path.relative(baseCwd, searchRoot));
@@ -1502,15 +1545,20 @@ async function formatGlobWalkResult(
     }
     sortedFiles.sort((a, b) => mtimes.get(b)! - mtimes.get(a)! || (a < b ? -1 : a > b ? 1 : 0));
   }
-  const items = sortedFiles.slice(0, maxResults).map((f) => {
-    if (!relPrefix || relPrefix === ".") return f;
-    return `${relPrefix}/${f}`;
-  });
+  const selected = sortedFiles.slice(0, maxResults);
+  const stripQueryPrefix = Boolean(
+    queryPath &&
+      relPrefix &&
+      relPrefix !== "." &&
+      !relPrefix.startsWith("..") &&
+      !path.isAbsolute(relPrefix),
+  );
+  const body = formatCompactGlobBody(selected, relPrefix, sortBy, stripQueryPrefix);
   const truncated = walked.truncated || sortedFiles.length > maxResults;
   const header = notePrefix ? `${notePrefix}\n` : "";
 
   if (!truncated) {
-    return `${header}${items.join("\n")}`;
+    return `${header}${body}`;
   }
 
   // Summarize omitted matches by top-level directory so callers can scope follow-ups
@@ -1535,7 +1583,7 @@ async function formatGlobWalkResult(
       ? "; scan budget reached — narrow 'path' or 'glob'"
       : "";
   const suffix = `\n... [truncated at ${maxResults} of ${totalLabel} files${dirSummary}${budgetNote}]`;
-  return `${header}${items.join("\n")}${suffix}`;
+  return `${header}${body}${suffix}`;
 }
 
 async function runGlobQuery(
@@ -1588,7 +1636,7 @@ async function runGlobQuery(
   });
 
   if (walked.files.length > 0) {
-    return formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, query.sortBy);
+    return formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, query.sortBy, query.path);
   }
 
   if (walked.timedOut || walked.dirsTruncated) {
@@ -1619,6 +1667,7 @@ async function runGlobQuery(
         baseCwd,
         maxResults,
         query.sortBy,
+        query.path,
         fallback.matchedNote,
       );
     }
@@ -1867,24 +1916,359 @@ function formatLineSnippet(line: SearchLine, maxChars = MAX_SEARCH_LINE_CHARS): 
   return `${leadEllipsis}${text.slice(winStart, winEnd)}${trailEllipsis}`;
 }
 
+interface FormattedMatchLine {
+  lineNumber: number;
+  isMatch: boolean;
+  formatted: string;
+  sourceLine: SearchLine;
+}
+
+function formatFileLinesWithDuplicateFolding(
+  lines: SearchLine[],
+  contextLines: number,
+): FormattedMatchLine[] {
+  if (contextLines > 0 || lines.length < 2) {
+    return lines.map((l) => {
+      const sep = l.isMatch ? ":" : "-";
+      return {
+        lineNumber: l.lineNumber,
+        isMatch: l.isMatch,
+        formatted: `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`,
+        sourceLine: l,
+      };
+    });
+  }
+
+  // When contextLines === 0, fold multiple matched lines in the same file that share identical
+  // trimmed snippet text into `  L1,L2,L3: <text>` (zero loss of line numbers or text).
+  const groups: Array<{
+    key: string;
+    firstLine: SearchLine;
+    firstSnippet: string;
+    lineNumbers: number[];
+  }> = [];
+  const byKey = new Map<string, number>();
+
+  for (const l of lines) {
+    const snippet = formatLineSnippet(l);
+    if (!l.isMatch) {
+      groups.push({
+        key: `\0ctx:${l.lineNumber}`,
+        firstLine: l,
+        firstSnippet: snippet,
+        lineNumbers: [l.lineNumber],
+      });
+      continue;
+    }
+    // Key duplicate folding on the FULL raw line text (not the clipped preview)
+    // so long lines that differ past MAX_SEARCH_LINE_CHARS are never merged.
+    const key = l.text.trim();
+    const existingIdx = byKey.get(key);
+    if (existingIdx !== undefined) {
+      groups[existingIdx]!.lineNumbers.push(l.lineNumber);
+    } else {
+      byKey.set(key, groups.length);
+      groups.push({
+        key: snippet.trim(),
+        firstLine: l,
+        firstSnippet: snippet,
+        lineNumbers: [l.lineNumber],
+      });
+    }
+  }
+
+  return groups.map((g) => {
+    const sep = g.firstLine.isMatch ? ":" : "-";
+    const formatted =
+      g.lineNumbers.length >= 2
+        ? `  ${g.lineNumbers.join(",")}${sep} ${g.key}`
+        : `  ${g.firstLine.lineNumber}${sep} ${g.firstSnippet}`;
+    return {
+      lineNumber: g.firstLine.lineNumber,
+      isMatch: g.firstLine.isMatch,
+      formatted,
+      sourceLine: g.firstLine,
+    };
+  });
+}
+
+function stripRedundantContentPrefix(
+  files: FileMatches[],
+  queryPath: string | undefined,
+  searchRoot: string,
+  baseCwd: string,
+  isFileTarget: boolean,
+): FileMatches[] {
+  if (isFileTarget || !queryPath || files.length < 2) return files;
+  const relPrefix = toPosixPath(path.relative(baseCwd, searchRoot));
+  const normalizedQueryPath = toPosixPath(queryPath)
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+  if (
+    relPrefix.length < 12 ||
+    relPrefix === "." ||
+    relPrefix.startsWith("..") ||
+    path.isAbsolute(relPrefix) ||
+    normalizedQueryPath !== relPrefix
+  ) {
+    return files;
+  }
+  const withSlash = `${relPrefix}/`;
+  if (!files.every((fm) => fm.file.startsWith(withSlash))) {
+    return files;
+  }
+  return files.map((fm) => ({
+    ...fm,
+    file: fm.file.slice(withSlash.length),
+  }));
+}
+
 function formatFileMatches(
   files: FileMatches[],
   totalMatches: number,
   truncated: boolean,
+  contextLines = 0,
 ): string {
   if (files.length === 0) {
     return "(no matches)";
   }
   const blocks: string[] = [];
   for (const fm of files) {
-    const lines = fm.lines.map((l) => {
-      const sep = l.isMatch ? ":" : "-";
-      return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
-    });
+    const lines = formatFileLinesWithDuplicateFolding(fm.lines, contextLines).map(
+      (entry) => entry.formatted,
+    );
     blocks.push(`${fm.file}\n${lines.join("\n")}`);
   }
   const footer = truncated ? `\n... [truncated at ${totalMatches} matches]` : "";
   return `${blocks.join("\n")}${footer}`;
+}
+
+const MAX_EXPANDED_SYMBOL_LINES = 45;
+const EXPAND_FALLBACK_RADIUS = 6;
+const MAX_EXPANDED_FILES = 12;
+const MAX_EXPANDED_LINE_CHARS = 240;
+const MAX_EXPANDED_FILE_BYTES = 2 * 1024 * 1024;
+
+function findInnermostEnclosingSymbol(
+  symbols: readonly SymbolEntry[],
+  lineNum: number,
+): SymbolEntry | null {
+  let best: SymbolEntry | null = null;
+  for (const sym of symbols) {
+    if (sym.startLine <= lineNum && lineNum <= sym.endLine) {
+      if (!best) {
+        best = sym;
+        continue;
+      }
+      const bestSpan = best.endLine - best.startLine;
+      const symSpan = sym.endLine - sym.startLine;
+      if (
+        sym.depth > best.depth ||
+        (sym.depth === best.depth && symSpan < bestSpan) ||
+        (sym.depth === best.depth && symSpan === bestSpan && sym.startLine > best.startLine)
+      ) {
+        best = sym;
+      }
+    }
+  }
+  return best;
+}
+
+interface ExpandedBlock {
+  header: string;
+  startLine: number;
+  endLine: number;
+  matchLines: Map<number, SearchLine>;
+}
+
+function renderExpandedBlockLines(
+  fileLines: readonly string[],
+  block: ExpandedBlock,
+): string[] {
+  const out: string[] = [block.header];
+  const totalLines = block.endLine - block.startLine + 1;
+  const emitLine = (ln: number): void => {
+    const matched = block.matchLines.get(ln);
+    if (matched) {
+      out.push(`    ${ln}: ${formatLineSnippet(matched, MAX_EXPANDED_LINE_CHARS)}`);
+      return;
+    }
+    const raw = fileLines[ln - 1] ?? "";
+    const clipped =
+      raw.length > MAX_EXPANDED_LINE_CHARS
+        ? `${sliceSafeChars(raw, MAX_EXPANDED_LINE_CHARS - 3)}...`
+        : raw;
+    out.push(`    ${ln}- ${clipped}`);
+  };
+
+  if (totalLines <= MAX_EXPANDED_SYMBOL_LINES) {
+    for (let ln = block.startLine; ln <= block.endLine; ln++) {
+      emitLine(ln);
+    }
+    return out;
+  }
+
+  // Cap huge enclosing symbols cleanly: keep signature header + windows around matches.
+  const rawWindows: Array<[number, number]> = [
+    [block.startLine, Math.min(block.endLine, block.startLine + 2)],
+  ];
+  const sortedMatches = [...block.matchLines.keys()].sort((a, b) => a - b);
+  for (const mLine of sortedMatches) {
+    rawWindows.push([
+      Math.max(block.startLine, mLine - 8),
+      Math.min(block.endLine, mLine + 8),
+    ]);
+  }
+  rawWindows.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of rawWindows) {
+    const last = merged[merged.length - 1];
+    if (last && s <= last[1] + 2) {
+      last[1] = Math.max(last[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+
+  let emitted = 0;
+  let prevEnd = block.startLine - 1;
+  let lastEmittedLine = block.startLine - 1;
+  for (const [s, e] of merged) {
+    if (emitted >= MAX_EXPANDED_SYMBOL_LINES) break;
+    if (s > prevEnd + 1 && prevEnd >= block.startLine) {
+      out.push(`    ... (omitted lines ${prevEnd + 1}-${s - 1})`);
+    }
+    for (let ln = s; ln <= e; ln++) {
+      if (emitted >= MAX_EXPANDED_SYMBOL_LINES) break;
+      emitLine(ln);
+      emitted += 1;
+      lastEmittedLine = ln;
+    }
+    prevEnd = e;
+  }
+  if (lastEmittedLine < block.endLine) {
+    out.push(`    ... (+${block.endLine - lastEmittedLine} more lines in symbol)`);
+  }
+  return out;
+}
+
+async function formatSymbolExpandedMatches(
+  files: FileMatches[],
+  displayFiles: FileMatches[],
+  baseCwd: string,
+  totalMatches: number,
+  truncated: boolean,
+): Promise<string> {
+  if (files.length === 0) {
+    return "(no matches)";
+  }
+  const targetFiles = files.slice(0, MAX_EXPANDED_FILES);
+  const fileBlocks = await Promise.all(
+    targetFiles.map(async (fm, idx): Promise<string> => {
+      const displayLabel = displayFiles[idx]?.file ?? fm.file;
+      const absPath = resolvePath(fm.file, baseCwd);
+      let normalized: string;
+      try {
+        const fileData = await readTextFile(absPath, MAX_EXPANDED_FILE_BYTES);
+        normalized = fileData.rawContent.replace(/\r\n/g, "\n");
+      } catch {
+        const lines = fm.lines.map((l) => {
+          const sep = l.isMatch ? ":" : "-";
+          return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+        });
+        return `${displayLabel}\n${lines.join("\n")}`;
+      }
+
+      const fileLines = normalized.split("\n");
+      if (normalized.endsWith("\n") && fileLines.length > 1) {
+        fileLines.pop();
+      }
+      if (fileLines.length === 0) {
+        return `${displayLabel}\n  (empty file)`;
+      }
+
+      const symbols = extractSymbols(absPath, normalized);
+      const matchedLineByNum = new Map<number, SearchLine>();
+      for (const l of fm.lines) {
+        if (l.isMatch && !matchedLineByNum.has(l.lineNumber)) {
+          matchedLineByNum.set(l.lineNumber, l);
+        }
+      }
+      const matchedLineNums = [...matchedLineByNum.keys()].sort((a, b) => a - b);
+
+      const symbolGroups = new Map<string, ExpandedBlock>();
+      const fallbackHits: number[] = [];
+
+      for (const ln of matchedLineNums) {
+        const sym = findInnermostEnclosingSymbol(symbols, ln);
+        const searchLine = matchedLineByNum.get(ln)!;
+        if (sym) {
+          const clampedEnd = Math.min(sym.endLine, fileLines.length);
+          const key = `${sym.startLine}:${clampedEnd}:${sym.kind}:${sym.name}`;
+          let group = symbolGroups.get(key);
+          if (!group) {
+            group = {
+              header: `  [${sym.kind}] ${sym.name} (L${sym.startLine}-L${clampedEnd})`,
+              startLine: sym.startLine,
+              endLine: clampedEnd,
+              matchLines: new Map<number, SearchLine>(),
+            };
+            symbolGroups.set(key, group);
+          }
+          group.matchLines.set(ln, searchLine);
+        } else {
+          fallbackHits.push(ln);
+        }
+      }
+
+      const blocks: ExpandedBlock[] = [...symbolGroups.values()];
+      if (fallbackHits.length > 0) {
+        const mergedFallbacks: Array<{
+          start: number;
+          end: number;
+          hits: Map<number, SearchLine>;
+        }> = [];
+        for (const ln of fallbackHits) {
+          const s = Math.max(1, ln - EXPAND_FALLBACK_RADIUS);
+          const e = Math.min(fileLines.length, ln + EXPAND_FALLBACK_RADIUS);
+          const searchLine = matchedLineByNum.get(ln)!;
+          const last = mergedFallbacks[mergedFallbacks.length - 1];
+          if (last && s <= last.end + 2) {
+            last.end = Math.max(last.end, e);
+            last.hits.set(ln, searchLine);
+          } else {
+            mergedFallbacks.push({
+              start: s,
+              end: e,
+              hits: new Map<number, SearchLine>([[ln, searchLine]]),
+            });
+          }
+        }
+        for (const fb of mergedFallbacks) {
+          blocks.push({
+            header: `  [lines L${fb.start}-L${fb.end}]`,
+            startLine: fb.start,
+            endLine: fb.end,
+            matchLines: fb.hits,
+          });
+        }
+      }
+
+      blocks.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+      const renderedLines: string[] = [displayLabel];
+      for (const block of blocks) {
+        renderedLines.push(...renderExpandedBlockLines(fileLines, block));
+      }
+      return renderedLines.join("\n");
+    }),
+  );
+
+  const extraFiles =
+    files.length > MAX_EXPANDED_FILES
+      ? `\n... [+${files.length - MAX_EXPANDED_FILES} more matched files omitted in expand="symbol" mode]`
+      : "";
+  const footer = truncated ? `\n... [truncated at ${totalMatches} matches]` : "";
+  return `${fileBlocks.join("\n")}${extraFiles}${footer}`;
 }
 
 interface TextCost {
@@ -2003,20 +2387,18 @@ function formatBudgetedContentSection(params: {
     const matchEntries: BudgetedLineEntry[] = [];
     const contextEntries: BudgetedLineEntry[] = [];
     let firstMatchLine: SearchLine | undefined;
-    for (const l of fm.lines) {
-      const sep = l.isMatch ? ":" : "-";
-      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+    for (const entryItem of formatFileLinesWithDuplicateFolding(fm.lines, contextLines)) {
       const entry: BudgetedLineEntry = {
-        lineNumber: l.lineNumber,
-        isMatch: l.isMatch,
-        formatted,
+        lineNumber: entryItem.lineNumber,
+        isMatch: entryItem.isMatch,
+        formatted: entryItem.formatted,
         cost: {
-          chars: 1 + formatted.length,
-          bytes: 1 + Buffer.byteLength(formatted, "utf8"),
+          chars: 1 + entryItem.formatted.length,
+          bytes: 1 + Buffer.byteLength(entryItem.formatted, "utf8"),
         },
       };
-      if (l.isMatch) {
-        if (!firstMatchLine) firstMatchLine = l;
+      if (entryItem.isMatch) {
+        if (!firstMatchLine) firstMatchLine = entryItem.sourceLine;
         matchEntries.push(entry);
       } else {
         contextEntries.push(entry);
@@ -2473,6 +2855,14 @@ async function executeSingleQuery(
         ),
       );
     }
+    if (query.expand !== undefined && query.expand !== "none" && query.expand !== "symbol") {
+      throw new Error(
+        withValidationExample(
+          "Invalid expand (expected 'none' or 'symbol')",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
     let targetStat;
     try {
@@ -2523,11 +2913,43 @@ async function executeSingleQuery(
           : "";
         return { header, text: `${header}\n${body}${footer}` };
       }
+      const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
+      const displayFiles = stripRedundantContentPrefix(
+        res.files,
+        query.path,
+        searchRoot,
+        baseCwd,
+        targetStat.isFile(),
+      );
+      if (query.expand === "symbol" && res.files.length > 0) {
+        const expandedBody = await formatSymbolExpandedMatches(
+          res.files,
+          displayFiles,
+          baseCwd,
+          res.totalMatches,
+          res.truncated,
+        );
+        const budgetSuffix = res.budgetExceeded
+          ? "\n... [scan budget reached — narrow 'path' or 'glob']"
+          : "";
+        return {
+          header,
+          text: `${header}\n${expandedBody}${budgetSuffix}`,
+          // Keep match-aware contentResult fallback so tight water-fill budgets
+          // preserve every match line instead of head-truncating preceding comments.
+          contentResult: {
+            files: displayFiles,
+            totalMatches: res.totalMatches,
+            truncated: res.truncated,
+            contextLines: 0,
+          },
+        };
+      }
       const formattedBody =
-        res.files.length === 0 && res.budgetExceeded
+        displayFiles.length === 0 && res.budgetExceeded
           ? "(no matches before scan budget reached — narrow 'path' or 'glob')"
-          : formatFileMatches(res.files, res.totalMatches, res.truncated) +
-            (res.budgetExceeded && res.files.length > 0
+          : formatFileMatches(displayFiles, res.totalMatches, res.truncated, contextLines) +
+            (res.budgetExceeded && displayFiles.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
       const text = `${header}\n${formattedBody}`;
@@ -2535,12 +2957,12 @@ async function executeSingleQuery(
         header,
         text,
         contentResult:
-          res.files.length > 0
+          displayFiles.length > 0
             ? {
-                files: res.files,
+                files: displayFiles,
                 totalMatches: res.totalMatches,
                 truncated: res.truncated,
-                contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+                contextLines,
               }
             : undefined,
       };

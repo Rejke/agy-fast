@@ -380,15 +380,20 @@ async function getGitSummary(
   } else {
     const countLabel = statusRes.truncated ? `${statusLines.length}+` : `${statusLines.length}`;
     const prefix = `Modified (${countLabel}): `;
-    const maxModifiedChars = 260;
-    const maxItems = 8;
+    const maxModifiedChars = 560;
+    const maxItems = 16;
+    const UNMERGED_STATUS_RE = /^(?:UU|AA|DD|AU|UA|DU|UD)\s/;
+    const orderedStatusLines = [
+      ...statusLines.filter((l) => UNMERGED_STATUS_RE.test(l)),
+      ...statusLines.filter((l) => !UNMERGED_STATUS_RE.test(l)),
+    ];
     const shown: string[] = [];
     let currentLen = prefix.length;
-    for (let i = 0; i < Math.min(statusLines.length, maxItems); i++) {
-      const raw = statusLines[i]!.trim();
+    for (let i = 0; i < Math.min(orderedStatusLines.length, maxItems); i++) {
+      const raw = orderedStatusLines[i]!.trim();
       const item = raw.length > 100 ? `${sliceSafeChars(raw, 97)}...` : raw;
       const sepLen = shown.length > 0 ? 2 : 0;
-      const remainingAfter = statusLines.length - (i + 1);
+      const remainingAfter = orderedStatusLines.length - (i + 1);
       const moreReserve =
         remainingAfter > 0 || statusRes.truncated ? ` (+${remainingAfter} more)`.length : 0;
       if (shown.length > 0 && currentLen + sepLen + item.length + moreReserve > maxModifiedChars) {
@@ -398,8 +403,8 @@ async function getGitSummary(
       currentLen += sepLen + item.length;
     }
     const more =
-      shown.length < statusLines.length
-        ? ` (+${statusLines.length - shown.length}${statusRes.truncated ? "+" : ""} more)`
+      shown.length < orderedStatusLines.length
+        ? ` (+${orderedStatusLines.length - shown.length}${statusRes.truncated ? "+" : ""} more)`
         : statusRes.truncated
           ? " (+more)"
           : "";

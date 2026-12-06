@@ -603,4 +603,87 @@ describe("agy-fast --cli direct runner", () => {
     assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
     assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
   });
+
+  it("supports --mode on search/check, --fail-fast on check, --context/--max-results on search, and zero-placeholder --help", async () => {
+    // 1. --help has concrete invocation path (no <plugin> placeholder) and copy-paste examples
+    const helpRes = await runCliSubprocess(["--help"], { cwd: tmpDir });
+    assert.equal(helpRes.code, 0);
+    assert.doesNotMatch(helpRes.stdout, /<plugin>/i);
+    assert.match(helpRes.stdout, /mcp-server\.mjs --cli/);
+    assert.match(helpRes.stdout, /--fail-fast/);
+    assert.match(helpRes.stdout, /--mode/);
+    assert.match(helpRes.stdout, /--verify/);
+
+    // 2. --cli search with --mode files_with_matches, --context, and --max-results
+    const modeSearch = await runCliSubprocess(
+      ["search", "--text", "export function", "--path", "src", "--mode", "files_with_matches", "--max-results", "1"],
+      { cwd: tmpDir },
+    );
+    assert.equal(modeSearch.code, 0, modeSearch.stderr);
+    assert.match(modeSearch.stdout, /src\/(?:math|greet)\.ts/);
+
+    const ctxSearch = await runCliSubprocess(
+      ["search", "--text", "return a + b", "--path", "src/math.ts", "--context", "1", "--mode=content"],
+      { cwd: tmpDir },
+    );
+    assert.equal(ctxSearch.code, 0, ctxSearch.stderr);
+    assert.match(ctxSearch.stdout, /export function add/);
+    assert.match(ctxSearch.stdout, /return a \+ b/);
+
+    const badSearchMode = await runCliSubprocess(
+      ["search", "--text", "add", "--mode", "invalid"],
+      { cwd: tmpDir },
+    );
+    assert.equal(badSearchMode.code, 1);
+    assert.match(badSearchMode.stderr, /Invalid --mode: invalid/);
+
+    // 3. --cli check with --mode full and --fail-fast --mode compact
+    const fullCheck = await runCliSubprocess(
+      ["check", "--mode", "full", 'node -e "console.log(\'MODE_FULL_OK\')"'],
+      { cwd: tmpDir },
+    );
+    assert.equal(fullCheck.code, 0, fullCheck.stderr);
+    assert.match(fullCheck.stdout, /MODE_FULL_OK/);
+
+    const failFastCheck = await runCliSubprocess(
+      [
+        "check",
+        "--fail-fast",
+        "--mode=compact",
+        'node -e "console.error(\'FF_ERR\'); process.exit(1)"',
+        'node -e "setTimeout(() => console.log(\'SHOULD_SKIP\'), 1500)"',
+      ],
+      { cwd: tmpDir },
+    );
+    assert.equal(failFastCheck.code, 1);
+    assert.match(failFastCheck.stdout, /FF_ERR/);
+    assert.doesNotMatch(failFastCheck.stdout, /SHOULD_SKIP/);
+
+    const badCheckMode = await runCliSubprocess(
+      ["check", "--mode", "bogus", 'node -e "process.exit(0)"'],
+      { cwd: tmpDir },
+    );
+    assert.equal(badCheckMode.code, 1);
+    assert.match(badCheckMode.stderr, /Invalid --mode for check: bogus/);
+
+    // 4. --cli edit --verify with inline --json
+    const editTarget = path.join(tmpDir, "src", "inline-verify.ts");
+    await fs.writeFile(editTarget, "export const n = 1;\n", "utf8");
+    const inlineEdit = await runCliSubprocess(
+      [
+        "edit",
+        "--verify",
+        'node -e "import(\'./src/inline-verify.ts\').catch(() => {}); console.log(\'INLINE_VERIFIED\')"',
+        "--json",
+        JSON.stringify({
+          edits: [{ path: "src/inline-verify.ts", hunks: [{ target: "n = 1", replacement: "n = 2" }] }],
+        }),
+      ],
+      { cwd: tmpDir },
+    );
+    assert.equal(inlineEdit.code, 0, inlineEdit.stderr);
+    assert.match(inlineEdit.stdout, /Applied edits to 1 file/);
+    assert.match(inlineEdit.stdout, /Verify \[PASS/);
+    assert.equal(await fs.readFile(editTarget, "utf8"), "export const n = 2;\n");
+  });
 });

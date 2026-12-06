@@ -631,6 +631,189 @@ function isUnambiguousTestPassLine(trimmed: string): boolean {
   return UNAMBIGUOUS_TEST_PASS_PATTERNS.some((re) => re.test(trimmed));
 }
 
+const VENDOR_STACK_FRAME_RE =
+  /^\s+at\s+.*(?:\bnode_modules[\\/]|node:internal\/|\(internal\/|\(node:)/;
+const ANY_STACK_FRAME_RE = /^\s+at\s+\S/;
+const ERROR_OR_WARN_LINE_RE =
+  /\b(?:ERROR|ERR!|FAIL(?:ED|URE|S)?|FATAL|PANIC|EXCEPTION|ASSERTION|WARN(?:ING)?|TIMEOUT|ABORTED|CRASH)\b|[✗✘×]/i;
+const FOLDABLE_DIAGNOSTIC_LOG_RE =
+  /^(?:\[?(?:WARN|WARNING|INFO|DEBUG|TRACE|NOTICE|DEPRECATION|DEPRECATED|HINT|NOTE)\]?[:\s]|warning:|note:|npm\s+(?:warn|notice|http)\b|pnpm\s+WARN\b)/i;
+const STRUCTURED_DATA_LINE_RE = /^\s*(?:[{}\[\]],?|"[^"]+"\s*:)/;
+
+function isFoldableSingleLineTestPass(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (CHECKMARK_SUMMARY_ALLOW_PATTERN.test(trimmed)) return false;
+  if (ERROR_OR_WARN_LINE_RE.test(trimmed)) return false;
+  if (isUnambiguousTestPassLine(trimmed)) return true;
+  const { prefix, inner } = stripMonorepoPrefix(trimmed);
+  if (
+    prefix &&
+    !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner) &&
+    !ERROR_OR_WARN_LINE_RE.test(inner) &&
+    isUnambiguousTestPassLine(inner)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministic O(N) zero-signal-loss log compressor for verbose command output:
+ * 1. Collapses >= 3 consecutive `node_modules/` or `node:internal/` stack frames
+ *    (preserves every project stack frame, and keeps leading frames if no project frame
+ *    preceded the run so symlinked workspace packages under node_modules never vanish).
+ * 2. Folds consecutive identical non-structured lines (>= 3x) and high-frequency repeated
+ *    diagnostic/log/warning lines (>= 4x) without touching JSON/structured data.
+ * 3. Folds runs of >= 6 consecutive clean single-line test-pass lines when not in
+ *    failure-preservation mode (never folding errors, warnings, or summary lines).
+ */
+export function compressNoisyCommandOutput(
+  text: string,
+  options: { preserveFailures?: boolean } = {},
+): {
+  text: string;
+  compressed: boolean;
+} {
+  if (!text) return { text, compressed: false };
+  const inputLines = text.split("\n");
+  if (inputLines.length < 3) return { text, compressed: false };
+
+  let changed = false;
+
+  // Pass 1: Collapse >= 3 consecutive vendor/internal stack frames.
+  // If no non-vendor project frame preceded the run (e.g., `node --preserve-symlinks`
+  // running workspace code through `node_modules/<pkg>`), keep the first 2 frames intact.
+  const afterFrames: string[] = [];
+  let sawProjectFrameRecently = false;
+  for (let i = 0; i < inputLines.length; ) {
+    const line = inputLines[i]!;
+    if (!VENDOR_STACK_FRAME_RE.test(line)) {
+      if (ANY_STACK_FRAME_RE.test(line)) {
+        sawProjectFrameRecently = true;
+      } else if (line.trim().length > 0 && !/^\s/.test(line)) {
+        sawProjectFrameRecently = false;
+      }
+      afterFrames.push(line);
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < inputLines.length && VENDOR_STACK_FRAME_RE.test(inputLines[i]!)) {
+      i++;
+    }
+    const runLen = i - start;
+    if (sawProjectFrameRecently && runLen >= 3) {
+      const indentMatch = /^(\s*)/.exec(inputLines[start]!);
+      const indent = indentMatch ? indentMatch[1]! : "    ";
+      afterFrames.push(`${indent}[... ${runLen} internal/node_modules frames collapsed]`);
+      changed = true;
+    } else if (!sawProjectFrameRecently && runLen >= 6) {
+      // Preserve top 2 frames in case they are symlinked workspace frames under node_modules
+      afterFrames.push(inputLines[start]!);
+      afterFrames.push(inputLines[start + 1]!);
+      const indentMatch = /^(\s*)/.exec(inputLines[start]!);
+      const indent = indentMatch ? indentMatch[1]! : "    ";
+      afterFrames.push(`${indent}[... ${runLen - 2} internal/node_modules frames collapsed]`);
+      changed = true;
+    } else {
+      for (let j = start; j < i; j++) afterFrames.push(inputLines[j]!);
+    }
+  }
+
+  // Pass 2a: Fold >= 3 consecutive identical non-empty, non-structured lines
+  const afterConsec: string[] = [];
+  for (let i = 0; i < afterFrames.length; ) {
+    const cur = afterFrames[i]!;
+    if (!cur.trim() || STRUCTURED_DATA_LINE_RE.test(cur)) {
+      afterConsec.push(cur);
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < afterFrames.length && afterFrames[j] === cur) {
+      j++;
+    }
+    const runLen = j - i;
+    if (runLen >= 3) {
+      afterConsec.push(cur);
+      afterConsec.push(`[... repeated ${runLen - 1}x]`);
+      changed = true;
+    } else {
+      for (let k = i; k < j; k++) afterConsec.push(afterFrames[k]!);
+    }
+    i = j;
+  }
+
+  // Pass 2b: Fold high-frequency non-consecutive identical DIAGNOSTIC log/warning lines (>= 4x).
+  // Strictly limited to recognized log/warning prefixes so structured JSON/YAML/tables/code
+  // are never altered or corrupted.
+  const isFoldableDiagLine = (line: string): boolean => {
+    const t = line.trim();
+    return (
+      t.length >= 16 &&
+      !t.startsWith("[... ") &&
+      !STRUCTURED_DATA_LINE_RE.test(line) &&
+      FOLDABLE_DIAGNOSTIC_LOG_RE.test(t)
+    );
+  };
+  const lineFreq = new Map<string, number>();
+  for (const line of afterConsec) {
+    if (isFoldableDiagLine(line)) {
+      lineFreq.set(line, (lineFreq.get(line) ?? 0) + 1);
+    }
+  }
+  const seenHighFreq = new Set<string>();
+  const afterFreq: string[] = [];
+  for (const line of afterConsec) {
+    const freq = isFoldableDiagLine(line) ? (lineFreq.get(line) ?? 0) : 0;
+    if (freq >= 4) {
+      if (!seenHighFreq.has(line)) {
+        seenHighFreq.add(line);
+        afterFreq.push(line);
+        afterFreq.push(`[... repeated ${freq - 1}x in output]`);
+        changed = true;
+      }
+      continue;
+    }
+    afterFreq.push(line);
+  }
+
+  // Pass 3: Fold >= 6 consecutive unambiguous single-line test-pass lines (skipped inside failing commands)
+  const afterPassFold: string[] = [];
+  if (options.preserveFailures) {
+    afterPassFold.push(...afterFreq);
+  } else {
+    for (let i = 0; i < afterFreq.length; ) {
+      if (!isFoldableSingleLineTestPass(afterFreq[i]!)) {
+        afterPassFold.push(afterFreq[i]!);
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < afterFreq.length && isFoldableSingleLineTestPass(afterFreq[i]!)) {
+        i++;
+      }
+      const runLen = i - start;
+      if (runLen >= 6) {
+        afterPassFold.push(afterFreq[start]!);
+        afterPassFold.push(afterFreq[start + 1]!);
+        afterPassFold.push(`[... ${runLen - 3} passed lines folded]`);
+        afterPassFold.push(afterFreq[i - 1]!);
+        changed = true;
+      } else {
+        for (let j = start; j < i; j++) afterPassFold.push(afterFreq[j]!);
+      }
+    }
+  }
+
+  if (!changed) return { text, compressed: false };
+  const result = afterPassFold.join("\n");
+  return result.length < text.length
+    ? { text: result, compressed: true }
+    : { text, compressed: false };
+}
+
 const MIN_FOLD_RUN_LINES = 4;
 const PROTECTED_TAIL_LINES = 15;
 

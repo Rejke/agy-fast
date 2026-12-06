@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
 import {
   runBatchSearch,
@@ -51,31 +52,33 @@ export function resolveCliToolAlias(name: string | undefined): CliCanonicalTool 
   return TOOL_ALIASES[name.trim().toLowerCase()] ?? null;
 }
 
+function resolveCliInvocationPrefix(): string {
+  const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
+  if (entry.endsWith("mcp-server.mjs")) {
+    return `node ${/\s/.test(entry) ? `"${entry}"` : entry}`;
+  }
+  return "agy-fast-mcp";
+}
+
 export function formatCliUsage(): string {
+  const bin = resolveCliInvocationPrefix();
   return [
-    "agy-fast direct CLI mode (for Swarm workers, scripts, and non-MCP environments)",
-    "",
-    "Usage:",
-    "  node <plugin>/dist/mcp-server.mjs --cli <command> [options] [args...]",
+    "agy-fast direct CLI mode (for subagents, swarm workers & scripts)",
+    `Usage: ${bin} --cli <search|outline|slice|edit|check> [options] [args...]`,
     "",
     "Commands (aliases):",
-    "  outline | quick_outline <file...> [--filter <pat>] [--cwd <dir>] [--max-chars <N>]",
-    "  slice   | read_slices   <path:start-end,...|path::sym> [--symbol|-s <path::sym>] [--outline <file>] [--filter <pat>] [--cwd <dir>]",
-    "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
-    "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
-    "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
-    "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
-    "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
-    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
+    "  search  (batch_search)  --text|-t <p> [--regex|-r|--glob|-g|--fuzzy|-f|--git <p>] [--path|-p <dir>] [--mode|--output-mode content|files_with_matches|count] [--expand none|symbol] [--context|-C <N>] [--max-results <N>] [-i] [--multiline]",
+    "  outline (quick_outline) <file...> [--filter <pat>] [--cwd <dir>]",
+    "  slice   (read_slices)   <path:s-e|path::sym> [--symbol|-s <path::sym>] [--outline|-o <file>] [--filter <pat>]",
+    "  edit    (apply_edits)   [--verify <cmd>] [--best-effort] [--dry-run] [--diff] (--from-file <f.json> | --json '<json>' | --stdin)",
+    "  check   (run_checks)    <cmd...> [--mode|--output-mode compact|full] [--compact|--full] [--fail-fast] [--concurrency <N>] [--timeout <sec>]",
     "",
-    "JSON input (works for every command using the exact MCP tool schema):",
-    "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
-    "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
-    "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
-    "  --cwd <dir>             Override working directory (defaults to shell CWD)",
-    "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 9600 bytes)",
+    "Global: --cwd <dir>  --max-chars <N> (<=9600B)  --json '<json>'  --from-file <f.json>  --stdin",
+    "Examples:",
+    `  ${bin} --cli search --text foo --glob "src/*.ts" --mode files_with_matches`,
+    `  ${bin} --cli slice src/app.ts::main src/app.ts:1-40`,
+    `  ${bin} --cli edit --verify "npm test" --json '{"edits":[{"path":"a.ts","hunks":[{"target":"old","replacement":"new"}]}]}'`,
+    `  ${bin} --cli check --fail-fast --mode compact "npm run typecheck" "npm test"`,
   ].join("\n");
 }
 
@@ -222,6 +225,7 @@ interface SearchQueryModifiers {
   maxResults?: number;
   caseSensitive?: boolean;
   multiline?: boolean;
+  expand?: "none" | "symbol";
 }
 
 function applySearchModifiers(
@@ -250,6 +254,9 @@ function applySearchModifiers(
       : {}),
     ...(mods.multiline !== undefined && q.multiline === undefined
       ? { multiline: mods.multiline }
+      : {}),
+    ...(mods.expand !== undefined && q.expand === undefined
+      ? { expand: mods.expand }
       : {}),
   };
 }
@@ -281,9 +288,11 @@ const VALUE_LONG_FLAGS = new Set([
   "--file-type",
   "--glob-filter",
   "--output-mode",
+  "--mode",
   "--sort-by",
   "--context",
   "--max-results",
+  "--expand",
   "--outline",
   "--symbol",
   "--filter",
@@ -335,13 +344,13 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
+    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --mode --output-mode --sort-by --context -C --max-results --expand -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --filter --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --symbol -s --filter --max-chars --json --file --from-file --stdin",
   apply_edits:
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks:
-    "--cwd --compact --full --fail-fast --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin",
+    "--cwd --compact --full --fail-fast --mode --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin",
 };
 
 interface ParsedCliOptions {
@@ -523,10 +532,10 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pendingMods.glob = consumeValue();
         continue;
       }
-      if (arg === "--output-mode") {
+      if (arg === "--output-mode" || arg === "--mode") {
         const mode = consumeValue();
         if (mode !== "content" && mode !== "files_with_matches" && mode !== "count") {
-          throw new Error(`Invalid --output-mode: ${mode}`);
+          throw new Error(`Invalid ${arg}: ${mode}`);
         }
         pendingMods.outputMode = mode;
         continue;
@@ -545,6 +554,14 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--max-results") {
         pendingMods.maxResults = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--expand") {
+        const expand = consumeValue().trim().toLowerCase();
+        if (expand !== "none" && expand !== "symbol") {
+          throw new Error(`Invalid --expand: ${expand} (expected none or symbol)`);
+        }
+        pendingMods.expand = expand;
         continue;
       }
       if (arg === "--ignore-case" || arg === "-i") {
@@ -586,10 +603,10 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         opts.failFast = true;
         continue;
       }
-      if (arg === "--output-mode") {
+      if (arg === "--output-mode" || arg === "--mode") {
         const mode = consumeValue();
         if (mode !== "compact" && mode !== "full") {
-          throw new Error(`Invalid --output-mode for check: ${mode}`);
+          throw new Error(`Invalid ${arg} for check: ${mode}`);
         }
         opts.outputMode = mode;
         continue;

@@ -1770,4 +1770,196 @@ describe("batch_search", () => {
       await fs.rm(noiseDir, { recursive: true, force: true });
     }
   });
+
+  it("groups large glob outputs by directory, folds duplicate match lines, and trims redundant query.path prefixes without spilling", async () => {
+    const denseDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-dense-search-"));
+    try {
+      for (const sub of ["tools", "guards", "prompts", "evals"]) {
+        const dir = path.join(denseDir, "external", "partner", "api", "src", "agent", sub);
+        await fs.mkdir(dir, { recursive: true });
+        for (let i = 1; i <= 10; i++) {
+          await fs.writeFile(
+            path.join(dir, `${sub}-handler-${String(i).padStart(2, "0")}.ts`),
+            `export const ${sub}${i} = ${i};\n`,
+            "utf8",
+          );
+        }
+      }
+      const dupBase = path.join(denseDir, "external", "sw-coach", "api", "src", "features");
+      await fs.mkdir(dupBase, { recursive: true });
+      for (let f = 1; f <= 3; f++) {
+        const lines: string[] = [`// file ${f}`];
+        for (let k = 0; k < 5; k++) {
+          lines.push(`const x${k} = ${k};`, "registerFeatureTool(", `  "t_${f}_${k}",`, ");");
+        }
+        await fs.writeFile(path.join(dupBase, `mod-${f}.ts`), `${lines.join("\n")}\n`, "utf8");
+      }
+
+      const res = await runBatchSearch({
+        cwd: denseDir,
+        queries: [
+          { type: "glob", path: "external/partner/api/src/agent", pattern: "**/*", maxResults: 100 },
+          { type: "text", path: "external/sw-coach/api/src", pattern: "registerFeatureTool(", maxResults: 50 },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 9_600);
+      assert.doesNotMatch(res.text, /Full output saved:/);
+      // Glob query grouped by relative subdir without repeating external/partner/api/src/agent/ 40 times
+      assert.match(res.text, /tools\/: tools-handler-01\.ts/);
+      assert.match(res.text, /guards\/: guards-handler-01\.ts/);
+      assert.match(res.text, /evals-handler-10\.ts/);
+      // Text query folded 5 identical lines per file into comma-separated line numbers and trimmed redundant path prefix
+      assert.match(res.text, /features\/mod-1\.ts/);
+      assert.match(res.text, /3,7,11,15,19: registerFeatureTool\(/);
+
+      // Context lines > 0 must NOT fold duplicate match lines
+      const ctxRes = await runBatchSearch({
+        cwd: denseDir,
+        queries: [
+          { type: "text", path: "external/sw-coach/api/src/features/mod-1.ts", pattern: "registerFeatureTool(", contextLines: 1 },
+        ],
+      });
+      assert.equal(ctxRes.isError, false);
+      assert.match(ctxRes.text, /  3: registerFeatureTool\(/);
+      assert.match(ctxRes.text, /  7: registerFeatureTool\(/);
+    } finally {
+      await fs.rm(denseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("expands enclosing symbol bodies with expand='symbol', deduplicates multi-hits, caps huge symbols, and falls back to +-6 lines", async () => {
+    const expDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-expand-sym-"));
+    try {
+      await fs.writeFile(
+        path.join(expDir, "tunnel.ts"),
+        [
+          "export const TOP_LEVEL_MARKER = 123;",
+          "export const topAdj = 456;",
+          "",
+          "export function handleTunnel(id: string): number {",
+          "  const firstHit = 'NEEDLE_DUP';",
+          "  const bodySentinel = 4500;",
+          "  const secondHit = 'NEEDLE_DUP';",
+          "  return id.length + bodySentinel + firstHit.length + secondHit.length;",
+          "}",
+          "",
+          "export function hugeFunction(n: number): number {",
+          ...Array.from({ length: 70 }, (_, i) => `  const step_${i + 1} = ${i + 1};`),
+          "  const HUGE_TARGET_MARKER = step_50 + n;",
+          ...Array.from({ length: 20 }, (_, i) => `  const tail_${i + 1} = ${i + 1};`),
+          "  return HUGE_TARGET_MARKER;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(expDir, "bypass.rs"),
+        [
+          "pub fn reconcile_rules(epoch: &mut u64) -> u64 {",
+          "    let rust_sentinel = *epoch + 1;",
+          "    *epoch = rust_sentinel;",
+          "    *epoch",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(expDir, "auth.py"),
+        [
+          "def resolve_sso(claim):",
+          "    py_sentinel = verify_nonce(claim)",
+          "    return py_sentinel",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      // Nested subdir test: verify expand="symbol" still reads disk cleanly when query.path triggers prefix stripping
+      await fs.mkdir(path.join(expDir, "external", "partner", "src"), { recursive: true });
+      await fs.writeFile(
+        path.join(expDir, "external", "partner", "src", "a.ts"),
+        "export function alphaDeep() {\n  const deepA = 'DEEP_SYM_HIT';\n  return deepA + '_BODY_A';\n}\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(expDir, "external", "partner", "src", "b.ts"),
+        "export function betaDeep() {\n  const deepB = 'DEEP_SYM_HIT';\n  return deepB + '_BODY_B';\n}\n",
+        "utf8",
+      );
+
+      const res = await runBatchSearch({
+        cwd: expDir,
+        queries: [
+          { type: "text", path: "tunnel.ts", pattern: "NEEDLE_DUP", expand: "symbol" },
+          { type: "text", path: "tunnel.ts", pattern: "TOP_LEVEL_MARKER", expand: "symbol" },
+          { type: "text", path: "tunnel.ts", pattern: "HUGE_TARGET_MARKER", expand: "symbol" },
+          { type: "text", path: "bypass.rs", pattern: "reconcile_rules", expand: "symbol" },
+          { type: "text", path: "auth.py", pattern: "resolve_sso", expand: "symbol" },
+          { type: "text", path: "external/partner/src", pattern: "DEEP_SYM_HIT", expand: "symbol" },
+        ],
+      });
+
+      assert.equal(res.isError, false, res.text);
+      const handleHeaders = res.text.match(/\[function\] handleTunnel/g) ?? [];
+      assert.equal(handleHeaders.length, 1, `Expected 1 deduplicated handleTunnel block:\n${res.text}`);
+      assert.match(res.text, /const bodySentinel = 4500;/);
+      assert.match(res.text, /\[lines L1-L7\]/);
+      assert.match(res.text, /export const topAdj = 456;/);
+      assert.match(res.text, /\[function\] hugeFunction/);
+      assert.match(res.text, /omitted lines/);
+      assert.match(res.text, /HUGE_TARGET_MARKER/);
+      assert.match(res.text, /rust_sentinel = \*epoch \+ 1/);
+      assert.match(res.text, /py_sentinel = verify_nonce\(claim\)/);
+      assert.match(res.text, /_BODY_A/);
+      assert.match(res.text, /_BODY_B/);
+
+      // Regression (C5): col-280 match is preserved inside expand="symbol" AND tight budget preserves match line
+      await fs.writeFile(
+        path.join(expDir, "long280.ts"),
+        `export function longFn() {\n  const s = "${"x".repeat(280)}SURE_MATCH";\n  return s;\n}\n`,
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(expDir, "comments.ts"),
+        [
+          "export function heavyComments() {",
+          ...Array.from({ length: 22 }, (_, i) => `  // comment ${i + 1} ${"c".repeat(45)}`),
+          "  const L25_NEEDLE = 1;",
+          "  return L25_NEEDLE;",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const colRes = await runBatchSearch({
+        cwd: expDir,
+        queries: [{ type: "text", path: "long280.ts", pattern: "SURE_MATCH", expand: "symbol" }],
+      });
+      assert.match(colRes.text, /SURE_MATCH/);
+
+      const tightRes = await runBatchSearch({
+        cwd: expDir,
+        maxChars: 750,
+        queries: [
+          { type: "text", path: "comments.ts", pattern: "L25_NEEDLE", expand: "symbol" },
+          { type: "text", path: "long280.ts", pattern: "SURE_MATCH", expand: "symbol" },
+        ],
+      });
+      assert.match(tightRes.text, /L25_NEEDLE/);
+      assert.match(tightRes.text, /SURE_MATCH/);
+
+      // Regression (MED): long lines differing after col 160 must NOT be folded into 1,2:
+      await fs.writeFile(
+        path.join(expDir, "dupclip.ts"),
+        `const a = "NEEDLE ${"q".repeat(280)} ONE";\nconst b = "NEEDLE ${"q".repeat(280)} TWO";\n`,
+        "utf8",
+      );
+      const dupClipRes = await runBatchSearch({
+        cwd: expDir,
+        queries: [{ type: "text", path: "dupclip.ts", pattern: "NEEDLE" }],
+      });
+      assert.doesNotMatch(dupClipRes.text, /1,2:/);
+    } finally {
+      await fs.rm(expDir, { recursive: true, force: true });
+    }
+  });
 });

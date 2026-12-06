@@ -1324,4 +1324,78 @@ describe("session-start hook", () => {
       await fs.rm(tmpRuleWs, { recursive: true, force: true });
     }
   });
+
+  it("shows up to 16 dirty files with conflict-first ordering and emits a concrete resolved CLI hint within 1500B", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ss-dense-"));
+    try {
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, "Makefile"),
+        "build:\n\techo build\nbench:\n\techo bench\nclean:\n\techo clean\n",
+        "utf8",
+      );
+      for (let i = 1; i <= 12; i++) {
+        await fs.writeFile(path.join(dir, "src", `f_${String(i).padStart(2, "0")}.ts`), "export const a = 1;\n", "utf8");
+      }
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+      execFileSync("git", ["add", "."], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+      for (let i = 1; i <= 12; i++) {
+        await fs.writeFile(path.join(dir, "src", `f_${String(i).padStart(2, "0")}.ts`), "export const a = 2;\n", "utf8");
+      }
+
+      const hookRes = await runHook(JSON.stringify({ cwd: dir }));
+      assert.equal(hookRes.code, 0);
+      const msg: string = JSON.parse(hookRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(msg);
+      assert.ok(Buffer.byteLength(msg, "utf8") <= 1500, `Exceeded 1500B: ${Buffer.byteLength(msg, "utf8")}`);
+      for (let i = 1; i <= 12; i++) {
+        assert.ok(msg.includes(`f_${String(i).padStart(2, "0")}.ts`), `Missing dirty file f_${String(i).padStart(2, "0")}.ts`);
+      }
+      assert.match(msg, /Makefile targets: build, bench, clean/);
+      assert.match(msg, /CLI: node .*mcp-server\.mjs --cli <search\|outline\|slice\|edit\|check>/);
+      assert.doesNotMatch(msg, /<plugin>/);
+
+      // Verify unmerged conflict markers (UU/AA/DD) are prioritized ahead of regular modified files
+      const conflictSnap = await buildWorkspaceSnapshot(dir, {
+        gitExec: async (_bin, args) => {
+          if (args.includes("status")) {
+            return {
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              durationMs: 5,
+              stdout: [
+                "## main",
+                ...Array.from({ length: 18 }, (_, i) => ` M src/regular_${String(i + 1).padStart(2, "0")}.ts`),
+                "UU src/conflict_critical.ts",
+                "AA src/conflict_added.ts",
+              ].join("\n") + "\n",
+              stderr: "",
+              truncated: false,
+            };
+          }
+          return {
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            durationMs: 5,
+            stdout: "abc1234 init\n",
+            stderr: "",
+            truncated: false,
+          };
+        },
+      });
+      assert.ok(conflictSnap);
+      const conflictIdx = conflictSnap.indexOf("UU src/conflict_critical.ts");
+      const regularIdx = conflictSnap.indexOf("M src/regular_01.ts");
+      assert.ok(conflictIdx !== -1, "Expected UU conflict file to be shown");
+      assert.ok(regularIdx !== -1, "Expected regular modified file to be shown");
+      assert.ok(conflictIdx < regularIdx, "Expected unmerged conflict files to appear before regular modified files");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -173,10 +173,25 @@ async function main(): Promise<void> {
       return;
     }
 
+    const mcpServerPath = path.join(pluginDir, "dist", "mcp-server.mjs");
+    const formatShellCliPath = (p: string): string => {
+      if (process.platform === "win32") {
+        return /[\s"&|<>^%!]/.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p;
+      }
+      return /[^A-Za-z0-9_./:@%+=,-]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : p;
+    };
+    const fullCliHint = `CLI: node ${formatShellCliPath(mcpServerPath)} --cli <search|outline|slice|edit|check>`;
+    const cliHint =
+      Buffer.byteLength(fullCliHint, "utf8") <= 320
+        ? fullCliHint
+        : "CLI: agy-fast-mcp --cli <search|outline|slice|edit|check>";
+    const cliHintBytes = Buffer.byteLength(cliHint, "utf8") + 1;
+    const snapshotBudgetBytes = Math.max(256, MAX_SNAPSHOT_BYTES - cliHintBytes);
+
     const [snapshot, oversizedRuleFiles] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
-        maxChars: MAX_SNAPSHOT_BYTES,
-        maxBytes: MAX_SNAPSHOT_BYTES,
+        maxChars: snapshotBudgetBytes,
+        maxBytes: snapshotBudgetBytes,
         gitTimeoutMs: 800,
       }),
       detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => []),
@@ -254,7 +269,7 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
+    const trailingNotices = [cliHint, ruleLimitNotice, compatNotice, updateNotice].filter(
       (n): n is string => Boolean(n),
     );
     let messageText = snapshot;

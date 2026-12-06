@@ -19,6 +19,7 @@ import {
   withNonInteractiveGitEnv,
 } from "../src/utils/exec-utils.js";
 import {
+  compressNoisyCommandOutput,
   fitSectionsToByteBudget,
   sliceSafeCharsTail,
   sliceUtf8BytesTail,
@@ -1327,9 +1328,9 @@ describe("run_checks", () => {
     const elapsedMs = Date.now() - start;
     assert.equal(ffRes.isError, false);
     assert.ok(elapsedMs < 3500, `Expected failFast to abort quickly (<3500ms), took ${elapsedMs}ms`);
-    assert.match(ffRes.text, /1 failed, 2 skipped \(failFast\)/);
+    assert.match(ffRes.text, /1 failed, 1 aborted \(failFast\), 1 skipped \(failFast\)/);
     assert.match(ffRes.text, /BOOM_FAIL/);
-    assert.match(ffRes.text, /\[SKIPPED\] slow-inflight \(failFast\)/);
+    assert.match(ffRes.text, /\[ABORTED\] slow-inflight \(failFast after \d+ms\)/);
     assert.match(ffRes.text, /\[SKIPPED\] queued-cmd \(failFast\)/);
 
     // Stringified JSON command object recovery + compact multiline command echo
@@ -1354,5 +1355,120 @@ describe("run_checks", () => {
     assert.match(recoverRes.text, /\(5 lines\)/);
     // All-passing diagnostic full mode must NOT burn bytes on the compact-mode tip
     assert.doesNotMatch(recoverRes.text, /Tip: omit outputMode/);
+  });
+
+  it("compresses noisy full-mode run_checks logs losslessly (vendor frames, repeated lines, pass ticks) without spilling", async () => {
+    // Direct unit test of compressNoisyCommandOutput
+    const rawNoisy = [
+      ...Array.from({ length: 12 }, (_, i) => `✓ spec_${i + 1} passed (1ms)`),
+      "Tests: 12 passed, 0 failed (50ms)",
+      ...Array.from({ length: 10 }, () => "WARN [deprecated] legacy-api: migrate now"),
+      "WARN src/auth.ts:88 unused token",
+      "AssertionError: EXPECTED_EPOCH_MISMATCH at src/runtime/driver.ts:312",
+      "    at reconcile (src/runtime/reconcile.ts:44:11)",
+      ...Array.from(
+        { length: 8 },
+        (_, i) => `    at worker (/app/node_modules/vitest/dist/chunk-${i}.js:10:5)`,
+      ),
+    ].join("\n");
+    const comp = compressNoisyCommandOutput(rawNoisy);
+    assert.equal(comp.compressed, true);
+    assert.match(comp.text, /✓ spec_1 passed/);
+    assert.match(comp.text, /✓ spec_2 passed/);
+    assert.match(comp.text, /\[\.\.\. 9 passed lines folded\]/);
+    assert.match(comp.text, /✓ spec_12 passed/);
+    assert.match(comp.text, /Tests: 12 passed, 0 failed/);
+    assert.match(comp.text, /WARN \[deprecated\] legacy-api: migrate now\n\[\.\.\. repeated 9x\]/);
+    assert.match(comp.text, /WARN src\/auth\.ts:88 unused token/);
+    assert.match(comp.text, /AssertionError: EXPECTED_EPOCH_MISMATCH/);
+    assert.match(comp.text, /at reconcile \(src\/runtime\/reconcile\.ts:44:11\)/);
+    assert.match(comp.text, /\[\.\.\. 8 internal\/node_modules frames collapsed\]/);
+
+    // End-to-end run_checks(outputMode="full") with >11KB noisy output fits inline with ZERO spill
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-noise-full-"));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, "tests.mjs"),
+        `for (let i = 1; i <= 90; i++) console.log("✓ test_" + i + " passed (1ms)");\nconsole.log("Tests: 90 passed, 0 failed");\n`,
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "lint.mjs"),
+        `for (let i = 1; i <= 45; i++) console.log("WARN [deprecated] legacy-api: migrate");\nconsole.log("WARN src/db.ts:142 unclosed pool");\n`,
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "fail.mjs"),
+        `console.error("AssertionError: BOOM_CODE");\nconsole.error("    at appFn (src/app.ts:12:3)");\nfor (let i = 1; i <= 35; i++) console.error("    at run (/srv/node_modules/vitest/w" + i + ".js:1:1)");\nprocess.exit(1);\n`,
+        "utf8",
+      );
+      const res = await runChecks({
+        cwd: tmpDir,
+        outputMode: "full",
+        commands: [
+          { name: "tests", command: `${nodeBin} tests.mjs` },
+          { name: "lint", command: `${nodeBin} lint.mjs` },
+          { name: "fail", command: `${nodeBin} fail.mjs` },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 9_600);
+      assert.doesNotMatch(res.text, /Full output saved:/);
+      assert.doesNotMatch(res.text, /\[truncated: folded/);
+      assert.match(res.text, /Tests: 90 passed, 0 failed/);
+      assert.match(res.text, /WARN src\/db\.ts:142 unclosed pool/);
+      assert.match(res.text, /AssertionError: BOOM_CODE/);
+      assert.match(res.text, /at appFn \(src\/app\.ts:12:3\)/);
+
+      // Priority fair-share budgeting: FAIL command gets priority over huge unique PASS output
+      const prioRes = await runChecks({
+        cwd: tmpDir,
+        outputMode: "full",
+        maxChars: 1400,
+        commands: [
+          {
+            name: "huge-pass",
+            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.log('PASS_ROW_' + i + '_' + 'p'.repeat(40))"`,
+          },
+          {
+            name: "real-fail",
+            command: `${nodeBin} -e "console.error('FAIL_PRIORITY_HEAD'); for (let i = 0; i < 12; i++) console.error('FAIL_DETAIL_' + i); console.error('FAIL_PRIORITY_TAIL'); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(prioRes.isError, false);
+      assert.ok(prioRes.text.length <= 1400);
+      assert.match(prioRes.text, /FAIL_PRIORITY_HEAD/);
+      assert.match(prioRes.text, /FAIL_PRIORITY_TAIL/);
+
+      // Regression (C1/C2/MED): never corrupt repeated JSON fields, never fold ERROR checkmark lines,
+      // and never drop symlinked workspace frames when no non-node_modules frame precedes them.
+      const jsonPretty = JSON.stringify(
+        Array.from({ length: 8 }, (_, i) => ({ id: i + 1, payload: "x".repeat(160) })),
+        null,
+        2,
+      );
+      const jsonComp = compressNoisyCommandOutput(jsonPretty);
+      assert.equal(jsonComp.compressed, false, "Structured JSON must not be folded by Pass 2b");
+      assert.equal(jsonComp.text, jsonPretty);
+
+      const errCheckLines = Array.from({ length: 12 }, (_, i) =>
+        i === 4 ? "✓ task 5 ERROR actual failure" : `✓ task ${i + 1} passed (1ms)`,
+      ).join("\n");
+      const errComp = compressNoisyCommandOutput(errCheckLines, { preserveFailures: true });
+      assert.match(errComp.text, /ERROR actual failure/);
+      assert.doesNotMatch(errComp.text, /passed lines folded/);
+      const errPassMode = compressNoisyCommandOutput(errCheckLines);
+      assert.match(errPassMode.text, /ERROR actual failure/);
+
+      const symOnlyFrames = [
+        "Error: SYMLINK_PKG_BOOM",
+        ...Array.from({ length: 4 }, (_, i) => `    at pkg (/app/node_modules/my-pkg/f${i}.js:${i + 1}:1)`),
+      ].join("\n");
+      const symComp = compressNoisyCommandOutput(symOnlyFrames, { preserveFailures: true });
+      assert.match(symComp.text, /my-pkg\/f0\.js/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

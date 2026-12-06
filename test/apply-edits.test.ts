@@ -586,7 +586,7 @@ describe("apply_edits", () => {
   it("detects line-drifted exact matches, bounds wide-range failure snippets, and filters Spring/Pino verify noise", async () => {
     const bigPath = path.join(tmpDir, "drift.ts");
     const lines = [
-      ...Array.from({ length: 85 }, (_, i) => `const filler_${i + 1} = ${i + 1};`),
+      ...Array.from({ length: 535 }, (_, i) => `const filler_${i + 1} = ${i + 1};`),
       "function targetBlock() {",
       "  const answer = 42;",
       "  return answer;",
@@ -594,7 +594,7 @@ describe("apply_edits", () => {
     ];
     await fs.writeFile(bigPath, lines.join("\n") + "\n", "utf8");
 
-    // 1. Exact target exists outside startLine..endLine -> reports exact drifted line
+    // 1. Exact target exists outside startLine..endLine (>500 lines drift) -> reports exact drifted line
     const driftRes = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -612,10 +612,10 @@ describe("apply_edits", () => {
       ],
     });
     assert.equal(driftRes.isError, true);
-    assert.match(driftRes.text, /Exact match found outside range at L86-L87/);
-    assert.match(driftRes.text, /use startLine: 86, endLine: 87 or omit both bounds/i);
+    assert.match(driftRes.text, /Exact match found outside range at L536-L537/);
+    assert.match(driftRes.text, /use startLine: 536, endLine: 537 or omit both bounds/i);
 
-    // 2. Wide range (>26 lines) mismatch uses closest-region snippet instead of dumping 85 lines
+    // 2. Wide range (>26 lines) mismatch uses closest-region snippet instead of dumping 535 lines
     const wideRes = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -624,7 +624,7 @@ describe("apply_edits", () => {
           hunks: [
             {
               startLine: 1,
-              endLine: 89,
+              endLine: 539,
               target: "function targetBlock() {\n  const answer = 999;",
               replacement: "function targetBlock() {\n  const answer = 100;",
             },
@@ -633,7 +633,7 @@ describe("apply_edits", () => {
       ],
     });
     assert.equal(wideRes.isError, true);
-    assert.match(wideRes.text, /Closest match near line 86/);
+    assert.match(wideRes.text, /Closest match near line 536/);
     assert.ok(wideRes.text.length < 1500, `Expected compact hint, got ${wideRes.text.length} chars`);
 
     // 3. Verify compact output strips Pino level:30 JSON noise + Maven Help footer and preserves Spring Description + Caused by
@@ -1232,8 +1232,8 @@ describe("apply_edits", () => {
       "const blockA = 1;", // L20
       "const blockB = 2;", // L21
       "const blockC = 3;", // L22
-      ...Array.from({ length: 40 }, (_, i) => `const farPad_${i + 1} = ${i + 1};`),
-      "const far_single_1 = 1;", // L63 (distance 58 > 50 from L1-L5)
+      ...Array.from({ length: 500 }, (_, i) => `const farPad_${i + 1} = ${i + 1};`),
+      "const far_single_1 = 1;", // L523 (distance 518 > 500 from L1-L5)
     ];
     await fs.writeFile(rangeFile, lines.join("\n") + "\n", "utf8");
 
@@ -1278,7 +1278,7 @@ describe("apply_edits", () => {
     assert.match(multiWithNl.text, /Exact match found outside range at L10-L12, L20-L22 —/);
     assert.doesNotMatch(multiWithNl.text, /L10-L13/);
 
-    // 3. Single-line target WITHOUT trailing newline beyond drift window -> L63 (NOT L63-L63)
+    // 3. Single-line target WITHOUT trailing newline beyond drift window -> L523 (NOT L523-L523)
     const singleNoNl = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -1296,10 +1296,10 @@ describe("apply_edits", () => {
       ],
     });
     assert.equal(singleNoNl.isError, true);
-    assert.match(singleNoNl.text, /Exact match found outside range at L63 —/);
-    assert.doesNotMatch(singleNoNl.text, /L63-L63/);
+    assert.match(singleNoNl.text, /Exact match found outside range at L523 —/);
+    assert.doesNotMatch(singleNoNl.text, /L523-L523/);
 
-    // 4. Single-line target WITH trailing newline beyond drift window -> L63 (NOT L63-L64)
+    // 4. Single-line target WITH trailing newline beyond drift window -> L523 (NOT L523-L524)
     const singleWithNl = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -1317,8 +1317,8 @@ describe("apply_edits", () => {
       ],
     });
     assert.equal(singleWithNl.isError, true);
-    assert.match(singleWithNl.text, /Exact match found outside range at L63 —/);
-    assert.doesNotMatch(singleWithNl.text, /L63-L64/);
+    assert.match(singleWithNl.text, /Exact match found outside range at L523 —/);
+    assert.doesNotMatch(singleWithNl.text, /L523-L524/);
 
     // 5. Ambiguous multi-line match without startLine/endLine reports full ranges
     const ambigMulti = await runApplyEdits({
@@ -1363,7 +1363,7 @@ describe("apply_edits", () => {
     const failRel = `${longSegment}/failing_target_component.ts`;
     const failAbs = path.join(batchDir, failRel);
     const failLines = [
-      ...Array.from({ length: 65 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+      ...Array.from({ length: 525 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
       "export function criticalWidget() {",
       "  const mode = 'production';",
       "  return mode;",
@@ -1396,7 +1396,7 @@ describe("apply_edits", () => {
     );
     assert.match(res.text, /Partial edit applied \(48\/49 file\(s\) written; 1 file\(s\) failed/);
     assert.match(res.text, /Failed \(retry all intended edits for these failed files; skip applied files\):/);
-    assert.match(res.text, /Exact match found outside range at L66-L69/);
+    assert.match(res.text, /Exact match found outside range at L526-L529/);
     assert.match(res.text, /\.\.\. \(\+\d+ more applied file\(s\) omitted; total 48 written\)/);
     assert.match(res.text, /Verify skipped/);
     assert.doesNotMatch(res.text, /SHOULD_NOT_RUN/);
@@ -2673,10 +2673,10 @@ describe("apply_edits", () => {
         "export function beta() {", // L48
         "  return 'beta_v1';", // L49
         "}", // L50
-        ...Array.from({ length: 50 }, (_, i) => `const tail_${i + 1} = ${i + 1};`),
-        "export function farAway() {", // L101
-        "  return 'far_v1';", // L102
-        "}", // L103
+        ...Array.from({ length: 500 }, (_, i) => `const tail_${i + 1} = ${i + 1};`),
+        "export function farAway() {", // L551
+        "  return 'far_v1';", // L552
+        "}", // L553
       ];
       await fs.writeFile(f, lines.join("\n") + "\n", "utf8");
 
@@ -2747,7 +2747,7 @@ describe("apply_edits", () => {
       assert.equal(replaceAllRes.isError, true);
       assert.match(replaceAllRes.text, /Exact match found outside range at L14/);
 
-      // 4. Unique match farther than 50 lines (L101 vs L1-L40 = 61 lines) must NOT auto-recover
+      // 4. Unique match farther than 500 lines (L551 vs L1-L40 = 511 lines) must NOT auto-recover
       const farRes = await runApplyEdits({
         cwd: driftDir,
         edits: [
@@ -2765,7 +2765,7 @@ describe("apply_edits", () => {
         ],
       });
       assert.equal(farRes.isError, true);
-      assert.match(farRes.text, /Exact match found outside range at L101-L103/);
+      assert.match(farRes.text, /Exact match found outside range at L551-L553/);
 
       // 5. Two hunks whose recovered spans overlap must still fail overlap validation
       const overlapRes = await runApplyEdits({
@@ -2871,8 +2871,8 @@ describe("apply_edits", () => {
       assert.match(openEndedRes.text, /auto-shifted L30\+->L2/);
       assert.equal(await fs.readFile(shortFile, "utf8"), "const s1 = 1;\nconst s2 = 22;\nconst s3 = 3;\n");
 
-      // 8. Exact 50 vs 51 line boundary check (match at L101-L103: endLine=51 -> drift=50 OK; endLine=50 -> drift=51 rejected)
-      const boundary51Res = await runApplyEdits({
+      // 8. Exact 500 vs 501 line boundary check (match at L551-L553: endLine=51 -> drift=500 OK; endLine=50 -> drift=501 rejected)
+      const boundary501Res = await runApplyEdits({
         cwd: driftDir,
         dryRun: true,
         edits: [
@@ -2889,10 +2889,10 @@ describe("apply_edits", () => {
           },
         ],
       });
-      assert.equal(boundary51Res.isError, true);
-      assert.match(boundary51Res.text, /Exact match found outside range at L101-L103/);
+      assert.equal(boundary501Res.isError, true);
+      assert.match(boundary501Res.text, /Exact match found outside range at L551-L553/);
 
-      const boundary50Res = await runApplyEdits({
+      const boundary500Res = await runApplyEdits({
         cwd: driftDir,
         dryRun: true,
         edits: [
@@ -2909,8 +2909,8 @@ describe("apply_edits", () => {
           },
         ],
       });
-      assert.equal(boundary50Res.isError, false, boundary50Res.text);
-      assert.match(boundary50Res.text, /auto-shifted L1-51->L101-L103/);
+      assert.equal(boundary500Res.isError, false, boundary500Res.text);
+      assert.match(boundary500Res.text, /auto-shifted L1-51->L551-L553/);
     } finally {
       await fs.rm(driftDir, { recursive: true, force: true });
     }
@@ -3561,5 +3561,149 @@ describe("apply_edits", () => {
     assert.match(strictRes.text, /Atomic edit aborted \(0 files modified\)/);
     assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 2;\n");
     assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 2;\n");
+  });
+
+  it("auto-recovers in-file unique drift up to 500 lines, emits overlapping-hunk snippets, and runs compound verifyCommands with failFast", async () => {
+    const subDir = path.join(tmpDir, "compound-super-ops");
+    await fs.mkdir(subDir, { recursive: true });
+
+    // 1. In-file unique drift of 185 lines (<= 500) auto-recovers cleanly
+    const driftLines = Array.from({ length: 520 }, (_, i) => `const row_${i + 1} = ${i + 1};`);
+    driftLines[409] = "export function computeTimeout(n: number): number {";
+    driftLines[410] = "  return Math.min(n * 100, 3000);";
+    driftLines[411] = "}";
+    await fs.writeFile(path.join(subDir, "driver.ts"), `${driftLines.join("\n")}\n`, "utf8");
+
+    const driftOk = await runApplyEdits({
+      cwd: subDir,
+      edits: [
+        {
+          path: "driver.ts",
+          hunks: [
+            {
+              startLine: 210,
+              endLine: 225,
+              target: "export function computeTimeout(n: number): number {\n  return Math.min(n * 100, 3000);\n}",
+              replacement: "export function computeTimeout(n: number): number {\n  return Math.min(n * 100, 4500);\n}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(driftOk.isError, false, driftOk.text);
+    assert.match(driftOk.text, /auto-shifted L210-225->L410-L412/);
+    assert.match(await fs.readFile(path.join(subDir, "driver.ts"), "utf8"), /4500/);
+
+    // 2. Overlapping hunks emit exact numbered file snippet spanning combined region
+    await fs.writeFile(
+      path.join(subDir, "overlap.ts"),
+      "const head = 0;\nconst alphaCfg = 1;\nconst sharedMidCfg = 2;\nconst betaCfg = 3;\nconst tail = 4;\n",
+      "utf8",
+    );
+    const ovRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [
+        {
+          path: "overlap.ts",
+          hunks: [
+            { target: "const alphaCfg = 1;\nconst sharedMidCfg = 2;", replacement: "const alphaCfg = 10;" },
+            { target: "const sharedMidCfg = 2;\nconst betaCfg = 3;", replacement: "const betaCfg = 30;" },
+          ],
+        },
+      ],
+    });
+    assert.equal(ovRes.isError, true);
+    assert.match(ovRes.text, /overlap near line/);
+    assert.match(ovRes.text, /2: const alphaCfg = 1;/);
+    assert.match(ovRes.text, /4: const betaCfg = 3;/);
+
+    // 3. Compound edit + multi-check verifyCommands (passing + failFast abort)
+    await fs.writeFile(path.join(subDir, "app.mjs"), "export const val = 41;\n", "utf8");
+    const passRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [
+        { path: "app.mjs", hunks: [{ target: "41", replacement: "42" }] },
+        { path: "created.mjs", create: "export const tag = 'ok';\n", overwrite: true },
+      ],
+      verifyCommands: [
+        { name: "c1", command: `${JSON.stringify(process.execPath)} -e "import('./app.mjs').then(m => { if (m.val !== 42) process.exit(1); console.log('C1_OK'); })"` },
+        { name: "c2", command: `${JSON.stringify(process.execPath)} -e "import('./created.mjs').then(m => { if (m.tag !== 'ok') process.exit(1); console.log('C2_OK'); })"` },
+      ],
+    });
+    assert.equal(passRes.isError, false, passRes.text);
+    assert.match(passRes.text, /Checks: 2\/2 passed/);
+
+    const t0 = Date.now();
+    const failRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [{ path: "created.mjs", create: "export const tag = 'v2';\n", overwrite: true }],
+      verifyCommands: [
+        { name: "boom", command: `${JSON.stringify(process.execPath)} -e "console.error('VC_BOOM'); process.exit(1)"` },
+        { name: "slow", command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('SLOW_DONE'), 2000)"` },
+      ],
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(failRes.isError, true);
+    assert.match(failRes.text, /VC_BOOM/);
+    assert.doesNotMatch(failRes.text, /SLOW_DONE/);
+    assert.ok(elapsedMs < 1500, `Expected failFast abort <1500ms, took ${elapsedMs}ms`);
+
+    // 4. Cannot combine verify and verifyCommands
+    const conflictRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [{ path: "app.mjs", hunks: [{ target: "42", replacement: "43" }] }],
+      verify: "echo ok",
+      verifyCommands: [{ command: "echo ok" }],
+    });
+    assert.equal(conflictRes.isError, true);
+    assert.match(conflictRes.text, /Cannot combine 'verify' and 'verifyCommands'/);
+
+    // 5. Regression (C4): one-sided endLine=10 MUST NOT activate 500-line drift recovery onto L250
+    const adminLines = Array.from({ length: 260 }, (_, i) => `const r_${i + 1} = ${i + 1};`);
+    adminLines[249] = "const ADMIN_SETTING = 0;";
+    await fs.writeFile(path.join(subDir, "admin.ts"), `${adminLines.join("\n")}\n`, "utf8");
+    const oneSidedRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [
+        {
+          path: "admin.ts",
+          hunks: [{ target: "const ADMIN_SETTING = 0;", replacement: "const ADMIN_SETTING = 1;", endLine: 10 }],
+        },
+      ],
+    });
+    assert.equal(oneSidedRes.isError, true);
+    assert.match(await fs.readFile(path.join(subDir, "admin.ts"), "utf8"), /ADMIN_SETTING = 0;/);
+
+    // 6. Regression (C3): verifyCommands with default verifyFailFast runs sequentially (check-2 never runs!)
+    const markerFile = path.join(subDir, "seq-marker.txt");
+    const seqFailRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [{ path: "created.mjs", create: "export const tag = 'v3';\n", overwrite: true }],
+      verifyCommands: [
+        { name: "first", command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => process.exit(1), 100)"` },
+        { name: "second", command: `${JSON.stringify(process.execPath)} -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"` },
+      ],
+    });
+    assert.equal(seqFailRes.isError, true);
+    assert.match(seqFailRes.text, /\[SKIPPED\] second \(failFast\)/);
+    await assert.rejects(fs.access(markerFile));
+
+    // 7. Regression (MED): overlap snippet centers on actual overlap line (L190) even for L1-200 vs L190-220
+    const bigOv = Array.from({ length: 240 }, (_, i) => `const ov_${i + 1} = ${i + 1};`);
+    await fs.writeFile(path.join(subDir, "big-ov.ts"), `${bigOv.join("\n")}\n`, "utf8");
+    const bigOvRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [
+        {
+          path: "big-ov.ts",
+          hunks: [
+            { target: bigOv.slice(0, 200).join("\n"), replacement: "x" },
+            { target: bigOv.slice(189, 220).join("\n"), replacement: "y" },
+          ],
+        },
+      ],
+    });
+    assert.equal(bigOvRes.isError, true);
+    assert.match(bigOvRes.text, /190: const ov_190 = 190;/);
   });
 });

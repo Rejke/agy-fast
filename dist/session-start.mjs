@@ -999,15 +999,20 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
   } else {
     const countLabel = statusRes.truncated ? `${statusLines.length}+` : `${statusLines.length}`;
     const prefix = `Modified (${countLabel}): `;
-    const maxModifiedChars = 260;
-    const maxItems = 8;
+    const maxModifiedChars = 560;
+    const maxItems = 16;
+    const UNMERGED_STATUS_RE = /^(?:UU|AA|DD|AU|UA|DU|UD)\s/;
+    const orderedStatusLines = [
+      ...statusLines.filter((l) => UNMERGED_STATUS_RE.test(l)),
+      ...statusLines.filter((l) => !UNMERGED_STATUS_RE.test(l))
+    ];
     const shown = [];
     let currentLen = prefix.length;
-    for (let i = 0; i < Math.min(statusLines.length, maxItems); i++) {
-      const raw = statusLines[i].trim();
+    for (let i = 0; i < Math.min(orderedStatusLines.length, maxItems); i++) {
+      const raw = orderedStatusLines[i].trim();
       const item = raw.length > 100 ? `${sliceSafeChars(raw, 97)}...` : raw;
       const sepLen = shown.length > 0 ? 2 : 0;
-      const remainingAfter = statusLines.length - (i + 1);
+      const remainingAfter = orderedStatusLines.length - (i + 1);
       const moreReserve = remainingAfter > 0 || statusRes.truncated ? ` (+${remainingAfter} more)`.length : 0;
       if (shown.length > 0 && currentLen + sepLen + item.length + moreReserve > maxModifiedChars) {
         break;
@@ -1015,7 +1020,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
       shown.push(item);
       currentLen += sepLen + item.length;
     }
-    const more = shown.length < statusLines.length ? ` (+${statusLines.length - shown.length}${statusRes.truncated ? "+" : ""} more)` : statusRes.truncated ? " (+more)" : "";
+    const more = shown.length < orderedStatusLines.length ? ` (+${orderedStatusLines.length - shown.length}${statusRes.truncated ? "+" : ""} more)` : statusRes.truncated ? " (+more)" : "";
     parts.push(`${prefix}${shown.join(", ")}${more}`);
   }
   if (logLines.length > 0) {
@@ -2242,10 +2247,21 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
+    const mcpServerPath = path6.join(pluginDir, "dist", "mcp-server.mjs");
+    const formatShellCliPath = (p) => {
+      if (process.platform === "win32") {
+        return /[\s"&|<>^%!]/.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p;
+      }
+      return /[^A-Za-z0-9_./:@%+=,-]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : p;
+    };
+    const fullCliHint = `CLI: node ${formatShellCliPath(mcpServerPath)} --cli <search|outline|slice|edit|check>`;
+    const cliHint = Buffer.byteLength(fullCliHint, "utf8") <= 320 ? fullCliHint : "CLI: agy-fast-mcp --cli <search|outline|slice|edit|check>";
+    const cliHintBytes = Buffer.byteLength(cliHint, "utf8") + 1;
+    const snapshotBudgetBytes = Math.max(256, MAX_SNAPSHOT_BYTES - cliHintBytes);
     const [snapshot, oversizedRuleFiles] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
-        maxChars: MAX_SNAPSHOT_BYTES,
-        maxBytes: MAX_SNAPSHOT_BYTES,
+        maxChars: snapshotBudgetBytes,
+        maxBytes: snapshotBudgetBytes,
         gitTimeoutMs: 800
       }),
       detectOversizedWorkspaceRuleFiles(workspaceDir).catch(() => [])
@@ -2299,7 +2315,7 @@ async function main() {
       compatNotice = formatSessionStartCompatNotice(hostCompat);
     } catch {
     }
-    const trailingNotices = [ruleLimitNotice, compatNotice, updateNotice].filter(
+    const trailingNotices = [cliHint, ruleLimitNotice, compatNotice, updateNotice].filter(
       (n) => Boolean(n)
     );
     let messageText = snapshot;

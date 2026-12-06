@@ -12,6 +12,7 @@ import { MCP_CALL_BUDGET_SEC, runShellCommandAsync, type ExecResult } from "../u
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
+  compressNoisyCommandOutput,
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
   formatCompactCommandOutputWithMeta,
@@ -57,10 +58,12 @@ interface NormalizedCommand {
 
 interface CheckRunOutcome {
   spec: NormalizedCommand;
-  /** null when the call budget ran out or failFast skipped the command before it could start. */
+  /** null when the call budget ran out or failFast skipped/aborted the command. */
   result: ExecResult | null;
   passed: boolean;
   skippedByFailFast?: boolean;
+  abortedByFailFast?: boolean;
+  abortedDurationMs?: number;
 }
 
 const CHECK_SPEC_ALLOWED_KEYS = new Set(["name", "command", "cwd", "timeoutSec"]);
@@ -405,7 +408,13 @@ export async function runChecks(
         signal: abortController?.signal,
       });
       if (result.aborted) {
-        return { spec, result: null, passed: false, skippedByFailFast: true };
+        return {
+          spec,
+          result: null,
+          passed: false,
+          abortedByFailFast: true,
+          abortedDurationMs: result.durationMs,
+        };
       }
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
       if (!passed && abortController && !abortController.signal.aborted) {
@@ -418,11 +427,16 @@ export async function runChecks(
 
   const passedCount = outcomes.filter((o) => o.passed).length;
   const skippedCount = outcomes.filter((o) => o.skippedByFailFast).length;
-  const notRunCount = outcomes.filter((o) => !o.result && !o.skippedByFailFast).length;
-  const failedCount = outcomes.length - passedCount - notRunCount - skippedCount;
+  const abortedCount = outcomes.filter((o) => o.abortedByFailFast).length;
+  const notRunCount = outcomes.filter(
+    (o) => !o.result && !o.skippedByFailFast && !o.abortedByFailFast,
+  ).length;
+  const failedCount =
+    outcomes.length - passedCount - notRunCount - skippedCount - abortedCount;
 
   const counts = [`${passedCount}/${outcomes.length} passed`];
   if (failedCount > 0) counts.push(`${failedCount} failed`);
+  if (abortedCount > 0) counts.push(`${abortedCount} aborted (failFast)`);
   if (skippedCount > 0) counts.push(`${skippedCount} skipped (failFast)`);
   if (notRunCount > 0) {
     counts.push(
@@ -445,17 +459,21 @@ export async function runChecks(
     spec: NormalizedCommand,
     availChars: number,
     skippedByFailFast = false,
+    abortedByFailFast = false,
+    abortedDurationMs?: number,
   ): string => {
-    const baseHeader = skippedByFailFast
-      ? `## [SKIPPED] ${spec.name} (failFast)`
-      : `## [NOT RUN] ${spec.name}`;
-    const totalPending = Math.max(1, notRunCount + skippedCount);
+    const baseHeader = abortedByFailFast
+      ? `## [ABORTED] ${spec.name} (failFast after ${abortedDurationMs ?? 0}ms)`
+      : skippedByFailFast
+        ? `## [SKIPPED] ${spec.name} (failFast)`
+        : `## [NOT RUN] ${spec.name}`;
+    const totalPending = Math.max(1, notRunCount + skippedCount + abortedCount);
     const notRunBudgetTotal =
       failedCount > 0
         ? Math.min(availChars, Math.floor(availChars * 0.35))
         : availChars;
     const perNotRunShare = Math.floor(notRunBudgetTotal / totalPending);
-    if (skippedByFailFast) {
+    if (skippedByFailFast || abortedByFailFast) {
       return baseHeader.length <= perNotRunShare || perNotRunShare < 16
         ? baseHeader
         : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
@@ -511,10 +529,17 @@ export async function runChecks(
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
     outputMode === "full"
-      ? outcomes.map(({ spec, result, passed, skippedByFailFast }) => {
-          if (!result) {
-            return { notRun: true as const, spec, skippedByFailFast: Boolean(skippedByFailFast) };
-          }
+      ? outcomes.map(
+          ({ spec, result, passed, skippedByFailFast, abortedByFailFast, abortedDurationMs }) => {
+            if (!result) {
+              return {
+                notRun: true as const,
+                spec,
+                skippedByFailFast: Boolean(skippedByFailFast),
+                abortedByFailFast: Boolean(abortedByFailFast),
+                abortedDurationMs,
+              };
+            }
           const badge = result.error
             ? "ERROR"
             : result.timedOut
@@ -537,6 +562,7 @@ export async function runChecks(
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
             notRun: false as const,
+            passed,
             spec,
             headerLine,
             fullPrefix,
@@ -544,6 +570,7 @@ export async function runChecks(
             fullBlock,
             charSize: fullBlock.length,
             byteSize: Buffer.byteLength(fullBlock, "utf8"),
+            compressedBody: undefined as string | undefined,
           };
         })
       : null;
@@ -656,7 +683,13 @@ export async function runChecks(
       // to rich commands) combined with single-pass Head-Tail folding + header capping.
       const rawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
-          const block = formatNotRunBlock(entry.spec, availChars, entry.skippedByFailFast);
+          const block = formatNotRunBlock(
+            entry.spec,
+            availChars,
+            entry.skippedByFailFast,
+            entry.abortedByFailFast,
+            entry.abortedDurationMs,
+          );
           return {
             notRun: true as const,
             block,
@@ -669,8 +702,35 @@ export async function runChecks(
 
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const willTruncateFull =
+      const rawOverBudget =
         totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+
+      // When combined full output exceeds budget, first apply lossless O(N) noise compression
+      // (repeated lines, pass-tick runs, vendor stack frames) BEFORE any head-tail truncation or spill.
+      const workingEntries = rawOverBudget
+        ? rawEntries.map((entry) => {
+            if (entry.notRun) return entry;
+            if (entry.compressedBody === undefined) {
+              entry.compressedBody = compressNoisyCommandOutput(entry.rawBody, {
+                preserveFailures: !entry.passed,
+              }).text;
+            }
+            if (entry.compressedBody === entry.rawBody) return entry;
+            const fullBlock = `${entry.fullPrefix}${entry.compressedBody}`;
+            return {
+              ...entry,
+              rawBody: entry.compressedBody,
+              fullBlock,
+              charSize: fullBlock.length,
+              byteSize: Buffer.byteLength(fullBlock, "utf8"),
+            };
+          })
+        : rawEntries;
+
+      const totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const willTruncateFull =
+        totalWorkingChars > availChars || totalWorkingBytes > availBytes;
       const canReserveFullTip =
         willTruncateFull &&
         failedCount > 0 &&
@@ -680,16 +740,68 @@ export async function runChecks(
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
 
-      const fullCharBudgets = computeWaterFillBudgets(
-        rawEntries.map((e) => e.charSize),
-        Math.max(0, availChars - reserveTipChars),
+      const poolChars = Math.max(0, availChars - reserveTipChars);
+      const poolBytes = Math.max(0, availBytes - reserveTipBytes);
+
+      const allocatePriorityBudgets = (
+        sizes: number[],
+        totalPool: number,
+      ): number[] => {
+        if (!willTruncateFull || failedCount === 0 || passedCount === 0) {
+          return computeWaterFillBudgets(sizes, totalPool);
+        }
+        const failIdx: number[] = [];
+        const passIdx: number[] = [];
+        const otherIdx: number[] = [];
+        let otherDemand = 0;
+        let failDemand = 0;
+        let passDemand = 0;
+        for (let i = 0; i < workingEntries.length; i++) {
+          const e = workingEntries[i]!;
+          const sz = sizes[i] ?? 0;
+          if (e.notRun) {
+            otherIdx.push(i);
+            otherDemand += sz;
+          } else if (e.passed) {
+            passIdx.push(i);
+            passDemand += sz;
+          } else {
+            failIdx.push(i);
+            failDemand += sz;
+          }
+        }
+        const remainingPool = Math.max(0, totalPool - otherDemand);
+        const failFloor = Math.floor(remainingPool * 0.65);
+        const failPool = Math.min(
+          failDemand,
+          Math.max(failFloor, remainingPool - passDemand),
+        );
+        const passPool = Math.max(0, remainingPool - failPool);
+        const failAllocs = computeWaterFillBudgets(
+          failIdx.map((i) => sizes[i] ?? 0),
+          failPool,
+        );
+        const passAllocs = computeWaterFillBudgets(
+          passIdx.map((i) => sizes[i] ?? 0),
+          passPool,
+        );
+        const out = new Array<number>(sizes.length).fill(0);
+        for (const i of otherIdx) out[i] = sizes[i] ?? 0;
+        for (let k = 0; k < failIdx.length; k++) out[failIdx[k]!] = failAllocs[k] ?? 0;
+        for (let k = 0; k < passIdx.length; k++) out[passIdx[k]!] = passAllocs[k] ?? 0;
+        return out;
+      };
+
+      const fullCharBudgets = allocatePriorityBudgets(
+        workingEntries.map((e) => e.charSize),
+        poolChars,
       );
-      const fullByteBudgets = computeWaterFillBudgets(
-        rawEntries.map((e) => e.byteSize),
-        Math.max(0, availBytes - reserveTipBytes),
+      const fullByteBudgets = allocatePriorityBudgets(
+        workingEntries.map((e) => e.byteSize),
+        poolBytes,
       );
 
-      blocks = rawEntries.map((entry, idx) => {
+      blocks = workingEntries.map((entry, idx) => {
         if (entry.notRun) return entry.block;
         const charShare = fullCharBudgets[idx] ?? 0;
         const byteShare = fullByteBudgets[idx] ?? 0;
@@ -732,9 +844,16 @@ export async function runChecks(
       let passBytes = 0;
 
       for (let i = 0; i < outcomes.length; i++) {
-        const { spec, result, skippedByFailFast } = outcomes[i]!;
+        const { spec, result, skippedByFailFast, abortedByFailFast, abortedDurationMs } =
+          outcomes[i]!;
         if (!result) {
-          const block = formatNotRunBlock(spec, availChars, Boolean(skippedByFailFast));
+          const block = formatNotRunBlock(
+            spec,
+            availChars,
+            Boolean(skippedByFailFast),
+            Boolean(abortedByFailFast),
+            abortedDurationMs,
+          );
           blocks[i] = block;
           notRunChars += block.length;
           notRunBytes += Buffer.byteLength(block, "utf8");
@@ -1003,12 +1122,21 @@ function buildRunChecksSpillContent(
   outcomes: CheckRunOutcome[],
 ): string {
   const sections: string[] = [summaryHeader];
-  for (const { spec, result, passed, skippedByFailFast } of outcomes) {
+  for (const {
+    spec,
+    result,
+    passed,
+    skippedByFailFast,
+    abortedByFailFast,
+    abortedDurationMs,
+  } of outcomes) {
     if (!result) {
       sections.push(
-        skippedByFailFast
-          ? `## [SKIPPED] ${spec.name} (failFast)\n$ ${spec.command}`
-          : `## [NOT RUN] ${spec.name}\n$ ${spec.command}`,
+        abortedByFailFast
+          ? `## [ABORTED] ${spec.name} (failFast after ${abortedDurationMs ?? 0}ms)\n$ ${spec.command}`
+          : skippedByFailFast
+            ? `## [SKIPPED] ${spec.name} (failFast)\n$ ${spec.command}`
+            : `## [NOT RUN] ${spec.name}\n$ ${spec.command}`,
       );
       continue;
     }
