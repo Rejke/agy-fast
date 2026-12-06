@@ -67,7 +67,7 @@ export function formatCliUsage(): string {
     `Usage: ${bin} --cli <search|outline|slice|edit|check> [options] [args...]`,
     "",
     "Commands (aliases):",
-    "  search  (batch_search)  --text|-t <p> [--regex|-r|--glob|-g|--fuzzy|-f|--git <p>] [--path|-p <dir>] [--mode|--output-mode content|files_with_matches|count] [--expand none|symbol] [--context|-C <N>] [--max-results <N>] [-i] [--multiline]",
+    "  search  (batch_search)  --text|-t <p> [--regex|-r|--glob|-g|--fuzzy|-f|--git <p>] [--path|-p <dir>] [--mode|--output-mode content|files_with_matches|count] [--expand auto|none|symbol] [--context|-C <N>] [--max-results <N>] [-i] [--multiline]",
     "  outline (quick_outline) <file...> [--filter <pat>] [--cwd <dir>]",
     "  slice   (read_slices)   <path:s-e|path::sym> [--symbol|-s <path::sym>] [--outline|-o <file>] [--filter <pat>]",
     "  edit    (apply_edits)   [--verify <cmd>] [--best-effort] [--dry-run] [--diff] (--from-file <f.json> | --json '<json>' | --stdin)",
@@ -225,7 +225,7 @@ interface SearchQueryModifiers {
   maxResults?: number;
   caseSensitive?: boolean;
   multiline?: boolean;
-  expand?: "none" | "symbol";
+  expand?: "auto" | "none" | "symbol";
 }
 
 function applySearchModifiers(
@@ -558,8 +558,8 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--expand") {
         const expand = consumeValue().trim().toLowerCase();
-        if (expand !== "none" && expand !== "symbol") {
-          throw new Error(`Invalid --expand: ${expand} (expected none or symbol)`);
+        if (expand !== "auto" && expand !== "none" && expand !== "symbol") {
+          throw new Error(`Invalid --expand: ${expand} (expected auto, none, or symbol)`);
         }
         pendingMods.expand = expand;
         continue;

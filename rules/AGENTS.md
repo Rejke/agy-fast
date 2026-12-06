@@ -7,9 +7,9 @@
 | `1–2` files `<=800L` or known ranges | `read_file` (parallel, `<=200L`/call; no 3+ re-reads) |
 | Symbol bodies by name | `read_slices(symbols: ["path::fn,Cls.m"])` |
 | Map `>=3` large files (`>300L`) or `1` `>800L` | `quick_outline` (`3–8` files, or `filter` up to 40) |
-| `>=2` `text`/`regex`/`glob`/`fuzzy`/`git` queries | `batch_search` (pack all; `expand: "symbol"` or `read_slices(symbols)` gets enclosing symbol bodies in 1 turn; broad: `files_with_matches`/`count`) |
-| `>=2` hunks/files (`edit`/`create`), or 1-file edit/create + `verify`/`verifyCommands` | `apply_edits` (no parallel `edit_file`/`write_file`; `bestEffort` auto `>=3` files; omit unique bounds) |
-| `>=2` independent shell cmds or `>10KB` logs | `run_checks` (`compact` default; `full` for stdout; `failFast: true` for CI; 1 short cmd → `run_command`) |
+| `>=2` `text`/`regex`/`glob`/`fuzzy`/`git` queries | `batch_search` (pack all; auto-expands surgical hits to enclosing symbols, `expand: "symbol"` for wider hits; broad: `files_with_matches`/`count`) |
+| `>=2` hunks/files, OR any edit/create + build/test (`verify`/`verifyCommands`) | `apply_edits` (NEVER 2 turns of `edit_file`/`write_file` → `run_command`/`run_checks`; `bestEffort` auto `>=3`; omit unique bounds) |
+| `>=2` independent shell cmds or `>10KB` logs | `run_checks` (NEVER `outputMode: "full"` on builds/tests — omit for `compact`; `full` only for diagnostic stdout; `failFast: true` for CI) |
 
 ## Hygiene
 - Explicit `cwd` & plain `toolSummary`; never parallel-call the same `agy-fast` tool twice; no solo `update_steps`.

@@ -1958,6 +1958,29 @@ describe("batch_search", () => {
         queries: [{ type: "text", path: "dupclip.ts", pattern: "NEEDLE" }],
       });
       assert.doesNotMatch(dupClipRes.text, /1,2:/);
+
+      // Zero-opt-in expand='auto' default: auto-expands surgical hits on >=30L real files without any flag,
+      // while expand='none' disables it cleanly.
+      const autoLines = [
+        ...Array.from({ length: 35 }, (_, i) => `export const pad_${i} = ${i};`),
+        "export function autoExpandedTarget(id: string): number {",
+        "  const AUTO_BODY_SENTINEL = 777;",
+        "  return id.length + AUTO_BODY_SENTINEL;",
+        "}",
+      ].join("\n");
+      await fs.writeFile(path.join(expDir, "real_service.ts"), `${autoLines}\n`, "utf8");
+      const autoRes = await runBatchSearch({
+        cwd: expDir,
+        queries: [{ type: "text", path: "real_service.ts", pattern: "autoExpandedTarget" }],
+      });
+      assert.match(autoRes.text, /\[function\] autoExpandedTarget/);
+      assert.match(autoRes.text, /AUTO_BODY_SENTINEL = 777/);
+
+      const optOutRes = await runBatchSearch({
+        cwd: expDir,
+        queries: [{ type: "text", path: "real_service.ts", pattern: "autoExpandedTarget", expand: "none" }],
+      });
+      assert.doesNotMatch(optOutRes.text, /AUTO_BODY_SENTINEL = 777/);
     } finally {
       await fs.rm(expDir, { recursive: true, force: true });
     }

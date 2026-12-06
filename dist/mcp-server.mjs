@@ -1972,14 +1972,15 @@ var ANY_STACK_FRAME_RE = /^\s+at\s+\S/;
 var ERROR_OR_WARN_LINE_RE = /\b(?:ERROR|ERR!|FAIL(?:ED|URE|S)?|FATAL|PANIC|EXCEPTION|ASSERTION|WARN(?:ING)?|TIMEOUT|ABORTED|CRASH)\b|[✗✘×]/i;
 var FOLDABLE_DIAGNOSTIC_LOG_RE = /^(?:\[?(?:WARN|WARNING|INFO|DEBUG|TRACE|NOTICE|DEPRECATION|DEPRECATED|HINT|NOTE)\]?[:\s]|warning:|note:|npm\s+(?:warn|notice|http)\b|pnpm\s+WARN\b)/i;
 var STRUCTURED_DATA_LINE_RE = /^\s*(?:[{}\[\]],?|"[^"]+"\s*:)/;
+var BRACKETED_PASS_LINE_RE = /^\[(?:OK|PASS|PASSED)\]\s+\S/i;
 function isFoldableSingleLineTestPass(line) {
   const trimmed = line.trim();
   if (!trimmed) return false;
   if (CHECKMARK_SUMMARY_ALLOW_PATTERN.test(trimmed)) return false;
   if (ERROR_OR_WARN_LINE_RE.test(trimmed)) return false;
-  if (isUnambiguousTestPassLine(trimmed)) return true;
+  if (isUnambiguousTestPassLine(trimmed) || BRACKETED_PASS_LINE_RE.test(trimmed)) return true;
   const { prefix, inner } = stripMonorepoPrefix(trimmed);
-  if (prefix && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner) && !ERROR_OR_WARN_LINE_RE.test(inner) && isUnambiguousTestPassLine(inner)) {
+  if (prefix && !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner) && !ERROR_OR_WARN_LINE_RE.test(inner) && (isUnambiguousTestPassLine(inner) || BRACKETED_PASS_LINE_RE.test(inner))) {
     return true;
   }
   return false;
@@ -3594,7 +3595,7 @@ $ ${formatEchoCommand(spec.command, spec.hasCustomName)}
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const rawOverBudget = totalRawFullChars > availChars || totalRawFullBytes > availBytes;
-      const workingEntries = rawOverBudget ? rawEntries.map((entry) => {
+      let workingEntries = rawOverBudget ? rawEntries.map((entry) => {
         if (entry.notRun) return entry;
         if (entry.compressedBody === void 0) {
           entry.compressedBody = compressNoisyCommandOutput(entry.rawBody, {
@@ -3611,10 +3612,37 @@ $ ${formatEchoCommand(spec.command, spec.hasCustomName)}
           byteSize: Buffer.byteLength(fullBlock, "utf8")
         };
       }) : rawEntries;
-      const totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
-      const totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      let totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
+      let totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      let autoCompactedPassingInFullMode = false;
+      if (failedCount > 0 && passedCount > 0 && (totalWorkingChars > availChars || totalWorkingBytes > availBytes)) {
+        workingEntries = workingEntries.map((entry) => {
+          if (entry.notRun || !entry.passed || entry.rawBody.length <= 400) return entry;
+          const lines = entry.rawBody.split("\n");
+          const preview = lines.slice(0, 2).join("\n");
+          const tail = lines.length > 3 ? `
+${lines[lines.length - 1]}` : "";
+          const compactedBody = lines.length > 3 ? `${preview}
+[... ${lines.length - 3} passing lines auto-compacted to preserve FAIL output]${tail}` : entry.rawBody;
+          if (compactedBody.length >= entry.rawBody.length) return entry;
+          autoCompactedPassingInFullMode = true;
+          const fullBlock = `${entry.fullPrefix}${compactedBody}`;
+          return {
+            ...entry,
+            rawBody: compactedBody,
+            fullBlock,
+            charSize: fullBlock.length,
+            byteSize: Buffer.byteLength(fullBlock, "utf8")
+          };
+        });
+        totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
+        totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      }
       const willTruncateFull = totalWorkingChars > availChars || totalWorkingBytes > availBytes;
-      const canReserveFullTip = willTruncateFull && failedCount > 0 && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+      if (autoCompactedPassingInFullMode) {
+        fullModeTruncated = true;
+      }
+      const canReserveFullTip = (willTruncateFull || autoCompactedPassingInFullMode) && failedCount > 0 && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
       const poolChars = Math.max(0, availChars - reserveTipChars);
@@ -11513,6 +11541,10 @@ var EXPAND_FALLBACK_RADIUS = 6;
 var MAX_EXPANDED_FILES = 12;
 var MAX_EXPANDED_LINE_CHARS = 240;
 var MAX_EXPANDED_FILE_BYTES = 2 * 1024 * 1024;
+var AUTO_EXPAND_MAX_FILES = 3;
+var AUTO_EXPAND_MAX_MATCHES = 6;
+var AUTO_EXPAND_MIN_FILE_LINES = 30;
+var AUTO_EXPAND_MAX_BYTES = 4800;
 function findInnermostEnclosingSymbol(symbols, lineNum) {
   let best = null;
   for (const sym of symbols) {
@@ -11590,11 +11622,12 @@ function renderExpandedBlockLines(fileLines, block) {
   }
   return out;
 }
-async function formatSymbolExpandedMatches(files, displayFiles, baseCwd, totalMatches, truncated) {
+async function formatSymbolExpandedMatches(files, displayFiles, baseCwd, totalMatches, truncated, autoMode = false) {
   if (files.length === 0) {
-    return "(no matches)";
+    return { text: "(no matches)", expandedRealSymbol: false };
   }
   const targetFiles = files.slice(0, MAX_EXPANDED_FILES);
+  let expandedRealSymbol = false;
   const fileBlocks = await Promise.all(
     targetFiles.map(async (fm, idx) => {
       const displayLabel = displayFiles[idx]?.file ?? fm.file;
@@ -11619,6 +11652,14 @@ ${lines.join("\n")}`;
         return `${displayLabel}
   (empty file)`;
       }
+      if (autoMode && fileLines.length < AUTO_EXPAND_MIN_FILE_LINES) {
+        const lines = fm.lines.map((l) => {
+          const sep = l.isMatch ? ":" : "-";
+          return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+        });
+        return `${displayLabel}
+${lines.join("\n")}`;
+      }
       const symbols = extractSymbols(absPath, normalized);
       const matchedLineByNum = /* @__PURE__ */ new Map();
       for (const l of fm.lines) {
@@ -11633,6 +11674,7 @@ ${lines.join("\n")}`;
         const sym = findInnermostEnclosingSymbol(symbols, ln);
         const searchLine = matchedLineByNum.get(ln);
         if (sym) {
+          expandedRealSymbol = true;
           const clampedEnd = Math.min(sym.endLine, fileLines.length);
           const key = `${sym.startLine}:${clampedEnd}:${sym.kind}:${sym.name}`;
           let group = symbolGroups.get(key);
@@ -11690,7 +11732,10 @@ ${lines.join("\n")}`;
 ... [+${files.length - MAX_EXPANDED_FILES} more matched files omitted in expand="symbol" mode]` : "";
   const footer = truncated ? `
 ... [truncated at ${totalMatches} matches]` : "";
-  return `${fileBlocks.join("\n")}${extraFiles}${footer}`;
+  return {
+    text: `${fileBlocks.join("\n")}${extraFiles}${footer}`,
+    expandedRealSymbol
+  };
 }
 function measureCost(text) {
   return { chars: text.length, bytes: Buffer.byteLength(text, "utf8") };
@@ -12129,10 +12174,10 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
         )
       );
     }
-    if (query.expand !== void 0 && query.expand !== "none" && query.expand !== "symbol") {
+    if (query.expand !== void 0 && query.expand !== "auto" && query.expand !== "none" && query.expand !== "symbol") {
       throw new Error(
         withValidationExample(
-          "Invalid expand (expected 'none' or 'symbol')",
+          "Invalid expand (expected 'auto', 'none', or 'symbol')",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
@@ -12191,28 +12236,34 @@ ${body}${footer}` };
         baseCwd,
         targetStat.isFile()
       );
-      if (query.expand === "symbol" && res.files.length > 0) {
-        const expandedBody = await formatSymbolExpandedMatches(
+      const shouldAutoExpand = (query.expand === void 0 || query.expand === "auto") && query.contextLines === void 0 && !query.multiline && res.files.length >= 1 && res.files.length <= AUTO_EXPAND_MAX_FILES && res.totalMatches <= AUTO_EXPAND_MAX_MATCHES;
+      if ((query.expand === "symbol" || shouldAutoExpand) && res.files.length > 0) {
+        const isAuto = query.expand !== "symbol";
+        const expanded = await formatSymbolExpandedMatches(
           res.files,
           displayFiles,
           baseCwd,
           res.totalMatches,
-          res.truncated
+          res.truncated,
+          isAuto
         );
         const budgetSuffix = res.budgetExceeded ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "";
-        return {
-          header,
-          text: `${header}
-${expandedBody}${budgetSuffix}`,
-          // Keep match-aware contentResult fallback so tight water-fill budgets
-          // preserve every match line instead of head-truncating preceding comments.
-          contentResult: {
-            files: displayFiles,
-            totalMatches: res.totalMatches,
-            truncated: res.truncated,
-            contextLines: 0
-          }
-        };
+        const fullExpandedText = `${header}
+${expanded.text}${budgetSuffix}`;
+        if (!isAuto || expanded.expandedRealSymbol && Buffer.byteLength(fullExpandedText, "utf8") <= AUTO_EXPAND_MAX_BYTES) {
+          return {
+            header,
+            text: fullExpandedText,
+            // Keep match-aware contentResult fallback so tight water-fill budgets
+            // preserve every match line instead of head-truncating preceding comments.
+            contentResult: {
+              files: displayFiles,
+              totalMatches: res.totalMatches,
+              truncated: res.truncated,
+              contextLines: 0
+            }
+          };
+        }
       }
       const formattedBody = displayFiles.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(displayFiles, res.totalMatches, res.truncated, contextLines) + (res.budgetExceeded && displayFiles.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header}
@@ -12491,7 +12542,7 @@ function formatCliUsage() {
     `Usage: ${bin} --cli <search|outline|slice|edit|check> [options] [args...]`,
     "",
     "Commands (aliases):",
-    "  search  (batch_search)  --text|-t <p> [--regex|-r|--glob|-g|--fuzzy|-f|--git <p>] [--path|-p <dir>] [--mode|--output-mode content|files_with_matches|count] [--expand none|symbol] [--context|-C <N>] [--max-results <N>] [-i] [--multiline]",
+    "  search  (batch_search)  --text|-t <p> [--regex|-r|--glob|-g|--fuzzy|-f|--git <p>] [--path|-p <dir>] [--mode|--output-mode content|files_with_matches|count] [--expand auto|none|symbol] [--context|-C <N>] [--max-results <N>] [-i] [--multiline]",
     "  outline (quick_outline) <file...> [--filter <pat>] [--cwd <dir>]",
     "  slice   (read_slices)   <path:s-e|path::sym> [--symbol|-s <path::sym>] [--outline|-o <file>] [--filter <pat>]",
     "  edit    (apply_edits)   [--verify <cmd>] [--best-effort] [--dry-run] [--diff] (--from-file <f.json> | --json '<json>' | --stdin)",
@@ -12888,8 +12939,8 @@ function parseToolFlags(tool, rawArgs) {
       }
       if (arg === "--expand") {
         const expand = consumeValue().trim().toLowerCase();
-        if (expand !== "none" && expand !== "symbol") {
-          throw new Error(`Invalid --expand: ${expand} (expected none or symbol)`);
+        if (expand !== "auto" && expand !== "none" && expand !== "symbol") {
+          throw new Error(`Invalid --expand: ${expand} (expected auto, none, or symbol)`);
         }
         pendingMods.expand = expand;
         continue;
@@ -14700,7 +14751,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Multi-file OR 1-file edit/create + verify. One edits entry per file; exact target. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff, verify or verifyCommands (failFast default). <=9600B. Abs cwd if no roots.`;
+  const baseDesc = `Multi-file OR 1-file edit/create + verify (saves 1 turn). One edits entry per file; exact target. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff, verify/verifyCommands (failFast default). <=9600B. Abs cwd if no roots.`;
   return {
     name: "apply_edits",
     description: baseDesc,
@@ -14872,7 +14923,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search (pack all queries): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles/minified. expand=symbol returns enclosing symbol bodies in 1 turn; broad scans: files_with_matches|count. Abs cwd if no roots. Defaults: content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=9400 (9600B max); glob sortBy=path|mtime.",
+        description: "Parallel search (pack all queries): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles/minified. expand=auto (default) auto-expands surgical hits to enclosing symbols; symbol forces up to 12 files. Broad scans: files_with_matches|count. Abs cwd if no roots. maxChars=9400 (9600B max); glob sortBy=path|mtime.",
         inputSchema: {
           type: "object",
           properties: {
@@ -14901,7 +14952,7 @@ function createAgyFastServer(options = {}) {
                   caseSensitive: { type: "boolean" },
                   contextLines: { type: "integer", minimum: 0, maximum: 10 },
                   maxResults: { type: "integer", minimum: 1, maximum: 200 },
-                  expand: { type: "string", enum: ["none", "symbol"] }
+                  expand: { type: "string", enum: ["auto", "none", "symbol"] }
                 },
                 required: ["type", "pattern"]
               }
@@ -15017,7 +15068,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Run >=2 independent shell cmds concurrently (1 short cmd -> run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps passing stdout (auto-folds noisy logs). failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd if no roots/list; command.cwd overrides. maxChars=9400 (9600B max).`,
+        description: `Run >=2 independent shell cmds concurrently (1 short cmd -> run_command). Omit outputMode (default 'compact': 1-line pass summary + failures) for builds/tests; use 'full' ONLY for diagnostic stdout. failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd if no roots; command.cwd overrides. maxChars=9400 (9600B max).`,
         inputSchema: {
           type: "object",
           properties: {

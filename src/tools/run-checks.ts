@@ -707,7 +707,7 @@ export async function runChecks(
 
       // When combined full output exceeds budget, first apply lossless O(N) noise compression
       // (repeated lines, pass-tick runs, vendor stack frames) BEFORE any head-tail truncation or spill.
-      const workingEntries = rawOverBudget
+      let workingEntries = rawOverBudget
         ? rawEntries.map((entry) => {
             if (entry.notRun) return entry;
             if (entry.compressedBody === undefined) {
@@ -727,12 +727,46 @@ export async function runChecks(
           })
         : rawEntries;
 
-      const totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
-      const totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      let totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
+      let totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      let autoCompactedPassingInFullMode = false;
+      // If mixed PASS+FAIL full output STILL overflows after lossless noise compression,
+      // auto-compact verbose PASSing bodies so FAIL diagnostics fit inline without spilling.
+      if (
+        failedCount > 0 &&
+        passedCount > 0 &&
+        (totalWorkingChars > availChars || totalWorkingBytes > availBytes)
+      ) {
+        workingEntries = workingEntries.map((entry) => {
+          if (entry.notRun || !entry.passed || entry.rawBody.length <= 400) return entry;
+          const lines = entry.rawBody.split("\n");
+          const preview = lines.slice(0, 2).join("\n");
+          const tail = lines.length > 3 ? `\n${lines[lines.length - 1]!}` : "";
+          const compactedBody =
+            lines.length > 3
+              ? `${preview}\n[... ${lines.length - 3} passing lines auto-compacted to preserve FAIL output]${tail}`
+              : entry.rawBody;
+          if (compactedBody.length >= entry.rawBody.length) return entry;
+          autoCompactedPassingInFullMode = true;
+          const fullBlock = `${entry.fullPrefix}${compactedBody}`;
+          return {
+            ...entry,
+            rawBody: compactedBody,
+            fullBlock,
+            charSize: fullBlock.length,
+            byteSize: Buffer.byteLength(fullBlock, "utf8"),
+          };
+        });
+        totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
+        totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      }
       const willTruncateFull =
         totalWorkingChars > availChars || totalWorkingBytes > availBytes;
+      if (autoCompactedPassingInFullMode) {
+        fullModeTruncated = true;
+      }
       const canReserveFullTip =
-        willTruncateFull &&
+        (willTruncateFull || autoCompactedPassingInFullMode) &&
         failedCount > 0 &&
         hasPassingOutputInFullMode &&
         bodyBudget >= 400 + fullModeTip.length &&

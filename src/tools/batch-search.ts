@@ -51,7 +51,7 @@ export interface SearchQuery {
   caseSensitive?: boolean;
   contextLines?: number;
   maxResults?: number;
-  expand?: "none" | "symbol";
+  expand?: "auto" | "none" | "symbol";
 }
 
 export interface BatchSearchInput {
@@ -2048,6 +2048,10 @@ const EXPAND_FALLBACK_RADIUS = 6;
 const MAX_EXPANDED_FILES = 12;
 const MAX_EXPANDED_LINE_CHARS = 240;
 const MAX_EXPANDED_FILE_BYTES = 2 * 1024 * 1024;
+const AUTO_EXPAND_MAX_FILES = 3;
+const AUTO_EXPAND_MAX_MATCHES = 6;
+const AUTO_EXPAND_MIN_FILE_LINES = 30;
+const AUTO_EXPAND_MAX_BYTES = 4_800;
 
 function findInnermostEnclosingSymbol(
   symbols: readonly SymbolEntry[],
@@ -2158,11 +2162,13 @@ async function formatSymbolExpandedMatches(
   baseCwd: string,
   totalMatches: number,
   truncated: boolean,
-): Promise<string> {
+  autoMode = false,
+): Promise<{ text: string; expandedRealSymbol: boolean }> {
   if (files.length === 0) {
-    return "(no matches)";
+    return { text: "(no matches)", expandedRealSymbol: false };
   }
   const targetFiles = files.slice(0, MAX_EXPANDED_FILES);
+  let expandedRealSymbol = false;
   const fileBlocks = await Promise.all(
     targetFiles.map(async (fm, idx): Promise<string> => {
       const displayLabel = displayFiles[idx]?.file ?? fm.file;
@@ -2186,6 +2192,13 @@ async function formatSymbolExpandedMatches(
       if (fileLines.length === 0) {
         return `${displayLabel}\n  (empty file)`;
       }
+      if (autoMode && fileLines.length < AUTO_EXPAND_MIN_FILE_LINES) {
+        const lines = fm.lines.map((l) => {
+          const sep = l.isMatch ? ":" : "-";
+          return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+        });
+        return `${displayLabel}\n${lines.join("\n")}`;
+      }
 
       const symbols = extractSymbols(absPath, normalized);
       const matchedLineByNum = new Map<number, SearchLine>();
@@ -2203,6 +2216,7 @@ async function formatSymbolExpandedMatches(
         const sym = findInnermostEnclosingSymbol(symbols, ln);
         const searchLine = matchedLineByNum.get(ln)!;
         if (sym) {
+          expandedRealSymbol = true;
           const clampedEnd = Math.min(sym.endLine, fileLines.length);
           const key = `${sym.startLine}:${clampedEnd}:${sym.kind}:${sym.name}`;
           let group = symbolGroups.get(key);
@@ -2268,7 +2282,10 @@ async function formatSymbolExpandedMatches(
       ? `\n... [+${files.length - MAX_EXPANDED_FILES} more matched files omitted in expand="symbol" mode]`
       : "";
   const footer = truncated ? `\n... [truncated at ${totalMatches} matches]` : "";
-  return `${fileBlocks.join("\n")}${extraFiles}${footer}`;
+  return {
+    text: `${fileBlocks.join("\n")}${extraFiles}${footer}`,
+    expandedRealSymbol,
+  };
 }
 
 interface TextCost {
@@ -2855,10 +2872,15 @@ async function executeSingleQuery(
         ),
       );
     }
-    if (query.expand !== undefined && query.expand !== "none" && query.expand !== "symbol") {
+    if (
+      query.expand !== undefined &&
+      query.expand !== "auto" &&
+      query.expand !== "none" &&
+      query.expand !== "symbol"
+    ) {
       throw new Error(
         withValidationExample(
-          "Invalid expand (expected 'none' or 'symbol')",
+          "Invalid expand (expected 'auto', 'none', or 'symbol')",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
@@ -2921,29 +2943,45 @@ async function executeSingleQuery(
         baseCwd,
         targetStat.isFile(),
       );
-      if (query.expand === "symbol" && res.files.length > 0) {
-        const expandedBody = await formatSymbolExpandedMatches(
+      const shouldAutoExpand =
+        (query.expand === undefined || query.expand === "auto") &&
+        query.contextLines === undefined &&
+        !query.multiline &&
+        res.files.length >= 1 &&
+        res.files.length <= AUTO_EXPAND_MAX_FILES &&
+        res.totalMatches <= AUTO_EXPAND_MAX_MATCHES;
+      if ((query.expand === "symbol" || shouldAutoExpand) && res.files.length > 0) {
+        const isAuto = query.expand !== "symbol";
+        const expanded = await formatSymbolExpandedMatches(
           res.files,
           displayFiles,
           baseCwd,
           res.totalMatches,
           res.truncated,
+          isAuto,
         );
         const budgetSuffix = res.budgetExceeded
           ? "\n... [scan budget reached — narrow 'path' or 'glob']"
           : "";
-        return {
-          header,
-          text: `${header}\n${expandedBody}${budgetSuffix}`,
-          // Keep match-aware contentResult fallback so tight water-fill budgets
-          // preserve every match line instead of head-truncating preceding comments.
-          contentResult: {
-            files: displayFiles,
-            totalMatches: res.totalMatches,
-            truncated: res.truncated,
-            contextLines: 0,
-          },
-        };
+        const fullExpandedText = `${header}\n${expanded.text}${budgetSuffix}`;
+        if (
+          !isAuto ||
+          (expanded.expandedRealSymbol &&
+            Buffer.byteLength(fullExpandedText, "utf8") <= AUTO_EXPAND_MAX_BYTES)
+        ) {
+          return {
+            header,
+            text: fullExpandedText,
+            // Keep match-aware contentResult fallback so tight water-fill budgets
+            // preserve every match line instead of head-truncating preceding comments.
+            contentResult: {
+              files: displayFiles,
+              totalMatches: res.totalMatches,
+              truncated: res.truncated,
+              contextLines: 0,
+            },
+          };
+        }
       }
       const formattedBody =
         displayFiles.length === 0 && res.budgetExceeded

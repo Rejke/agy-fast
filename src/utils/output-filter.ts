@@ -640,18 +640,20 @@ const FOLDABLE_DIAGNOSTIC_LOG_RE =
   /^(?:\[?(?:WARN|WARNING|INFO|DEBUG|TRACE|NOTICE|DEPRECATION|DEPRECATED|HINT|NOTE)\]?[:\s]|warning:|note:|npm\s+(?:warn|notice|http)\b|pnpm\s+WARN\b)/i;
 const STRUCTURED_DATA_LINE_RE = /^\s*(?:[{}\[\]],?|"[^"]+"\s*:)/;
 
+const BRACKETED_PASS_LINE_RE = /^\[(?:OK|PASS|PASSED)\]\s+\S/i;
+
 function isFoldableSingleLineTestPass(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
   if (CHECKMARK_SUMMARY_ALLOW_PATTERN.test(trimmed)) return false;
   if (ERROR_OR_WARN_LINE_RE.test(trimmed)) return false;
-  if (isUnambiguousTestPassLine(trimmed)) return true;
+  if (isUnambiguousTestPassLine(trimmed) || BRACKETED_PASS_LINE_RE.test(trimmed)) return true;
   const { prefix, inner } = stripMonorepoPrefix(trimmed);
   if (
     prefix &&
     !CHECKMARK_SUMMARY_ALLOW_PATTERN.test(inner) &&
     !ERROR_OR_WARN_LINE_RE.test(inner) &&
-    isUnambiguousTestPassLine(inner)
+    (isUnambiguousTestPassLine(inner) || BRACKETED_PASS_LINE_RE.test(inner))
   ) {
     return true;
   }

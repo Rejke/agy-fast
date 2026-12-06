@@ -545,7 +545,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Multi-file OR 1-file edit/create + verify. One edits entry per file; exact target. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff, verify or verifyCommands (failFast default). <=9600B. Abs cwd if no roots.`;
+  const baseDesc = `Multi-file OR 1-file edit/create + verify (saves 1 turn). One edits entry per file; exact target. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff, verify/verifyCommands (failFast default). <=9600B. Abs cwd if no roots.`;
 
   return {
     name: "apply_edits",
@@ -748,7 +748,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search (pack all queries): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles/minified. expand=symbol returns enclosing symbol bodies in 1 turn; broad scans: files_with_matches|count. Abs cwd if no roots. Defaults: content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=9400 (9600B max); glob sortBy=path|mtime.",
+        "Parallel search (pack all queries): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Auto-skips lockfiles/minified. expand=auto (default) auto-expands surgical hits to enclosing symbols; symbol forces up to 12 files. Broad scans: files_with_matches|count. Abs cwd if no roots. maxChars=9400 (9600B max); glob sortBy=path|mtime.",
       inputSchema: {
         type: "object",
         properties: {
@@ -777,7 +777,7 @@ export function createAgyFastServer(
                 caseSensitive: { type: "boolean" },
                 contextLines: { type: "integer", minimum: 0, maximum: 10 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
-                expand: { type: "string", enum: ["none", "symbol"] },
+                expand: { type: "string", enum: ["auto", "none", "symbol"] },
               },
               required: ["type", "pattern"],
             },
@@ -900,7 +900,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Run >=2 independent shell cmds concurrently (1 short cmd -> run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps passing stdout (auto-folds noisy logs). failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd if no roots/list; command.cwd overrides. maxChars=9400 (9600B max).`,
+        `Run >=2 independent shell cmds concurrently (1 short cmd -> run_command). Omit outputMode (default 'compact': 1-line pass summary + failures) for builds/tests; use 'full' ONLY for diagnostic stdout. failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd if no roots; command.cwd overrides. maxChars=9400 (9600B max).`,
       inputSchema: {
         type: "object",
         properties: {

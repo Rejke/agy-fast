@@ -1467,6 +1467,16 @@ describe("run_checks", () => {
       ].join("\n");
       const symComp = compressNoisyCommandOutput(symOnlyFrames, { preserveFailures: true });
       assert.match(symComp.text, /my-pkg\/f0\.js/);
+
+      // Regression: bracketed [OK] / [PASS] harness lines fold cleanly on passing output
+      const okLines = [
+        ...Array.from({ length: 10 }, (_, i) => `  [OK] verified: pkg/Class${i} (100 -> 120 bytes)`),
+        "ALL_OK_SUMMARY",
+      ].join("\n");
+      const okComp = compressNoisyCommandOutput(okLines);
+      assert.equal(okComp.compressed, true);
+      assert.match(okComp.text, /passed lines folded/);
+      assert.match(okComp.text, /ALL_OK_SUMMARY/);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
