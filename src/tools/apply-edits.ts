@@ -9,8 +9,15 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
-import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import {
+  MCP_CALL_BUDGET_SEC,
+  buildNonInteractiveCheckEnv,
+  detectWatchModeHint,
+  runShellCommandAsync,
+} from "../utils/exec-utils.js";
+import {
+  NonUtf8FileError,
   detectUtf16Bom,
   hasUtf8Bom,
   isLikelyBinary,
@@ -2834,6 +2841,15 @@ export async function runApplyEdits(
       try {
         fileData = await readTextFile(item.writeTargetPath);
       } catch (err) {
+        if (err instanceof NonUtf8FileError) {
+          return {
+            errors: [
+              err.detectedEncoding === "gb18030"
+                ? `${item.relPath}: File is not valid UTF-8 (detected gb18030 / legacy encoding); refusing to modify to prevent silent encoding corruption (convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`
+                : `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
+            ],
+          };
+        }
         return {
           errors: [`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`],
         };
@@ -3031,6 +3047,7 @@ export async function runApplyEdits(
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs,
+      env: buildNonInteractiveCheckEnv(),
     });
 
     const status = res.timedOut
@@ -3041,7 +3058,7 @@ export async function runApplyEdits(
           ? "PASS"
           : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n`;
-    const preparedVerify = prepareCompactCommandOutput({
+    const rawPreparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
       stderr: res.stderr,
       exitCode: res.exitCode,
@@ -3049,6 +3066,10 @@ export async function runApplyEdits(
       timedOut: res.timedOut,
       error: res.error,
     });
+    const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
+    const preparedVerify = watchHint
+      ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${watchHint}` }
+      : rawPreparedVerify;
 
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.
@@ -3079,7 +3100,12 @@ export async function runApplyEdits(
       bodyCharLimit: number,
       bodyByteLimit: number,
       totalByteLimit: number,
-    ): { text: string; appliedSection: string; verifyTruncated: boolean } => {
+    ): {
+      text: string;
+      appliedSection: string;
+      verifyBody: string;
+      verifyTruncated: boolean;
+    } => {
       let targetChars = Math.min(bodyCharLimit, bodyByteLimit);
       let rendered = renderPreparedCompactCommandOutput(
         preparedVerify,
@@ -3117,11 +3143,12 @@ export async function runApplyEdits(
       );
       const combined = `${appliedSection}${verifySection}`;
       if (Buffer.byteLength(combined, "utf8") <= totalByteLimit) {
-        return { text: combined, appliedSection, verifyTruncated };
+        return { text: combined, appliedSection, verifyBody: formatted, verifyTruncated };
       }
       return {
         text: truncateWithByteNotice(combined, totalByteLimit),
         appliedSection,
+        verifyBody: formatted,
         verifyTruncated: true,
       };
     };
@@ -3133,6 +3160,7 @@ export async function runApplyEdits(
     );
     let finalText = initialVerify.text;
     let appliedSection = initialVerify.appliedSection;
+    let verifyBody = initialVerify.verifyBody;
     let spillFooter = "";
 
     if (initialVerify.verifyTruncated) {
@@ -3170,6 +3198,27 @@ export async function runApplyEdits(
             finalText = reduced.text;
             spillFooter = footer;
             appliedSection = reduced.appliedSection;
+            verifyBody = reduced.verifyBody;
+          }
+        }
+      }
+    }
+
+    // Inline ±2-line source hydration on verify failure when leftover budget allows (never evicts diagnostics)
+    if (status.startsWith("FAIL")) {
+      const spillBytes = Buffer.byteLength(spillFooter, "utf8");
+      const leftoverBytes =
+        DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - spillBytes - 2;
+      if (leftoverBytes >= 140) {
+        const hydrated = hydrateErrorContext(verifyBody, {
+          cwd: verifyCwd,
+          maxExtraChars: Math.min(1200, leftoverBytes),
+          maxExtraBytes: leftoverBytes,
+        });
+        if (hydrated) {
+          const candidate = `${finalText}\n\n${hydrated}`;
+          if (Buffer.byteLength(candidate, "utf8") + spillBytes <= DEFAULT_INLINE_MAX_BYTES) {
+            finalText = candidate;
           }
         }
       }

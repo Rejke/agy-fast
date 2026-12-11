@@ -19,6 +19,12 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 [![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
 [![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
+[![Sponsored by Qoder Dev Pass](https://img.shields.io/badge/sponsored%20by-Qoder%20Dev%20Pass-22C55E?style=flat-square&labelColor=0F172A&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGZpbGw9IiNGRkZGRkYiIHN0cm9rZT0iI0ZGRkZGRiIgc3Ryb2tlLXdpZHRoPSIwLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIGQ9Ik0xMi4yIDEuN0wxOS44IDUuN0wyMC41IDYuMkwyMS41IDcuMUwyMi4xIDguNEwyMi40IDkuMUwyMi41IDEwLjdMMjIuNSAyMC4yTDIyLjUgMjAuOEwyMi4zIDIxLjNMMjIgMjEuN0wyMS41IDIyLjFMMjEgMjIuM0wyMC41IDIyLjRMMjAgMjIuNEwxOC4xIDIxLjZMMTYuOCAyMi4zTDE1IDIyLjdMMTMuNyAyMi44TDEyLjQgMjIuNUwxMS43IDIyLjJMMy44IDE4LjFMMi45IDE3LjNMMi4xIDE2LjFMMS43IDE1LjNMMS41IDE0LjRMMS41IDEzLjRMMS41IDkuMkwxLjcgOC4xTDIgN0wyLjUgNi4xTDMuMiA0LjlMNC4xIDMuOEw1IDNMNi4xIDIuM0w3LjIgMS44TDguNyAxLjNMOS45IDEuMkwxMSAxLjNaTTEyLjMgMjAuOEwxMi45IDIxLjFMMTMuNCAyMS4yTDE0LjcgMjEuM0wxNi40IDIwLjhMMTggMjBMMTguNCAyMC4xTDIwLjIgMjAuOUwyMC41IDIwLjlMMjEgMjAuNUwyMSAyMC4yTDIxIDEwLjdMMjAuOSA5LjVMMjAuNiA4LjVMMjAgNy43TDE5LjEgN0wxOC4yIDYuN0wxNy4yIDYuN0wxNi4zIDYuOEwxNC44IDcuM0wxNC44IDEwLjhMMTQuNiAxMkwxNC4yIDEzLjJMMTMuNSAxNC41TDEyLjcgMTUuNkwxMS42IDE2LjdMMTAuNSAxNy41TDEwLjYgMTguNkwxMSAxOS41TDExLjUgMjAuM1pNOS4zIDE5LjNMOSAxNy44TDkgMTMuNkw5LjMgMTJMOS44IDEwLjRMMTAuOSA4LjdMMTEuNiA3LjhMMTIuMyA3LjJMMTMuMSA2LjZMMTQgNi4xTDE0LjggNS43TDE1LjkgNS40TDExLjQgM0wxMC44IDIuOEwxMC4xIDIuN0w5IDIuOEw3LjUgMy4zTDYuNCAzLjhMNS4zIDQuN0w0LjQgNS44TDMuNiA3LjFMMy4yIDguNEwzIDkuN0wzIDE0LjFMMy4xIDE0LjhMMy40IDE1LjRMMy43IDE1LjlMNC4yIDE2LjRMNC43IDE2LjhaTTEwLjUgMTUuN0wxMS4zIDE0LjlMMTIgMTQuMUwxMi41IDEzLjJMMTIuOSAxMi4zTDEzLjIgMTEuNEwxMy4zIDEwLjdMMTMuMyA4LjNMMTIuNiA5TDExLjkgOS45TDExLjQgMTAuN0wxMC45IDExLjZMMTAuNyAxMi41TDEwLjUgMTMuNFoiLz48L3N2Zz4%3D)](https://qoder.com/open-source-activity)
+
+<p>
+  <a href="https://trendshift.io/repositories/369092?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-369092" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/369092/daily?language=TypeScript" alt="INK-Q%2Fagy-fast | Trendshift" width="250" height="55"/></a>
+  <a href="https://trendshift.io/repositories/369092?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-369092" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/369092/weekly?language=TypeScript" alt="INK-Q%2Fagy-fast | Trendshift" width="250" height="55"/></a>
+</p>
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · 日本語 · [クイックスタート](#クイックスタート) · [ベンチマーク](#実環境ベンチマーク) · [MCPツール](#5つのmcpツール) · [分析レポート](docs/ANALYSIS_REPORT.md) · [安全性レビュー分析](docs/SAFETY_MONITOR_ANALYSIS.md) · [更新履歴](CHANGELOG.md)
 
@@ -69,6 +75,25 @@ npx -y agy-fast install
 > ```
 >
 > *（すべてのツール権限リクエストをプロンプトなしで自動承認する `agy` の公式フラグです。信頼できるリポジトリでのみ使用するか、`--sandbox` と併用してください。）*
+
+### アップデート（デフォルトは手動更新）
+
+> [!IMPORTANT]
+> **デフォルトは手動更新（`notify` 通知のみ）モードです：** `agy-fast` はバックグラウンドで新しいリリースを確認し、更新がある場合に一度だけ通知を表示します。明示的に有効化しない限り、ローカルファイルを無言で上書きすることはありません。
+
+- **手動で今すぐ更新する：**
+  ```bash
+  node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update
+  # または npx 経由：
+  npx -y agy-fast update
+  ```
+- **バックグラウンド自動更新を有効にする：**
+  ```bash
+  node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto
+  # または npx 経由：
+  npx -y agy-fast config --auto-update auto
+  ```
+  *（自動更新でも、ファイルの原子的な入れ替え前に `SHA256SUMS.txt` の検証とライブ MCP スモークテストを実行します。`--auto-update notify` で通知のみに戻す、`--auto-update off` でチェック自体を無効化できます。）*
 
 <details>
 <summary>その他のインストール方法（<code>npx</code> 経由のスタンドアロン MCP、ローカルクローン、直接 git clone、<code>agy</code> CLI、リポジトリ単位のチームインストール、Antigravity に頼む）</summary>
@@ -247,7 +272,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 > **標準 MCP ホスト（Codex、Claude Code など）：** `npx -y agy-fast mcp`（または `node <plugin-dir>/scripts/install.mjs mcp`）で同じサーバーをマウントし、`npx -y agy-fast mcp-config --rules` でホストに依存しないルーティングルールを表示します（またはクイックスタートのスタンドアロン MCP の節を参照）。`dist/mcp-server.mjs` を手作業で配線する必要はありません。任意で `--tools`（ツールのサブセット）や `--schema-compat=minimal`（厳格な JSON Schema サブセットホスト向け。ランタイム検証は不変）を渡せます。
 
 ### 1. `batch_search` — コード・パス・読み取り専用 Git 検索の並行実行
-- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
+- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
 - **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`）や `glob` でフィルタ、`outputMode`（`content` | `files_with_matches` | `count`）の切り替え、行をまたぐ `multiline: true` の有効化（`count` はファイルごとの出現回数を報告）、大文字小文字を区別しないパス照合のための `type: "fuzzy"`、`glob` クエリで新しい順に結果を得る `sortBy: "mtime"` の指定ができます。
 - **堅牢でインライン安全：** `rg` がインストールされていればそれを使い、自動的に Node.js にフォールバックします。LLM がよくする `glob` の間違い（`|` による選択肢や裸のキーワード）を自動復旧し、`≤8.8 KB` の UTF-8 上限を強制します。
 
@@ -257,7 +282,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 - **インライン `verify`：** 書き込み直後にビルド／型チェック／テストコマンドを任意で実行し、ノイズの多いログ（例：Pino/Bunyan の info JSON、Maven のフッター）を除去して、根本原因を予算内に収めます。
 
 ### 3. `quick_outline` — フラットな多言語シンボルアウトライン
-- **1回の呼び出しで最大40ファイル** *（1バッチあたり10–20件を推奨）*：フラットな `paths: string[]` 配列を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
+- **1回の呼び出しで最大40ファイル** *（中〜大規模ファイルは1バッチあたり5–8件を推奨。小規模ファイルや `mode: "skeleton"` ではより多く可）*：フラットな `paths: string[]` 配列（および本体なしのシグネチャ骨格を返す任意の `mode: "outline" | "skeleton"`）を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
 
 ### 4. `read_slices` — シンボルアウトライン＋対象行スライス
 - **アウトライン＋便乗スライス：** 同じ15形式のアウトライン（ファイルごとに幅優先のウォーターフィリング）に対応し、さらに任意の小さな `[startLine, endLine]` スライスを、`≤8.8 KB` UTF-8 予算の範囲内で1回の呼び出しに含められます。一方で、大きな範囲の読み取り（`>150` 行）は組み込み `read_file` の並列実行へ誘導します。
@@ -265,6 +290,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ### 5. `run_checks` — ビルド・Lint・テスト・診断の並行ランナー
 - **1回の呼び出しで最大12コマンド：** 独立した非対話型シェルコマンドを、有界なワーカープール（`concurrency: 1..8`）で実行します。コマンドごとのタイムアウト（`1..150 s`、Antigravity の `180 s` MCP 上限の下で呼び出し予算 `150 s` を共有）、ANSI エスケープの除去、許可リスト登録済みバイナリ（`git`、`npm`、`node`、`rg`、`pytest`、`cargo` など）を包む自明な `powershell -Command "..."` ラッパーの透過的な Windows アンラップを行い、PowerShell のコールドスタートのオーバーヘッドを回避します（PowerShell のコマンドレット／エイリアスには触れません）。
 - **Head-Tail 適応型の出力モード：** `compact`（デフォルト）は、成功したコマンドを1行の要約に畳み、大きな失敗には **Head-Tail 折りたたみ** を使って、冒頭の根本原因エラーと末尾の要約／スタックの両方を `≤8.8 KB` インライン上限内に残します。`full` は診断用・監査用スクリプトのために stdout を保持し、上限に達した場合は Head-Tail 折りたたみを行います。
+- **非対話型の `CI=1` デフォルトとウォッチモードのタイムアウトヒント：** `run_checks` と `apply_edits(verify)` は `CI` が未設定のときにデフォルトで `CI=1` を注入し（Vitest/Jest などのランナーがウォッチモードに入らず正常終了するようにするため）、ウォッチ／開発サーバーコマンドがそれでもタイムアウトした場合はウォッチモードのヒントを出力します。`CI=1` はツールの挙動を変えることがあるため（CRA の警告エラー化、Playwright の `forbidOnly`/`retries`、`pnpm install --frozen-lockfile`、Jest スナップショットなど）、ローカルの非 CI 挙動が必要な場合は空の `CI=` で上書きしてください（POSIX は `CI= <cmd>`、`cmd.exe` は `set "CI=" && <cmd>`、PowerShell は `$env:CI=''; <cmd>`、または環境変数で `CI=""` を設定）。
 
 <details>
 <summary>バッチ化された MCP 呼び出しの例（JSON ペイロード）</summary>
@@ -304,11 +330,12 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **更新の確認** *（読み取り専用）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --check` |
 | **今すぐ更新** *（ステージングし、入れ替え前に MCP スモークテストを実行）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
 | **対話的な更新／バージョンのスキップ** *（`[y]es/[n]o/[s]kip`、または解除するには `none`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（または `update --skip-version <ver\|none>`）* |
-| **自動更新の設定** *（`auto` \| `notify` \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update notify --interval 24` |
+| **自動更新の有効化／設定** *（`auto` \| `notify` [デフォルト] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（または `--auto-update notify --interval 24`）* |
 | **MCP ツールの読み込み方法／編集形式の切り替え** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`。更新後も保持される）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` *（または `config --edits-format array`）* |
 | **直接 CLI モード** *（Swarm ワーカーや非 MCP スクリプト向け）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **スタンドアロン MCP stdio サーバー** *（標準 MCP ホスト。`--tools`、`--schema-compat=minimal`、`--cli` を転送）* | `npx -y agy-fast mcp` *（または `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **MCP 設定／汎用ルールの生成** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（または `node .../scripts/install.mjs mcp-config`）* |
+| **Worker / Swarm 向け `--cli` ブリーフ出力** *（OS・パス自動対応、`--tools`・`--profile`・`--target` 対応）* | `npx -y agy-fast swarm-brief` *（または `node .../scripts/install.mjs swarm-brief`）* |
 | **クリーンなアンインストール** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > ローカルリポジトリのクローンからは、`./install.sh <command>`（macOS/Linux）と `.\install.ps1 <command>`（Windows）が同じサブコマンド（`doctor`、`update`、`config`、`uninstall`）を受け付けます。
@@ -337,6 +364,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_HOST` | 例：`cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 自動検出された Antigravity のホストサーフェスとバージョンを上書き |
 | `AGY_FAST_TOOLS` | カンマ区切りのツール名 *（デフォルト：全5つ）* | 指定した MCP ツールのサブセットだけを公開（`--tools <list>` でも可。例：読み取り専用モードの `batch_search,quick_outline,read_slices`） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（デフォルト）* \| `minimal` | 厳格な JSON Schema サブセットホスト向けに、`tools/list` から数値／配列の範囲キーワード（`minimum`／`maximum`／`minItems`／`maxItems`）を除去（`--schema-compat=minimal` でも可。ランタイム検証は不変） |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *（デフォルト）* \| `rg` \| `node` | `batch_search` の検索エンジンを指定（`node` は純 Node エンジンを強制、`auto` と `rg` は `ripgrep` を優先し利用不可時は自動で Node にフォールバック） |
 
 **更新の適用：** 更新された `rules/AGENTS.md` と `dist/session-start.mjs` は、次の新しいセッションで自動的に有効になります。Antigravity Desktop 2.0 / IDE では、常駐する MCP サーバープロセスをリフレッシュするために、ウィンドウを1回リロードまたは再起動してください。
 
@@ -464,6 +492,18 @@ npm run validate    # Run `agy plugin validate --strict .`
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date&theme=dark" />
     <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
     <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
+  </picture>
+</a>
+
+## スポンサー
+
+本プロジェクトは、オープンソースコントリビューター向けプログラム [**Qoder Dev Pass**](https://qoder.com/open-source-activity) のスポンサーシップを受けています：
+
+<a href="https://qoder.com/open-source-activity" target="_blank" rel="noopener noreferrer">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsor-qoder-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/sponsor-qoder-light.svg" />
+    <img src="assets/sponsor-qoder-dark.svg" alt="Sponsored by Qoder Dev Pass" width="360" height="72" />
   </picture>
 </a>
 

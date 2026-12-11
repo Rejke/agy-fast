@@ -5,6 +5,7 @@ export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
 }
 
 export type McpToolDefinitionProvider =
@@ -245,12 +246,10 @@ export class McpStdioServer {
         // Ignore malformed or non-local file: URIs
       }
     }
-    if (paths.length > 0) {
-      try {
-        this.onWorkspaceRoots?.(paths);
-      } catch {
-        // Never crash the MCP server if a client-reported root is inaccessible
-      }
+    try {
+      this.onWorkspaceRoots?.(paths);
+    } catch {
+      // Never crash the MCP server if a client-reported root is inaccessible
     }
   }
 
