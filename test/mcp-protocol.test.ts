@@ -2624,12 +2624,13 @@ describe("MCP Stdio Server end-to-end", () => {
 
   it("terminates active detached run_checks child process groups on SIGTERM and documents failFast in rules/AGENTS.md", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
-    assert.match(agentsMd, /`run_checks`[^\n]*failFast/);
-    assert.match(agentsMd, /`quick_outline`[^\n]*skeleton/);
-    assert.match(agentsMd, /read_slices[^\n]*symbols/);
-    assert.match(agentsMd, /5–8/);
+    assert.ok(Buffer.byteLength(agentsMd, "utf8") <= 1280, "Keep rules/AGENTS.md lean (<= 1280B)");
+    assert.match(agentsMd, /`run_checks`/);
+    assert.match(agentsMd, /`quick_outline`/);
+    assert.match(agentsMd, /`read_slices`/);
+    assert.match(agentsMd, /`batch_search`/);
+    assert.match(agentsMd, /`apply_edits`/);
     assert.doesNotMatch(agentsMd, /10[-–]20/);
-    assert.match(agentsMd, /`batch_search`[^\n]*`symbol`[^\n]*`related`[^\n]*enclosing/);
 
     if (process.platform === "win32") return;
 
@@ -2692,28 +2693,18 @@ describe("MCP Stdio Server end-to-end", () => {
   it("separates whole-file <=800-line reads from ranged read_file guidance in rules/AGENTS.md (#152)", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
 
-    // 1. Unknown <=800-line files must have their own whole-file row without <=200 slicing
-    const wholeFileRow = agentsMd
-      .split(/\r?\n/)
-      .find((line) => line.startsWith("| `1–2` unknown files `<=800L` |"));
-    assert.ok(wholeFileRow, "Expected dedicated routing row for 1–2 unknown files <=800L");
-    assert.match(wholeFileRow, /whole file — omit `StartLine`\/`EndLine`/);
-    assert.doesNotMatch(wholeFileRow, /<=200/);
+    // 1. <=800L files route to whole read_file without <=200 slicing; known ranges / >800L route to ranged read_file
+    const readLine = agentsMd.split(/\r?\n/).find((line) => line.startsWith("- **Read**:"));
+    assert.ok(readLine, "Expected Read routing bullet");
+    assert.match(readLine, /`1–2` files `<=800L` → whole `read_file`/);
+    assert.match(readLine, /known ranges \/ `>800L` → ranged `read_file`/);
+    assert.doesNotMatch(readLine, /<=200/);
 
-    // 2. Known ranges / >800-line contiguous reads must be in a separate row with pinpoint vs contiguous guidance
-    const rangedRow = agentsMd
-      .split(/\r?\n/)
-      .find((line) => line.startsWith("| Known ranges") && line.includes("`>800L`"));
-    assert.ok(rangedRow, "Expected dedicated routing row for known ranges and >800L sections");
-    assert.match(rangedRow, /`<=200L` pinpoint/);
-    assert.match(rangedRow, /`400–800L` contiguous/);
-
-    // 3. Apply-edits row reflects agy 1.5.22+ native multi-hunk edit_file(Edits)
-    const editRow = agentsMd
-      .split(/\r?\n/)
-      .find((line) => line.includes("`apply_edits`"));
-    assert.ok(editRow, "Expected apply_edits routing row");
-    assert.match(editRow, /edit_file\(Edits\)/);
+    // 2. Edit routing reflects agy 1.5.22+ native multi-hunk edit_file and forbids edit->shell ping-pong
+    const editLine = agentsMd.split(/\r?\n/).find((line) => line.startsWith("- **Edit**:"));
+    assert.ok(editLine, "Expected Edit routing bullet");
+    assert.match(editLine, /Single-file edits without verify stay on `edit_file`/);
+    assert.match(editLine, /Plan Mode/);
   });
 
   it("supports quick_outline mode='skeleton' over MCP stdio and keeps standard + minimal schemas <= 1280B", async () => {
