@@ -404,6 +404,8 @@ describe("MCP Stdio Server end-to-end", () => {
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
       assert.match(applyTool.description, /Omit line bounds for a unique target/);
+      assert.match(applyTool.description, /Atomic default \(opt-in bestEffort\)/);
+      assert.doesNotMatch(applyTool.description, /auto>=3/);
       assert.match(applyTool.description, /CI=1/);
       assert.doesNotMatch(applyTool.description, /CI=0/);
       assert.deepEqual(

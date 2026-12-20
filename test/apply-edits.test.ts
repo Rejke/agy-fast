@@ -3512,13 +3512,10 @@ describe("apply_edits", () => {
     );
   });
 
-  it("auto-defaults bestEffort=true for >=3 distinct files (respecting explicit bestEffort=false) and emits ambiguous match previews", async () => {
-    const subDir = path.join(tmpDir, "auto-best-effort-and-previews");
+  it("defaults to atomic (bestEffort=false) for >=3 distinct files, supports explicit bestEffort=true opt-in, and emits ambiguous match previews", async () => {
+    const subDir = path.join(tmpDir, "atomic-default-and-previews");
     await fs.mkdir(subDir, { recursive: true });
-    await fs.writeFile(path.join(subDir, "a.ts"), "export const a = 1;\n", "utf8");
-    await fs.writeFile(path.join(subDir, "b.ts"), "export const b = 1;\n", "utf8");
-    await fs.writeFile(
-      path.join(subDir, "c.ts"),
+    const cOriginal =
       [
         "function alpha() {",
         "  return compute();",
@@ -3526,12 +3523,13 @@ describe("apply_edits", () => {
         "function beta() {",
         "  return compute();",
         "}",
-      ].join("\n") + "\n",
-      "utf8",
-    );
+      ].join("\n") + "\n";
+    await fs.writeFile(path.join(subDir, "a.ts"), "export const a = 1;\n", "utf8");
+    await fs.writeFile(path.join(subDir, "b.ts"), "export const b = 1;\n", "utf8");
+    await fs.writeFile(path.join(subDir, "c.ts"), cOriginal, "utf8");
 
-    // 1. Omitted bestEffort on 3 files auto-applies valid files (a.ts, b.ts) and prints match previews for c.ts
-    const autoRes = await runApplyEdits({
+    // 1. Omitted bestEffort on >=3 files aborts atomically (0 files modified) and emits match previews for c.ts
+    const atomicDefaultRes = await runApplyEdits({
       cwd: subDir,
       edits: [
         { path: "a.ts", hunks: [{ target: "a = 1", replacement: "a = 2" }] },
@@ -3539,28 +3537,49 @@ describe("apply_edits", () => {
         { path: "c.ts", hunks: [{ target: "return compute();", replacement: "return 42;" }] },
       ],
     });
-    assert.equal(autoRes.isError, true);
-    assert.match(autoRes.text, /Partial edit applied \(2\/3 file\(s\) written; 1 file\(s\) failed/);
-    assert.match(autoRes.text, /Match previews:/);
-    assert.match(autoRes.text, /function alpha\(\)/);
-    assert.match(autoRes.text, /function beta\(\)/);
-    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 2;\n");
-    assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 2;\n");
+    assert.equal(atomicDefaultRes.isError, true);
+    assert.match(atomicDefaultRes.text, /Atomic edit aborted \(0 files modified\)/);
+    assert.match(atomicDefaultRes.text, /Match previews:/);
+    assert.match(atomicDefaultRes.text, /function alpha\(\)/);
+    assert.match(atomicDefaultRes.text, /function beta\(\)/);
+    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 1;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 1;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "c.ts"), "utf8"), cOriginal);
 
-    // 2. Explicit bestEffort: false on 3 files remains strictly atomic (0 files modified)
+    // 2. Explicit bestEffort: false on >=3 files also remains strictly atomic (0 files modified)
     const strictRes = await runApplyEdits({
       cwd: subDir,
       bestEffort: false,
       edits: [
-        { path: "a.ts", hunks: [{ target: "a = 2", replacement: "a = 3" }] },
-        { path: "b.ts", hunks: [{ target: "b = 2", replacement: "b = 3" }] },
+        { path: "a.ts", hunks: [{ target: "a = 1", replacement: "a = 3" }] },
+        { path: "b.ts", hunks: [{ target: "b = 1", replacement: "b = 3" }] },
         { path: "c.ts", hunks: [{ target: "NONEXISTENT_TOKEN", replacement: "x" }] },
       ],
     });
     assert.equal(strictRes.isError, true);
     assert.match(strictRes.text, /Atomic edit aborted \(0 files modified\)/);
+    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 1;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 1;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "c.ts"), "utf8"), cOriginal);
+
+    // 3. Explicit bestEffort: true on >=3 files commits valid files (a.ts, b.ts) and reports c.ts cleanly
+    const optInRes = await runApplyEdits({
+      cwd: subDir,
+      bestEffort: true,
+      edits: [
+        { path: "a.ts", hunks: [{ target: "a = 1", replacement: "a = 2" }] },
+        { path: "b.ts", hunks: [{ target: "b = 1", replacement: "b = 2" }] },
+        { path: "c.ts", hunks: [{ target: "return compute();", replacement: "return 42;" }] },
+      ],
+    });
+    assert.equal(optInRes.isError, true);
+    assert.match(optInRes.text, /Partial edit applied \(2\/3 file\(s\) written; 1 file\(s\) failed/);
+    assert.match(optInRes.text, /Match previews:/);
+    assert.match(optInRes.text, /function alpha\(\)/);
+    assert.match(optInRes.text, /function beta\(\)/);
     assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 2;\n");
     assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 2;\n");
+    assert.equal(await fs.readFile(path.join(subDir, "c.ts"), "utf8"), cOriginal);
   });
 
   it("auto-recovers in-file unique drift up to 500 lines, emits overlapping-hunk snippets, and runs compound verifyCommands with failFast", async () => {

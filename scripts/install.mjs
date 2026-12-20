@@ -5146,7 +5146,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("apply_edits")) {
     bullets.push(
-      "- **Safe multi-file edits**: Never call `apply_edits` in read-only plan modes; writes stay inside `cwd` by default (`AGY_FAST_ALLOW_OUTSIDE_CWD=1` to opt out). Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, pass `diff: true` for compact `+-2`-line diffs when helpful, and keep inline `verify` commands fast (<=45s; `verifyTimeoutSec` max `150`s).",
+      "- **Safe multi-file edits**: Never call `apply_edits` in read-only plan modes; writes stay inside `cwd` by default (`AGY_FAST_ALLOW_OUTSIDE_CWD=1` to opt out). Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); edits are atomic by default (opt in to `bestEffort: true` only when partial commits across independent files are desired), pass `diff: true` for compact `+-2`-line diffs when helpful, and keep inline `verify` commands fast (<=45s; `verifyTimeoutSec` max `150`s).",
     );
   }
   if (enabled.has("run_checks")) {
@@ -5234,7 +5234,7 @@ function renderSwarmBrief(selectedTools, mcpEntryPosix, platform = process.platf
       platform === "win32"
         ? "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json-b64`; omit `startLine`/`endLine` on unique blocks"
         : "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json` / `--json-b64` / `--stdin`; omit `startLine`/`endLine` on unique blocks";
-    lines.push(`- \`edit\`: \`--cli edit --best-effort --from-file edits.json\` (${jsonHint})`);
+    lines.push(`- \`edit\`: \`--cli edit --from-file edits.json\` (${jsonHint}; optional \`--best-effort\`)`);
   }
   if (enabled.has("run_checks")) {
     lines.push(

@@ -1309,7 +1309,7 @@ export async function runAgyFastCli(
     }
     if (!jsonInput && opts.inlineEdits.length === 0) {
       stderr.write(
-        "Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
+        "Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {\"edits\":[...]}).\n",
       );
       return 1;
     }

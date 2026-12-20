@@ -3490,7 +3490,8 @@ describe("installer", () => {
       assert.ok(briefOut.includes(expectedPosix), "swarm-brief must embed resolved dist/mcp-server.mjs path");
       assert.match(briefOut, /--cli <search\|outline\|slice\|edit\|check>/);
       assert.match(briefOut, /`--cli slice src\/a\.ts:1-60,90-120` \(positional `path:s-e`, NOT `--lineRanges`\)/);
-      assert.match(briefOut, /--cli edit --best-effort --from-file edits\.json/);
+      assert.match(briefOut, /--cli edit --from-file edits\.json/);
+      assert.match(briefOut, /optional `--best-effort`/);
       assert.match(briefOut, /inline `--path f --old a --new b`/);
       assert.match(briefOut, /--json-b64/);
       assert.match(briefOut, /--cli check --compact/);

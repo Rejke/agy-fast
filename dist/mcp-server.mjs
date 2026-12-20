@@ -9148,7 +9148,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       plans.push(r.plan);
     }
   }
-  const bestEffort = input.bestEffort !== void 0 ? Boolean(input.bestEffort) : mergedByPath.size >= 3;
+  const bestEffort = Boolean(input.bestEffort);
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
     const prefix = `${heading}
@@ -22780,7 +22780,7 @@ async function runAgyFastCli(argv, io = {}) {
     }
     if (!jsonInput && opts.inlineEdits.length === 0) {
       stderr.write(
-        `Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {"edits":[...],"bestEffort":true}).
+        `Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {"edits":[...]}).
 `
       );
       return 1;
@@ -24469,7 +24469,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Multi-file OR 1-file edit+verify/verifyCommands (CI=1, failFast). One edits entry per file. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff. <=9600B. Abs cwd.`;
+  const baseDesc = `Multi-file OR 1-file edit+verify/verifyCommands (CI=1, failFast). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort), dryRun, diff. <=9600B. Abs cwd.`;
   return {
     name: "apply_edits",
     description: baseDesc,

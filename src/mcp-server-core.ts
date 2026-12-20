@@ -341,7 +341,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Multi-file OR 1-file edit+verify/verifyCommands (CI=1, failFast). One edits entry per file. Omit line bounds for a unique target. bestEffort (auto>=3), dryRun, diff. <=9600B. Abs cwd.`;
+  const baseDesc = `Multi-file OR 1-file edit+verify/verifyCommands (CI=1, failFast). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort), dryRun, diff. <=9600B. Abs cwd.`;
 
   return {
     name: "apply_edits",

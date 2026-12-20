@@ -2933,10 +2933,8 @@ export async function runApplyEdits(
     }
   }
 
-  // Default to bestEffort for >=3 distinct files unless the caller explicitly passed bestEffort: false,
-  // avoiding discarding large multi-file batches on a single missed hunk.
-  const bestEffort =
-    input.bestEffort !== undefined ? Boolean(input.bestEffort) : mergedByPath.size >= 3;
+  // Default to atomic across all batch sizes; require explicit bestEffort: true for partial commits.
+  const bestEffort = Boolean(input.bestEffort);
 
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort
