@@ -2600,6 +2600,18 @@ export async function runApplyEdits(
     validatedVerifyCommands = specs;
   }
 
+  const rawBestEffort = (input.bestEffort as unknown) === null ? undefined : input.bestEffort;
+  if (rawBestEffort !== undefined && typeof rawBestEffort !== "boolean") {
+    return {
+      text: withValidationExample(
+        "Validation failed (0 files modified):\n- 'bestEffort' must be a boolean.",
+        TOOL_VALIDATION_EXAMPLES.apply_edits,
+      ),
+      isError: true,
+    };
+  }
+  const bestEffort = rawBestEffort === true;
+
   const rawDiff = (input.diff as unknown) === null ? undefined : input.diff;
   if (rawDiff !== undefined && typeof rawDiff !== "boolean") {
     return {
@@ -3013,9 +3025,7 @@ export async function runApplyEdits(
     }
   }
 
-  // Default to atomic across all batch sizes; require explicit bestEffort: true for partial commits.
-  const bestEffort = Boolean(input.bestEffort);
-
+  // Default to atomic across all batch sizes; require literal bestEffort: true for partial commits.
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort
       ? "Edit aborted (0 files modified):"

@@ -3563,6 +3563,33 @@ describe("apply_edits", () => {
     assert.equal(await fs.readFile(path.join(subDir, "b.ts"), "utf8"), "export const b = 1;\n");
     assert.equal(await fs.readFile(path.join(subDir, "c.ts"), "utf8"), cOriginal);
 
+    // 2b. Non-boolean bestEffort ("false") is rejected with 0 files modified; null defaults to atomic
+    const stringFalseRes = await runApplyEdits({
+      cwd: subDir,
+      bestEffort: "false" as unknown as boolean,
+      edits: [
+        { path: "a.ts", hunks: [{ target: "a = 1", replacement: "a = 4" }] },
+        { path: "b.ts", hunks: [{ target: "b = 1", replacement: "b = 4" }] },
+        { path: "c.ts", hunks: [{ target: "NONEXISTENT_TOKEN", replacement: "x" }] },
+      ],
+    });
+    assert.equal(stringFalseRes.isError, true);
+    assert.match(stringFalseRes.text, /'bestEffort' must be a boolean/);
+    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 1;\n");
+
+    const nullBestEffortRes = await runApplyEdits({
+      cwd: subDir,
+      bestEffort: null as unknown as boolean,
+      edits: [
+        { path: "a.ts", hunks: [{ target: "a = 1", replacement: "a = 4" }] },
+        { path: "b.ts", hunks: [{ target: "b = 1", replacement: "b = 4" }] },
+        { path: "c.ts", hunks: [{ target: "NONEXISTENT_TOKEN", replacement: "x" }] },
+      ],
+    });
+    assert.equal(nullBestEffortRes.isError, true);
+    assert.match(nullBestEffortRes.text, /Atomic edit aborted \(0 files modified\)/);
+    assert.equal(await fs.readFile(path.join(subDir, "a.ts"), "utf8"), "export const a = 1;\n");
+
     // 3. Explicit bestEffort: true on >=3 files commits valid files (a.ts, b.ts) and reports c.ts cleanly
     const optInRes = await runApplyEdits({
       cwd: subDir,

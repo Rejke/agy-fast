@@ -10359,6 +10359,17 @@ async function runApplyEdits(input) {
     }
     validatedVerifyCommands = specs;
   }
+  const rawBestEffort = input.bestEffort === null ? void 0 : input.bestEffort;
+  if (rawBestEffort !== void 0 && typeof rawBestEffort !== "boolean") {
+    return {
+      text: withValidationExample(
+        "Validation failed (0 files modified):\n- 'bestEffort' must be a boolean.",
+        TOOL_VALIDATION_EXAMPLES.apply_edits
+      ),
+      isError: true
+    };
+  }
+  const bestEffort = rawBestEffort === true;
   const rawDiff = input.diff === null ? void 0 : input.diff;
   if (rawDiff !== void 0 && typeof rawDiff !== "boolean") {
     return {
@@ -10708,7 +10719,6 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       plans.push(r.plan);
     }
   }
-  const bestEffort = Boolean(input.bestEffort);
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
     const prefix = `${heading}
@@ -21626,6 +21636,7 @@ async function executeSingleQuery(rawQuery, index, baseCwd, useRg, budget) {
     ...rawRecord.caseSensitive === null ? { caseSensitive: void 0 } : {},
     ...rawRecord.outputMode === null || rawRecord.outputMode === "" ? { outputMode: void 0 } : {},
     ...rawRecord.sortBy === null || rawRecord.sortBy === "" ? { sortBy: void 0 } : {},
+    ...rawRecord.expand === null || rawRecord.expand === "" ? { expand: void 0 } : {},
     ...rawRecord.contextLines === null ? { contextLines: void 0 } : {},
     ...rawRecord.maxResults === null ? { maxResults: void 0 } : {}
   };
@@ -21714,7 +21725,7 @@ async function executeSingleQuery(rawQuery, index, baseCwd, useRg, budget) {
         )
       );
     }
-    if (query.expand !== void 0 && query.expand !== null && query.expand !== "auto" && query.expand !== "none" && query.expand !== "symbol") {
+    if (query.expand !== void 0 && query.expand !== "auto" && query.expand !== "none" && query.expand !== "symbol") {
       throw new QuerySchemaError(
         withValidationExample(
           "Invalid expand (expected 'auto', 'none', or 'symbol')",

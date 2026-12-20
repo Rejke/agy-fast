@@ -4126,6 +4126,14 @@ describe("batch_search", () => {
       assert.match(autoRes.text, /\[function\] autoExpandedTarget/);
       assert.match(autoRes.text, /AUTO_BODY_SENTINEL = 777/);
 
+      const nullExpandRes = await runBatchSearch({
+        cwd: expDir,
+        queries: [{ type: "text", path: "real_service.ts", pattern: "autoExpandedTarget", expand: null as unknown as "auto" }],
+      });
+      assert.equal(nullExpandRes.isError, false, nullExpandRes.text);
+      assert.match(nullExpandRes.text, /\[function\] autoExpandedTarget/);
+      assert.match(nullExpandRes.text, /AUTO_BODY_SENTINEL = 777/);
+
       const optOutRes = await runBatchSearch({
         cwd: expDir,
         queries: [{ type: "text", path: "real_service.ts", pattern: "autoExpandedTarget", expand: "none" }],

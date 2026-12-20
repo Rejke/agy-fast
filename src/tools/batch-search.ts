@@ -3749,6 +3749,7 @@ async function executeSingleQuery(
       ? { outputMode: undefined }
       : {}),
     ...(rawRecord.sortBy === null || rawRecord.sortBy === "" ? { sortBy: undefined } : {}),
+    ...(rawRecord.expand === null || rawRecord.expand === "" ? { expand: undefined } : {}),
     ...(rawRecord.contextLines === null ? { contextLines: undefined } : {}),
     ...(rawRecord.maxResults === null ? { maxResults: undefined } : {}),
   };
@@ -3839,7 +3840,6 @@ async function executeSingleQuery(
     }
     if (
       query.expand !== undefined &&
-      (query.expand as unknown) !== null &&
       query.expand !== "auto" &&
       query.expand !== "none" &&
       query.expand !== "symbol"
