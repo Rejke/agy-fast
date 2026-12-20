@@ -2,8 +2,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/index.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
-import { DEFAULT_IGNORE_DIRS, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
+import { DEFAULT_IGNORE_DIRS, decodeTextBuffer, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
 import { sliceSafeChars } from "./output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "./path-suggest.js";
+import { getCachedOutline, isStableOutlineRead, setCachedOutline } from "./workspace-cache.js";
 
 export interface SmartSearchLine {
   lineNumber: number;
@@ -43,8 +45,22 @@ export const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]
 export const buildSymbolRegexPattern = (sym: string): string =>
   `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 export const isTestFilePath = (rel: string): boolean => TEST_PATH_RE.test(rel);
-export const isCommentLine = (t: string): boolean =>
-  t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("#");
+const C_PREPROCESSOR_LINE_RE =
+  /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
+const PREPROCESSOR_EXTS = new Set([
+  ".c", ".cc", ".cpp", ".cxx", ".c++",
+  ".h", ".hh", ".hpp", ".hxx", ".h++",
+  ".m", ".mm", ".inl", ".ipp", ".tpp",
+  ".cs", ".cu", ".cuh", ".swift",
+  ".glsl", ".hlsl", ".metal", ".vert", ".frag",
+]);
+export const isCommentLine = (t: string, relPath?: string): boolean => {
+  if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) return true;
+  if (!t.startsWith("#")) return false;
+  if (!C_PREPROCESSOR_LINE_RE.test(t)) return true;
+  if (!relPath) return false;
+  return !PREPROCESSOR_EXTS.has(path.posix.extname(relPath.replace(/\\/g, "/")).toLowerCase());
+};
 
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -70,6 +86,7 @@ export function createSymbolClassifier(symbol: string, caseSensitive = true): (r
   const mod = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
   const impExpRe = new RegExp(`^(?:import\\b|export\\s+(?:type\\s+)?\\{|export\\s+\\*|export\\s+default\\s+${s}(?![A-Za-z0-9_$])|from\\s+\\S+\\s+import\\b|(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+|(?:module\\.)?exports(?:\\.[A-Za-z0-9_$]+)?\\s*=)|\\brequire\\s*\\(`, fl);
   const defRes = [
+    `^#\\s*define\\s+${s}(?=\\s|$|\\()`,
     `^(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\s*\\*?|class|interface|type|(?:const\\s+)?enum|namespace)\\s+${s}(?=\\s|[<(={:;]|$)`,
     `^(?:export\\s+)?(?:declare\\s+)?(?:const|let|var)\\s+${s}\\s*(?::[^=]+)?=(?!=)`,
     `^(?:${mod}\\s+)+\\*?${s}\\s*(?:<[^>]*>)?\\s*\\(`,
@@ -85,7 +102,7 @@ export function createSymbolClassifier(symbol: string, caseSensitive = true): (r
 
   return (rel, line) => {
     const t = line.trim();
-    if (!t || isCommentLine(t) || isTestFilePath(rel)) return "tests/comments";
+    if (!t || isCommentLine(t, rel) || isTestFilePath(rel)) return "tests/comments";
     if (impExpRe.test(t)) return "exports/imports";
     if (defRes.some((re) => re.test(t)) || (!isCtrl && bareMethodRe.test(t))) return "definitions";
     if (C_EXTS.has(path.posix.extname(rel).toLowerCase()) && !STMT_KW_RE.test(t) && cMethodRe.test(t)) return "definitions";
@@ -355,6 +372,7 @@ export async function buildEnclosingSection(params: {
   budgetExceeded?: boolean;
   maxEnclosingFiles?: number;
   enclosingConcurrency?: number;
+  useOutlineCache?: boolean;
 }): Promise<RenderedSmartSection> {
   const {
     header,
@@ -366,6 +384,7 @@ export async function buildEnclosingSection(params: {
     budgetExceeded = false,
     maxEnclosingFiles = MAX_ENCLOSING_FILES,
     enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY,
+    useOutlineCache = false,
   } = params;
 
   const classify = symbolMode ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive) : null;
@@ -405,12 +424,21 @@ export async function buildEnclosingSection(params: {
       const st = await fs.stat(abs);
       if (!st.isFile() || st.size > MAX_FILE_BYTES) return;
       const buf = await fs.readFile(abs);
-      if (isLikelyBinary(buf)) return;
-      const raw = buf.toString("utf8");
-      const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+      const { content, encoding } = decodeTextBuffer(buf, { filePath: abs, allowLegacyEncoding: true });
+      const lines = content.replace(/\r\n/g, "\n").split("\n");
+      const cacheable = useOutlineCache && await isStableOutlineRead(abs, st, buf.length);
+      const cached = cacheable ? getCachedOutline(abs, st) : null;
+      const symbols = cached ? cached.symbols : extractSymbols(abs, content);
+      if (cacheable && !cached && !content.includes("\uFFFD")) {
+        setCachedOutline(abs, st, {
+          lineCount: lines.length,
+          encoding,
+          symbols,
+        });
+      }
       fileData.set(file, {
-        lines: content.replace(/\r\n/g, "\n").split("\n"),
-        symbols: extractSymbols(abs, content),
+        lines,
+        symbols,
       });
     } catch { /* fallback */ }
   });
@@ -756,7 +784,7 @@ async function findReverseImporters(
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       const t = line.text.trim();
-      if (!t || isCommentLine(t) || !IMPORT_LINE_RE.test(t)) continue;
+      if (!t || isCommentLine(t, fm.file) || !IMPORT_LINE_RE.test(t)) continue;
       const relSpecs = [...t.matchAll(/['"](\.[^'"]+)['"]/g)].map((m) => m[1]!);
       if (relSpecs.length) {
         for (const sp of relSpecs) if ((await resolveLocalImport(sp, fromDir, cwd)) === targetAbs) { importers.add(fm.file); return; }
@@ -901,8 +929,18 @@ export async function runRelatedQuery(params: {
     cwd = rc;
     targetAbs = rt;
   }
-  const stat = await fs.stat(targetAbs).catch(() => null);
-  if (!stat) throw new Error(`Target file does not exist: ${trimmed}`);
+  let stat;
+  try {
+    stat = await fs.stat(targetAbs);
+  } catch (err) {
+    if (isEnoentError(err)) {
+      const hint = await formatDidYouMeanSuffix(targetAbs, cwd);
+      throw new Error(`Target file does not exist: ${trimmed}${hint}`);
+    }
+    throw new Error(
+      `Cannot access target file '${trimmed}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   if (!stat.isFile()) throw new Error(`Target path is a directory, expected a file: ${trimmed}`);
 
   const relTarget = toPosixPath(path.relative(cwd, targetAbs));

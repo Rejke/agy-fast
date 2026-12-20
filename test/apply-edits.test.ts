@@ -10,6 +10,7 @@ import {
   runApplyEdits,
   type FileEdit,
 } from "../src/tools/apply-edits.js";
+import { WINDOWS_CMD_SINGLE_QUOTE_HINT } from "../src/utils/exec-utils.js";
 
 describe("apply_edits", () => {
   let tmpDir: string;
@@ -3904,5 +3905,130 @@ describe("apply_edits", () => {
       afterDashTimeoutRes.text,
       /Hint: command looks like a watch\/dev-server process/,
     );
+
+    if (process.platform === "win32") {
+      const sqVerifyRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [
+          { path: "verify-ci.js", hunks: [{ target: "v = 5", replacement: "v = 6" }] },
+        ],
+        verify: "cmd /c echo 'a < b' && exit /b 1",
+      });
+      assert.equal(sqVerifyRes.isError, false);
+      assert.match(sqVerifyRes.text, /Verify \[FAIL/);
+      assert.ok(sqVerifyRes.text.includes(WINDOWS_CMD_SINGLE_QUOTE_HINT));
+    }
+  });
+
+  it("accepts OpenAI strict-schema null/empty optionals (#237) while preserving corrupted_literal guard and compact partial applied paths (#236)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-apply-strict-"));
+    try {
+      await fs.writeFile(path.join(dir, "edit-me.txt"), "hello world\n", "utf8");
+
+      // 1. Strict-schema hunks payload with create: "", overwrite: false, null bounds & top-level nulls
+      const hunksRes = await runApplyEdits({
+        cwd: dir,
+        edits: [
+          {
+            path: "edit-me.txt",
+            create: "",
+            overwrite: false,
+            hunks: [
+              {
+                target: "hello world",
+                replacement: "hello strict",
+                startLine: null as unknown as number,
+                endLine: null as unknown as number,
+                replaceAll: null as unknown as boolean,
+              },
+            ],
+          },
+        ],
+        dryRun: null as unknown as boolean,
+        bestEffort: null as unknown as boolean,
+        diff: null as unknown as boolean,
+        verify: null as unknown as string,
+        verifyTimeoutSec: null as unknown as number,
+        maxVerifyChars: null as unknown as number,
+      });
+      assert.equal(hunksRes.isError, false, hunksRes.text);
+      assert.equal(await fs.readFile(path.join(dir, "edit-me.txt"), "utf8"), "hello strict\n");
+
+      // 2. Strict-schema create payload with hunks: null and overwrite: null
+      const createRes = await runApplyEdits({
+        cwd: dir,
+        edits: [
+          {
+            path: "created-strict.txt",
+            create: "created ok\n",
+            hunks: null as unknown as undefined,
+            overwrite: null as unknown as boolean,
+          },
+        ],
+      });
+      assert.equal(createRes.isError, false, createRes.text);
+      assert.equal(await fs.readFile(path.join(dir, "created-strict.txt"), "utf8"), "created ok\n");
+
+      // 3. Creating an empty file via create: "" without hunks still succeeds
+      const emptyCreateRes = await runApplyEdits({
+        cwd: dir,
+        edits: [{ path: "empty-strict.txt", create: "", hunks: null as unknown as undefined }],
+      });
+      assert.equal(emptyCreateRes.isError, false, emptyCreateRes.text);
+      assert.equal(await fs.readFile(path.join(dir, "empty-strict.txt"), "utf8"), "");
+
+      // 4. Explicit overwrite: true + create: "" + hunks still rejects ambiguous dual-mode entry
+      const ambiguousRes = await runApplyEdits({
+        cwd: dir,
+        edits: [
+          {
+            path: "edit-me.txt",
+            create: "",
+            overwrite: true,
+            hunks: [{ target: "hello strict", replacement: "nope" }],
+          },
+        ],
+      });
+      assert.equal(ambiguousRes.isError, true);
+      assert.match(ambiguousRes.text, /cannot specify both 'create' and 'hunks'/);
+
+      // 5. Antigravity corrupted_literal guard stays active when hunks: null arrives without create
+      const corruptedNullHunks = await runApplyEdits({
+        cwd: dir,
+        edits: [{ path: "edit-me.txt", hunks: null as unknown as undefined }],
+      });
+      assert.equal(corruptedNullHunks.isError, true);
+      assert.match(corruptedNullHunks.text, /nested argument serialization corruption detected/);
+
+      // 6. bestEffort partial success under heavy failure diagnostics still preserves applied paths cleanly (#236)
+      const edits: Array<{ path: string; hunks: Array<{ target: string; replacement: string }> }> = [];
+      for (let i = 0; i < 6; i++) {
+        const p = `ok_${i}.txt`;
+        await fs.writeFile(path.join(dir, p), `ok_line_${i}\n`, "utf8");
+        edits.push({
+          path: p,
+          hunks: [{ target: `ok_line_${i}`, replacement: `updated_line_${i}` }],
+        });
+      }
+      for (let i = 0; i < 8; i++) {
+        const p = `fail_${i}.txt`;
+        await fs.writeFile(
+          path.join(dir, p),
+          Array.from({ length: 30 }, (_, n) => `line_${n}_${"z".repeat(70)}`).join("\n") + "\n",
+          "utf8",
+        );
+        edits.push({
+          path: p,
+          hunks: [{ target: `MISSING_LONG_TOKEN_${i}_${"q".repeat(120)}`, replacement: "x" }],
+        });
+      }
+      const partialRes = await runApplyEdits({ cwd: dir, bestEffort: true, edits });
+      assert.equal(partialRes.isError, true);
+      assert.ok(Buffer.byteLength(partialRes.text, "utf8") <= 8_800);
+      assert.match(partialRes.text, /Partial edit applied \(6\/14 file\(s\) written/);
+      assert.match(partialRes.text, /ok_0\.txt/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });

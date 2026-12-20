@@ -1872,4 +1872,87 @@ describe("agy-fast --cli direct runner", () => {
     assert.match(inlineEdit.stdout, /Verify \[PASS/);
     assert.equal(await fs.readFile(editTarget, "utf8"), "export const n = 2;\n");
   });
+
+  it("keeps slice --symbol exit status independent of truncation and hit order", async () => {
+    const missing = Array.from({ length: 16 }, (_, i) => "Absent" + i);
+    for (const [names, expected] of [
+      [[...missing, "add"], 0],
+      [["add", ...missing], 0],
+      [missing, 1],
+    ] as const) {
+      const result = await runCliSubprocess(
+        ["slice", "--max-chars", "1000", "--symbol", "src/math.ts::" + names.join(",")],
+        { cwd: tmpDir },
+      );
+      assert.match(result.stdout, /truncated/);
+      if (names[0] === "Absent0") assert.doesNotMatch(result.stdout, /\[function\] add/);
+      assert.equal(result.code, expected, result.stdout);
+    }
+  });
+
+  it("exits non-zero when --cli slice --symbol fails with missing file or all-NOT-FOUND symbols (#181)", async () => {
+    assert.equal(
+      shouldCliExitNonZero("read_slices", {
+        text: "## Symbols: missing.ts\nERROR: File not found: missing.ts",
+        isError: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCliExitNonZero("read_slices", {
+        text: "## Symbols: src/math.ts (10 lines)\n--- Symbol 'Nope' NOT FOUND ---\nAvailable symbols: add(L1)",
+        isError: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCliExitNonZero("read_slices", {
+        text: "## Symbols: src/math.ts (10 lines)\n--- Symbol 'foo'bar' NOT FOUND ---\nAvailable symbols: add(L1)",
+        isError: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCliExitNonZero("read_slices", {
+        text: "## Symbols: src/math.ts (10 lines)\n--- [function] add L1-L3 (of 10) ---\n1: export function add() {}\n--- Symbol 'Nope' NOT FOUND ---\nAvailable symbols: add(L1)",
+        isError: false,
+      }),
+      false,
+    );
+
+    const out1 = new PassThrough();
+    const err1 = new PassThrough();
+    const codeMissingFile = await runAgyFastCli(
+      ["slice", "--cwd", tmpDir, "--symbol", "does-not-exist.ts::foo"],
+      { cwd: tmpDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out1, stderr: err1 },
+    );
+    assert.equal(codeMissingFile, 1);
+
+    const symDir = path.join(tmpDir, "sym-exit-test");
+    await fs.mkdir(symDir, { recursive: true });
+    await fs.writeFile(path.join(symDir, "ok.ts"), "export function present() { return 1; }\n", "utf8");
+    const out2 = new PassThrough();
+    const err2 = new PassThrough();
+    const codeMissingSym = await runAgyFastCli(
+      ["slice", "--cwd", symDir, "--symbol", "ok.ts::NotThere"],
+      { cwd: symDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out2, stderr: err2 },
+    );
+    assert.equal(codeMissingSym, 1);
+
+    const out2b = new PassThrough();
+    const err2b = new PassThrough();
+    const codeMissingQuotedSym = await runAgyFastCli(
+      ["slice", "--cwd", symDir, "--symbol", "ok.ts::foo'bar"],
+      { cwd: symDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out2b, stderr: err2b },
+    );
+    assert.equal(codeMissingQuotedSym, 1);
+
+    const out3 = new PassThrough();
+    const err3 = new PassThrough();
+    const codeFoundSym = await runAgyFastCli(
+      ["slice", "--cwd", symDir, "--symbol", "ok.ts::present"],
+      { cwd: symDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out3, stderr: err3 },
+    );
+    assert.equal(codeFoundSym, 0);
+  });
 });

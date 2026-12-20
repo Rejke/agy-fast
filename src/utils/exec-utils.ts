@@ -1713,20 +1713,17 @@ export function isWindowsBatchShimCommand(
   return WINDOWS_BATCH_SHIMS.has(base);
 }
 
-/**
- * Parses a single direct executable invocation whose arguments contain embedded
- * newlines inside quotes (e.g. `node -e "\nconst x = 42;\nconsole.log(\`val=${x}\`);\n"`)
- * using Windows CommandLineToArgvW backslash-before-quote rules, so it can be
- * spawned directly (`shell: false`) without cmd.exe truncation or PowerShell
- * double-quote interpolation. Returns `null` if any unquoted shell operator is present.
- */
-export function parseDirectMultilineCommand(
+function tokenizeDirectWindowsCommand(
   command: string,
-  options?: WindowsCommandResolutionOptions,
-): { bin: string; args: string[] } | null {
+  options?: WindowsCommandResolutionOptions & {
+    rejectUnquotedCaret?: boolean;
+    rejectDoubleQuotedEnvVar?: boolean;
+  },
+): { bin: string; args: string[]; argHadSingleQuote: boolean[] } | null {
   const trimmed = command.trim();
   if (!trimmed) return null;
   const tokens: string[] = [];
+  const tokenHadSingleQuote: boolean[] = [];
   let i = 0;
 
   while (i < trimmed.length) {
@@ -1736,14 +1733,22 @@ export function parseDirectMultilineCommand(
 
     let tok = "";
     let quote: '"' | "'" | null = null;
+    let hadSingleQuote = false;
+    let doubleSpan = "";
     while (i < trimmed.length) {
       const ch = trimmed[i]!;
       if (quote === null) {
         if (ch === " " || ch === "\t") break;
         if (ch === "\r" || ch === "\n") return null;
         if (DIRECT_FORBIDDEN_UNQUOTED_RE.test(ch)) return null;
+        if (options?.rejectUnquotedCaret && ch === "^") return null;
         if (ch === '"' || ch === "'") {
           quote = ch;
+          if (ch === "'") {
+            hadSingleQuote = true;
+          } else {
+            doubleSpan = "";
+          }
           i++;
           continue;
         }
@@ -1766,29 +1771,42 @@ export function parseDirectMultilineCommand(
         let bs = 0;
         while (i + bs < trimmed.length && trimmed[i + bs] === "\\") bs++;
         if (trimmed[i + bs] === '"') {
-          tok += "\\".repeat(Math.floor(bs / 2));
+          const slashes = "\\".repeat(Math.floor(bs / 2));
+          tok += slashes;
+          doubleSpan += slashes;
           if (bs % 2 === 1) {
             tok += '"';
+            doubleSpan += '"';
           } else {
+            if (options?.rejectDoubleQuotedEnvVar && WINDOWS_CMD_ENV_VAR_RE.test(doubleSpan)) {
+              return null;
+            }
             quote = null;
           }
           i += bs + 1;
           continue;
         }
-        tok += "\\".repeat(bs);
+        const slashes = "\\".repeat(bs);
+        tok += slashes;
+        doubleSpan += slashes;
         i += bs;
         continue;
       }
       if (ch === '"') {
+        if (options?.rejectDoubleQuotedEnvVar && WINDOWS_CMD_ENV_VAR_RE.test(doubleSpan)) {
+          return null;
+        }
         quote = null;
         i++;
         continue;
       }
       tok += ch;
+      doubleSpan += ch;
       i++;
     }
     if (quote !== null) return null;
     tokens.push(tok);
+    tokenHadSingleQuote.push(hadSingleQuote);
   }
 
   if (tokens.length === 0) return null;
@@ -1800,7 +1818,85 @@ export function parseDirectMultilineCommand(
   if (WINDOWS_CMD_BUILTINS.has(base) || isWindowsBatchShimCommand(bin, options)) {
     return null;
   }
-  return { bin, args: tokens.slice(1) };
+  return {
+    bin,
+    args: tokens.slice(1),
+    argHadSingleQuote: tokenHadSingleQuote.slice(1),
+  };
+}
+
+/**
+ * Parses a single direct executable invocation whose arguments contain embedded
+ * newlines inside quotes (e.g. `node -e "\nconst x = 42;\nconsole.log(\`val=${x}\`);\n"`)
+ * using Windows CommandLineToArgvW backslash-before-quote rules, so it can be
+ * spawned directly (`shell: false`) without cmd.exe truncation or PowerShell
+ * double-quote interpolation. Returns `null` if any unquoted shell operator is present.
+ */
+export function parseDirectMultilineCommand(
+  command: string,
+  options?: WindowsCommandResolutionOptions,
+): { bin: string; args: string[] } | null {
+  const parsed = tokenizeDirectWindowsCommand(command, options);
+  return parsed ? { bin: parsed.bin, args: parsed.args } : null;
+}
+
+const DIRECT_INLINE_PYTHON_BIN_RE = /^(?:python(?:\d+(?:\.\d+)?)?|py)$/;
+
+/**
+ * Parses standalone single-line single-quoted inline script invocations
+ * (`python -c '...'`, `node -e '...'`, `node -p '...'`) so `runShellCommandAsync`
+ * can spawn them directly (`shell: false`) on Windows instead of letting
+ * `cmd.exe` leave literal `'...'` quotes intact and choke on `{}` / `<` / `>`.
+ */
+export function parseDirectWindowsInlineScriptCommand(
+  command: string,
+  options?: WindowsCommandResolutionOptions,
+): { bin: string; args: string[] } | null {
+  const trimmed = command.trim();
+  if (!trimmed || hasEmbeddedNewline(trimmed) || !trimmed.includes("'")) {
+    return null;
+  }
+  const parsed = tokenizeDirectWindowsCommand(trimmed, {
+    ...options,
+    rejectUnquotedCaret: true,
+    rejectDoubleQuotedEnvVar: true,
+  });
+  if (!parsed) return null;
+
+  const base = path.win32.basename(parsed.bin).toLowerCase().replace(/\.exe$/, "");
+  const { args, argHadSingleQuote } = parsed;
+  if (DIRECT_INLINE_PYTHON_BIN_RE.test(base)) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--") break;
+      if (arg === "-c") {
+        return i + 1 < args.length && argHadSingleQuote[i + 1]
+          ? { bin: parsed.bin, args }
+          : null;
+      }
+      if (arg.startsWith("-c") && arg.length > 2) {
+        return argHadSingleQuote[i] ? { bin: parsed.bin, args } : null;
+      }
+    }
+    return null;
+  }
+
+  if (base === "node") {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--") break;
+      if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
+        return i + 1 < args.length && argHadSingleQuote[i + 1]
+          ? { bin: parsed.bin, args }
+          : null;
+      }
+      if (/^--(?:eval|print)=/.test(arg)) {
+        return argHadSingleQuote[i] ? { bin: parsed.bin, args } : null;
+      }
+    }
+  }
+
+  return null;
 }
 
 function escapeBatchStrayPercents(
@@ -2440,6 +2536,7 @@ export type WindowsShellRoute =
     }
   | { kind: "explicit-ps-multiline-error"; error: string }
   | { kind: "powershell"; command: string; isMultiline: boolean }
+  | { kind: "direct-single"; bin: string; args: string[] }
   | { kind: "direct-multiline"; bin: string; args: string[] }
   | { kind: "direct-multiline-error"; error: string }
   | { kind: "cmd-multiline-batch"; command: string }
@@ -2521,6 +2618,11 @@ export function planWindowsShellRoute(
       };
     }
     return { kind: "cmd-multiline-batch", command: effectiveCommand };
+  }
+
+  const directSingle = parseDirectWindowsInlineScriptCommand(effectiveCommand, options);
+  if (directSingle) {
+    return { kind: "direct-single", bin: directSingle.bin, args: directSingle.args };
   }
 
   return { kind: "cmd-single", command: effectiveCommand };
@@ -2633,6 +2735,7 @@ export async function runShellCommandAsync(
         }
         return spawnAndCollect(route.command, [], true, effectiveOptions);
       }
+      case "direct-single":
       case "direct-multiline":
         return spawnAndCollect(route.bin, route.args, false, effectiveOptions);
       case "cmd-multiline-batch":
@@ -2972,10 +3075,93 @@ export function resolveRipgrepBinary(
   return resolved;
 }
 
+const TERMUX_DEFAULT_PREFIX = "/data/data/com.termux/files/usr";
+const TERMUX_DEFAULT_SH = `${TERMUX_DEFAULT_PREFIX}/bin/sh`;
+const NON_POSIX_SHELL_RE = /(?:^|\/)(?:fish|nu|nushell|csh|tcsh|pwsh)$/i;
+
+/**
+ * Resolves the `shell` option passed to Node's `child_process.spawn` on POSIX/Android.
+ *
+ * On standard macOS/Linux (`shell: true` -> `/bin/sh`), returns `true` unchanged when
+ * `/bin/sh` exists. On Android, Termux-compiled Node patches `shell: true` to spawn
+ * `/data/data/com.termux/files/usr/bin/sh`, which fails with `ENOENT` under non-standard
+ * Android prefixes such as `PREFIX=/data/user/0/com.agy/files/usr` (#196).
+ */
+export function resolvePosixShellOption(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  checkExecutable: (filePath: string) => boolean = (p) => isExecutableFileSync(p, platform),
+): boolean | string {
+  if (platform === "win32") return true;
+
+  const isAndroid = platform === "android";
+  const rawPrefix = env.PREFIX?.trim() ?? "";
+  const prefix =
+    rawPrefix && path.posix.isAbsolute(rawPrefix)
+      ? path.posix.normalize(rawPrefix).replace(/\/+$/, "")
+      : "";
+  const hasAndroidPrefix = Boolean(
+    prefix &&
+      (isAndroid ||
+        Boolean(env.TERMUX_VERSION) ||
+        /^\/data\/(?:data|user\/\d+)\//.test(prefix)),
+  );
+
+  // Fast path on healthy standard macOS/Linux hosts: keep `shell: true` unchanged.
+  if (!isAndroid && !hasAndroidPrefix) {
+    if (checkExecutable("/bin/sh")) {
+      return true;
+    }
+  } else if (!prefix || prefix === TERMUX_DEFAULT_PREFIX) {
+    // Standard com.termux prefix: keep `shell: true` when Node's patched default exists.
+    if (checkExecutable(TERMUX_DEFAULT_SH)) {
+      return true;
+    }
+  }
+
+  // Resolve an existing POSIX `sh` in deterministic order (never prefer non-POSIX $SHELL).
+  const candidates: string[] = [];
+  if (prefix) {
+    candidates.push(path.posix.join(prefix, "bin", "sh"));
+  }
+  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
+  if (rawPath) {
+    for (const rawDir of rawPath.split(":")) {
+      const dir = rawDir.trim();
+      if (dir && path.posix.isAbsolute(dir)) {
+        candidates.push(path.posix.join(dir, "sh"));
+      }
+    }
+  }
+  candidates.push("/bin/sh", "/system/bin/sh", TERMUX_DEFAULT_SH);
+
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    if (checkExecutable(cand)) {
+      return cand;
+    }
+  }
+
+  // Last-resort fallback: $SHELL only if absolute, executable, and POSIX-compatible.
+  const envShell = env.SHELL?.trim() ?? "";
+  if (
+    envShell &&
+    path.posix.isAbsolute(envShell) &&
+    !NON_POSIX_SHELL_RE.test(envShell) &&
+    checkExecutable(envShell)
+  ) {
+    return envShell;
+  }
+
+  return true;
+}
+
 function spawnAndCollect(
   commandOrBin: string,
   args: string[],
-  shell: boolean,
+  shell: boolean | string,
   options: ExecOptions,
 ): Promise<ExecResult> {
   if (options.signal?.aborted) {
@@ -3018,15 +3204,21 @@ function spawnAndCollect(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
 
+    const spawnEnv = options.env !== undefined ? options.env : buildSpawnEnv(process.env);
+    const effectiveShell: boolean | string =
+      shell === true && process.platform !== "win32"
+        ? resolvePosixShellOption(spawnEnv, process.platform)
+        : shell;
+
     let child;
     try {
       child = spawn(commandOrBin, args, {
         cwd: options.cwd,
-        shell,
+        shell: effectiveShell,
         detached,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: options.env !== undefined ? options.env : buildSpawnEnv(process.env),
+        env: spawnEnv,
       });
     } catch (err) {
       resolve({
@@ -3148,6 +3340,62 @@ function spawnAndCollect(
 
 export const WATCH_MODE_TIMEOUT_HINT =
   "Hint: command looks like a watch/dev-server process; pass --run or a non-watch command.";
+
+export const WINDOWS_CMD_SINGLE_QUOTE_HINT =
+  "Hint: cmd.exe treats single quotes (') as literal characters, so unescaped <, >, |, &, or {} inside '...' can fail; use double quotes, PowerShell syntax, or a temporary script file.";
+
+/**
+ * Emits an actionable diagnostic hint when a command executed via Windows `cmd.exe`
+ * exits non-zero and contains balanced `'...'` spans holding `<`, `>`, `|`, `&`, or `{}`
+ * (skipping double-quoted strings and English contractions like `don't`).
+ */
+export function detectWindowsCmdSingleQuoteHint(
+  command: string,
+  exitCode: number | null,
+  platform: NodeJS.Platform = process.platform,
+  options?: WindowsCommandResolutionOptions,
+): string | null {
+  if (platform !== "win32" || exitCode === null || exitCode === 0) {
+    return null;
+  }
+  const route = planWindowsShellRoute(command, options);
+  if (route.kind !== "cmd-single" && route.kind !== "cmd-multiline-batch") {
+    return null;
+  }
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < command.length && (command[i + 1] === "\\" || command[i + 1] === '"')) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        if (command[i + 1] === '"') i++;
+        else inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      const prev = i > 0 ? command[i - 1]! : "";
+      if (i === 0 || /[\s=;|&({,]/.test(prev)) {
+        const closeIdx = command.indexOf("'", i + 1);
+        if (closeIdx !== -1) {
+          const span = command.slice(i + 1, closeIdx);
+          if (/[<>{}|&]/.test(span)) {
+            return WINDOWS_CMD_SINGLE_QUOTE_HINT;
+          }
+          i = closeIdx;
+        }
+      }
+    }
+  }
+  return null;
+}
 
 interface ShellToken {
   value: string;

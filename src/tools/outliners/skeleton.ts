@@ -84,13 +84,14 @@ export function formatSymbolLine(s: SymbolEntry): string {
 
 export function formatStandardOutlineSection(
   relPath: string,
-  lines: string[],
+  lines: string[] | number,
   symbols: SymbolEntry[],
   headerSuffix = "",
 ):
   | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
   | { kind: "static"; fullText: string } {
-  const header = `## Outline: ${relPath} (${lines.length} lines)${headerSuffix}`;
+  const lineCount = typeof lines === "number" ? lines : lines.length;
+  const header = `## Outline: ${relPath} (${lineCount} lines)${headerSuffix}`;
   if (symbols.length === 0) {
     return {
       kind: "static",

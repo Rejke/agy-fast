@@ -4,6 +4,18 @@ import { promises as fs, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
+import {
+  extractSessionStartNodeArgs,
+  parseNodePathPreference,
+  renderSessionStartHookCommand,
+  resolveNodeCommandForPlugin,
+} from "./node-path.js";
+import {
+  COMPACT_RULES_MARKER,
+  parseRulesProfile,
+  renderCompactPluginRules,
+  type RulesProfile,
+} from "./rules-profile.js";
 
 export const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 export const DEFAULT_GITHUB_SLUG = "INK-Q/agy-fast";
@@ -76,6 +88,8 @@ export interface UpdaterConfig {
   editsFormat?: "auto" | "array" | "string";
   toolLoading?: ToolLoadingMode;
   toolProfile?: ToolProfile;
+  rulesProfile?: RulesProfile;
+  nodePath?: string;
 }
 
 export interface ResolvedUpdaterSettings {
@@ -86,6 +100,8 @@ export interface ResolvedUpdaterSettings {
   repoUrl: string;
   toolLoading: ToolLoadingMode;
   toolProfile: ToolProfile;
+  rulesProfile: RulesProfile;
+  nodePath: string;
 }
 
 export interface UpdateState {
@@ -565,7 +581,7 @@ export async function verifyStagedChecksums(
   return { ok: true, verifiedCount };
 }
 
-async function fetchReleaseChecksumsAsset(opts: {
+export async function fetchReleaseChecksumsAsset(opts: {
   repoUrl: string;
   tag: string;
   timeoutMs: number;
@@ -573,7 +589,7 @@ async function fetchReleaseChecksumsAsset(opts: {
 }): Promise<
   | { status: "found"; text: string }
   | { status: "missing" }
-  | { status: "error"; reason: string }
+  | { status: "error"; reason: string; fatal: boolean }
 > {
   const slug = extractGithubSlug(opts.repoUrl);
   const doFetch = opts.fetchFn ?? (typeof fetch === "function" ? fetch : undefined);
@@ -584,6 +600,7 @@ async function fetchReleaseChecksumsAsset(opts: {
     Accept: "application/vnd.github+json",
     "User-Agent": "agy-fast-updater",
   };
+  let assetDiscovered = false;
   try {
     const relRes = await doFetch(
       `https://api.github.com/repos/${slug}/releases/tags/${encodeURIComponent(opts.tag)}`,
@@ -599,6 +616,7 @@ async function fetchReleaseChecksumsAsset(opts: {
       return {
         status: "error",
         reason: `GitHub release asset lookup returned HTTP ${relRes.status} for ${opts.tag}`,
+        fatal: false,
       };
     }
     const relJson = (await relRes.json()) as {
@@ -611,11 +629,12 @@ async function fetchReleaseChecksumsAsset(opts: {
     if (!sumAsset || typeof sumAsset.browser_download_url !== "string") {
       return { status: "missing" };
     }
+    assetDiscovered = true;
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(sumAsset.browser_download_url);
     } catch {
-      return { status: "error", reason: "Invalid SHA256SUMS.txt asset URL" };
+      return { status: "error", reason: "Invalid SHA256SUMS.txt asset URL", fatal: true };
     }
     if (
       parsedUrl.protocol !== "https:" ||
@@ -624,10 +643,11 @@ async function fetchReleaseChecksumsAsset(opts: {
       return {
         status: "error",
         reason: `Refusing to download SHA256SUMS.txt from untrusted host: ${parsedUrl.hostname}`,
+        fatal: true,
       };
     }
     if (typeof sumAsset.size === "number" && sumAsset.size > MAX_CHECKSUMS_BYTES) {
-      return { status: "error", reason: "SHA256SUMS.txt exceeds maximum allowed size" };
+      return { status: "error", reason: "SHA256SUMS.txt exceeds maximum allowed size", fatal: true };
     }
     const dlRes = await doFetch(parsedUrl.toString(), {
       headers: { "User-Agent": "agy-fast-updater" },
@@ -637,23 +657,28 @@ async function fetchReleaseChecksumsAsset(opts: {
       return {
         status: "error",
         reason: `Downloading SHA256SUMS.txt failed with HTTP ${dlRes.status}`,
+        fatal: true,
       };
     }
     const text = await dlRes.text();
     if (Buffer.byteLength(text, "utf8") > MAX_CHECKSUMS_BYTES) {
-      return { status: "error", reason: "Downloaded SHA256SUMS.txt exceeds maximum allowed size" };
+      return { status: "error", reason: "Downloaded SHA256SUMS.txt exceeds maximum allowed size", fatal: true };
     }
     return { status: "found", text };
   } catch (err) {
     return {
       status: "error",
       reason: err instanceof Error ? err.message : String(err),
+      fatal: assetDiscovered,
     };
   }
 }
 
-export function parseAutoUpdateMode(raw: string | undefined): AutoUpdateMode | null {
-  if (!raw) return null;
+export function parseAutoUpdateMode(raw: unknown): AutoUpdateMode | null {
+  if (typeof raw === "boolean") {
+    return raw ? "auto" : "off";
+  }
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") {
     return "auto";
@@ -667,8 +692,8 @@ export function parseAutoUpdateMode(raw: string | undefined): AutoUpdateMode | n
   return null;
 }
 
-export function parseUpdateChannel(raw: string | undefined): UpdateChannel | null {
-  if (!raw) return null;
+export function parseUpdateChannel(raw: unknown): UpdateChannel | null {
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "release" || norm === "stable") return "release";
   if (norm === "main" || norm === "nightly" || norm === "edge") return "main";
@@ -678,7 +703,7 @@ export function parseUpdateChannel(raw: string | undefined): UpdateChannel | nul
 async function readJsonFile<T>(filePath: string): Promise<T | null> {
   try {
     const raw = await fs.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as T;
     }
@@ -690,10 +715,10 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
 
 let tmpWriteSeq = 0;
 
-async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
+async function writeTextAtomically(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  await fs.writeFile(tmpPath, content, "utf8");
   try {
     await fs.rename(tmpPath, filePath);
   } catch {
@@ -704,6 +729,10 @@ async function writeJsonAtomically(filePath: string, data: unknown): Promise<voi
       await fs.rm(tmpPath, { force: true }).catch(() => {});
     }
   }
+}
+
+async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
+  await writeTextAtomically(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 export async function readUpdaterConfig(
@@ -799,6 +828,7 @@ export async function applyToolLoadingToMcpConfig(
   pluginDir: string,
   mode: ToolLoadingMode,
   profile: ToolProfile = "full",
+  nodeCommand?: string,
 ): Promise<boolean> {
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile<Record<string, unknown>>(mcpPath);
@@ -813,6 +843,10 @@ export async function applyToolLoadingToMcpConfig(
   }
   const fastObj = fast as Record<string, unknown>;
   const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+
+  if (typeof nodeCommand === "string" && nodeCommand.trim()) {
+    fastObj.command = nodeCommand.trim();
+  }
 
   if (Array.isArray(fastObj.args)) {
     const cleanedArgs: unknown[] = [];
@@ -846,6 +880,39 @@ export async function applyToolLoadingToMcpConfig(
   return true;
 }
 
+export async function applyNodeCommandToHooksConfig(
+  pluginDir: string,
+  nodeCommand: string,
+): Promise<boolean> {
+  const hooksPath = path.join(pluginDir, "hooks.json");
+  const cfg = await readJsonFile<Record<string, unknown>>(hooksPath);
+  if (!cfg) return false;
+  const snapshot = cfg["agy-fast-snapshot"];
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return false;
+  }
+  const sessionStart = (snapshot as Record<string, unknown>).SessionStart;
+  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+    return false;
+  }
+  let changed = false;
+  for (const entry of sessionStart) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(obj.command);
+    if (!nodeArgs) continue;
+    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
+    if (nextCmd !== obj.command) {
+      obj.command = nextCmd;
+      changed = true;
+    }
+  }
+  if (!changed) return true;
+  await writeJsonAtomically(hooksPath, cfg);
+  return true;
+}
+
 export async function resolveUpdaterSettings(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ResolvedUpdaterSettings> {
@@ -858,7 +925,9 @@ export async function resolveUpdaterSettings(
   const rawHours =
     Number.isFinite(envHours) && envHours >= 0.01
       ? envHours
-      : typeof cfg.checkIntervalHours === "number" && cfg.checkIntervalHours >= 0.01
+      : typeof cfg.checkIntervalHours === "number" &&
+          Number.isFinite(cfg.checkIntervalHours) &&
+          cfg.checkIntervalHours >= 0.01
         ? cfg.checkIntervalHours
         : DEFAULT_CHECK_INTERVAL_HOURS;
   const checkIntervalHours = Math.max(0.01, Math.min(24 * 30, rawHours));
@@ -875,8 +944,16 @@ export async function resolveUpdaterSettings(
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
 
-  const repoUrl =
-    env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
+  const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
+  const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
+  const rulesProfile: RulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
+
+  const envNodePath = parseNodePathPreference(env.AGY_FAST_NODE_PATH, env);
+  const cfgNodePath = parseNodePathPreference(cfg.nodePath, env);
+  const nodePath = envNodePath || cfgNodePath || "auto";
+
+  const cfgRepoUrl = typeof cfg.repoUrl === "string" ? cfg.repoUrl.trim() : "";
+  const repoUrl = env.AGY_FAST_REPO?.trim() || cfgRepoUrl || DEFAULT_REPO_URL;
 
   return {
     mode,
@@ -886,6 +963,8 @@ export async function resolveUpdaterSettings(
     repoUrl,
     toolLoading,
     toolProfile,
+    rulesProfile,
+    nodePath,
   };
 }
 
@@ -1847,11 +1926,15 @@ export async function runPluginUpdate(
         });
         if (assetRes.status === "found") {
           checksumsText = assetRes.text;
+        } else if (assetRes.status === "error" && (assetRes.fatal || requireChecksums)) {
+          throw new Error(
+            requireChecksums
+              ? `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1): ${assetRes.reason}`
+              : `Security check failed: ${assetRes.reason}`,
+          );
         } else if (requireChecksums) {
           throw new Error(
-            assetRes.status === "error"
-              ? `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1): ${assetRes.reason}`
-              : `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but release '${remote.ref}' has no SHA256SUMS.txt asset.`,
+            `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but release '${remote.ref}' has no SHA256SUMS.txt asset.`,
           );
         }
       } else if (requireChecksums) {
@@ -1947,12 +2030,45 @@ export async function runPluginUpdate(
         );
       }
     } else {
+      const existingMcp = await readJsonFile<{
+        mcpServers?: { fast?: { command?: unknown } };
+      }>(path.join(pluginDir, "mcp_config.json"));
+      const existingCommand =
+        typeof existingMcp?.mcpServers?.fast?.command === "string"
+          ? existingMcp.mcpServers.fast.command
+          : null;
+      const resolvedNode = resolveNodeCommandForPlugin({
+        modeOrPath: settings.nodePath,
+        env,
+        existingCommand,
+      });
       await applyToolLoadingToMcpConfig(
         stagingDir,
         settings.toolLoading,
         settings.toolProfile,
+        resolvedNode.command,
       );
+      await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
+      let defaultRulesBackup: string | null = null;
+      if (settings.rulesProfile === "compact") {
+        const stagedRulesPath = path.join(stagingDir, "rules", "AGENTS.md");
+        try {
+          const stagedDefault = await fs.readFile(stagedRulesPath, "utf8");
+          if (!stagedDefault.includes(COMPACT_RULES_MARKER)) {
+            defaultRulesBackup = stagedDefault;
+          }
+        } catch {
+          // Ignore if staged rules file could not be read
+        }
+        await writeTextAtomically(stagedRulesPath, renderCompactPluginRules());
+      }
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
+      const backupPath = path.join(pluginDir, "scripts", ".rules-default.md");
+      if (settings.rulesProfile === "compact" && defaultRulesBackup !== null) {
+        await writeTextAtomically(backupPath, defaultRulesBackup);
+      } else if (settings.rulesProfile === "default") {
+        await fs.rm(backupPath, { force: true }).catch(() => {});
+      }
     }
 
     await writeUpdateState(

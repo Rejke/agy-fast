@@ -25,6 +25,7 @@ function buildCleanServerEnv(
   delete env.AGY_FAST_EDITS_FORMAT;
   delete env.AGY_FAST_SCHEMA_COMPAT;
   delete env.AGY_FAST_TOOLS;
+  delete env.AGY_FAST_ALWAYS_LOAD;
   delete env.AGY_FAST_CACHE_DIR;
   delete env.PLUGIN_ROOT;
   delete env.AGY_PLUGIN_ROOT;
@@ -268,6 +269,60 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.match(outlineText ?? "", /\[function\] greet/);
   });
 
+  it("marks tools/list entries anthropic/alwaysLoad only for Claude Code, with an env opt-out", async () => {
+    const listTools = async (
+      clientName: string,
+      env: Record<string, string | undefined> = {},
+    ) => {
+      const res = await sendMessagesToServer(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: clientName, version: "2.0.0" },
+            },
+          },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: 2, method: "tools/list" },
+        ].map((m) => `${JSON.stringify(m)}\n`),
+        env,
+      );
+      assert.equal(res.code, 0);
+      const list = res.stdout
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+        .find((r) => r.id === 2);
+      return list.result.tools as Array<{ name: string; _meta?: Record<string, unknown> }>;
+    };
+
+    for (const mode of ["array", "string"]) {
+      const claudeTools = await listTools("claude-code", { AGY_FAST_EDITS_FORMAT: mode });
+      assert.equal(claudeTools.length, 5);
+      for (const tool of claudeTools) {
+        assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
+        const bytes = Buffer.byteLength(JSON.stringify(tool));
+        assert.ok(bytes <= 1280, `${tool.name} (${mode}) with alwaysLoad is ${bytes} B`);
+      }
+    }
+
+    for (const tool of await listTools("test")) {
+      assert.equal(tool._meta?.["anthropic/alwaysLoad"], undefined, tool.name);
+      assert.equal(tool._meta?.["antigravity/alwaysLoad"], true, tool.name);
+    }
+    for (const tool of await listTools("claude-code", { AGY_FAST_ALWAYS_LOAD: "0" })) {
+      assert.equal(tool._meta?.["anthropic/alwaysLoad"], undefined, tool.name);
+      assert.equal(tool._meta?.["antigravity/alwaysLoad"], true, tool.name);
+    }
+    for (const tool of await listTools("test", { AGY_FAST_ALWAYS_LOAD: "1" })) {
+      assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
+    }
+  });
+
   it("adapts apply_edits inputSchema dynamically by Antigravity surface/version and honors overrides", async () => {
     const probeSchema = async (
       clientInfo: { name: string; version: string },
@@ -398,8 +453,8 @@ describe("MCP Stdio Server end-to-end", () => {
       ).properties?.queries?.items?.properties;
       assert.deepEqual(
         batchQueryProps?.contextLines,
-        { type: "integer", minimum: 0, maximum: 20 },
-        `batch_search (${mode} mode) must expose contextLines maximum 20 within <= 1280B budget`,
+        { type: "integer", minimum: 0 },
+        `batch_search (${mode} mode) must omit contextLines maximum while staying within <= 1280B budget`,
       );
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
@@ -2692,19 +2747,22 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
-  it("separates whole-file <=800-line reads from ranged read_file guidance in rules/AGENTS.md (#152)", async () => {
+  it("separates known-small <=800-line whole reads from unknown-length outline-first guidance in rules/AGENTS.md (#152, #194)", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
 
-    // 1. <=800L files route to whole read_file without <=200 slicing; known ranges / >800L route to ranged read_file
+    // 1. Known-small <=800L files route to whole read_file without <=200 slicing;
+    //    known ranges / >800L route to ranged read_file; unknown-length / >=3 large route to quick_outline(skeleton) first (#152, #194)
     const readLine = agentsMd.split(/\r?\n/).find((line) => line.startsWith("- **Read**:"));
     assert.ok(readLine, "Expected Read routing bullet");
-    assert.match(readLine, /`1–2` files `<=800L` → whole `read_file`/);
+    assert.match(readLine, /`1–2` known-small files `<=800L` → whole `read_file`/);
     assert.match(readLine, /known ranges \/ `>800L` → ranged `read_file`/);
+    assert.match(readLine, /unknown-length .*`quick_outline` \(`mode: "skeleton"`\) first/);
     assert.doesNotMatch(readLine, /<=200/);
 
-    // 2. Edit routing reflects agy 1.5.22+ native multi-hunk edit_file and forbids edit->shell ping-pong
+    // 2. Edit routing reflects agy 1.5.22+ native multi-hunk edit_file, atomic default, and forbids edit->shell ping-pong
     const editLine = agentsMd.split(/\r?\n/).find((line) => line.startsWith("- **Edit**:"));
     assert.ok(editLine, "Expected Edit routing bullet");
+    assert.match(editLine, /atomic default/);
     assert.match(editLine, /Single-file edits without verify stay on `edit_file`/);
     assert.match(editLine, /Plan Mode/);
   });
@@ -2797,13 +2855,81 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.ok(bytes <= MAX_TOOL_SCHEMA_BYTES, `run_checks (${compat}) is ${bytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
       assert.match(rc.description, /for 1 command or stdout inspection, use run_command/);
       assert.match(rc.description, /use 'full' ONLY to inspect passing \(exit-0\) warnings/);
-      for (const tool of tools as Array<{ name: string; _meta?: Record<string, unknown> }>) {
+      assert.match(rc.description, /tests, builds, lints, or pass\/fail checks/);
+      assert.match(rc.description, /parallel run_command/);
+
+      const readOnlyTools = new Set(["batch_search", "read_slices", "quick_outline"]);
+      for (const tool of tools as Array<{
+        name: string;
+        _meta?: Record<string, unknown>;
+        annotations?: Record<string, unknown>;
+      }>) {
         assert.equal(
           tool._meta?.["antigravity/alwaysLoad"],
           true,
           `${tool.name} (${compat}) should declare _meta["antigravity/alwaysLoad"]=true for agy acp >= 1.5.26`,
         );
+        const toolBytes = Buffer.byteLength(JSON.stringify(tool), "utf8");
+        assert.ok(toolBytes <= MAX_TOOL_SCHEMA_BYTES, `${tool.name} (${compat}) is ${toolBytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
+        if (readOnlyTools.has(tool.name)) {
+          assert.equal(tool.annotations?.readOnlyHint, true, `${tool.name} should declare annotations.readOnlyHint=true`);
+          assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} should declare annotations.destructiveHint=false`);
+        } else {
+          assert.notEqual(tool.annotations?.readOnlyHint, true, `${tool.name} must not declare readOnlyHint=true`);
+        }
       }
+
+      const bs = tools.find((tool) => tool.name === "batch_search")!;
+      const bsBytes = Buffer.byteLength(JSON.stringify(bs), "utf8");
+      assert.ok(bsBytes <= MAX_TOOL_SCHEMA_BYTES, `batch_search (${compat}) is ${bsBytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
+      assert.match(bs.description, /outputMode \(not type\): content\|files_with_matches\|count/);
+      const itemProps = (bs as unknown as {
+        inputSchema: {
+          properties: {
+            queries: {
+              items: {
+                properties: {
+                  cwd?: { type: string };
+                  contextLines?: { type: string; minimum?: number; maximum?: number };
+                };
+              };
+            };
+          };
+        };
+      }).inputSchema.properties.queries.items.properties;
+      assert.deepEqual(itemProps.cwd, { type: "string" });
+      assert.equal(itemProps.contextLines?.type, "integer");
+      assert.equal(itemProps.contextLines?.maximum, undefined);
     }
+
+    // Also verifies batch_search E2E with queries[].cwd when top-level cwd is omitted (roots/list omitted)
+    // and contextLines > 20 soft clamping
+    const e2eRes = await sendMessagesToServer(
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "hub", version: "2.34.0" } },
+        }) + "\n",
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n",
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              queries: [{ type: "text", pattern: "hello", cwd: tmpDir, contextLines: 30 }],
+            },
+          },
+        }) + "\n",
+      ],
+    );
+    assert.equal(e2eRes.code, 0, e2eRes.stderr);
+    const e2eLines = e2eRes.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+    const call2 = e2eLines.find((l) => l.id === 2);
+    assert.equal(call2?.result?.isError, false);
+    assert.match(call2?.result?.content?.[0]?.text ?? "", /demo\.ts/);
   });
 });

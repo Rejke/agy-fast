@@ -7,6 +7,10 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
+  COMPACT_RULES_MARKER,
+  renderCompactPluginRules,
+} from "../src/utils/rules-profile.js";
+import {
   buildGithubCompareUrl,
   buildGithubReleaseUrl,
   clearSkippedVersion,
@@ -16,9 +20,12 @@ import {
   detectTagHijack,
   extractGithubSlug,
   fetchLatestRemoteVersion,
+  fetchReleaseChecksumsAsset,
   getHomeDir,
   getUpdaterPaths,
+  parseAutoUpdateMode,
   parseSha256Sums,
+  parseUpdateChannel,
   pickLatestSemverTag,
   readInstalledVersion,
   readUpdateState,
@@ -151,6 +158,31 @@ describe("auto-updater", () => {
 
   after(async () => {
     await fs.rm(rootTmp, { recursive: true, force: true });
+  });
+
+  it("keeps the fetched release's rules through forced CLI updates and profile switches", async () => {
+    const pluginDir = path.join(rootTmp, "cli-rules");
+    const env = { ...process.env, AGY_FAST_CACHE_DIR: path.join(rootTmp, "cli-rules-cache") };
+    const run = (cmd: string, ...args: string[]) => execFileSync(
+      process.execPath, [INSTALL_SCRIPT, cmd, "--target", pluginDir, "--quiet", ...args], { env },
+    );
+    const rules = path.join(pluginDir, "rules", "AGENTS.md");
+    const backup = path.join(pluginDir, "scripts", ".rules-default.md");
+    await copyRuntimeFixture(pluginDir, "0.2.0", "old-install");
+    for (const profile of ["default", "compact"]) {
+      run("update", "--repo", originRepoUrl, "--force", "--rules-profile", profile);
+      assert.equal(await readInstalledVersion(pluginDir), "0.3.0");
+      if (profile === "compact") {
+        assert.equal(await fs.readFile(rules, "utf8"), renderCompactPluginRules());
+        assert.match(await fs.readFile(backup, "utf8"), /marker:release-0\.3\.0/);
+        run("config", "--reset");
+      }
+      assert.match(await fs.readFile(rules, "utf8"), /marker:release-0\.3\.0/);
+      run("config", "--rules-profile", "compact");
+      assert.match(await fs.readFile(backup, "utf8"), /marker:release-0\.3\.0/);
+      run("config", "--rules-profile", "default");
+      assert.match(await fs.readFile(rules, "utf8"), /marker:release-0\.3\.0/);
+    }
   });
 
   it("parses semver tags accurately and skips prereleases", () => {
@@ -1946,5 +1978,385 @@ rl.on("line", (line) => {
       assert.ok(parsed.message && parsed.message.length > 0);
       assert.ok(parsed.error && parsed.error.length > 0);
     }
+  });
+
+  it("upgrades bare-node copied installs to resolved absolute nodePath and heals up-to-date legacy installs", async () => {
+    const npHome = await fs.mkdtemp(path.join(rootTmp, "home-nodepath-upd-"));
+    const pluginDir = path.join(npHome, ".gemini", "config", "plugins", "agy-fast");
+    const cacheDir = path.join(npHome, ".gemini", "cache", "agy-fast");
+    await copyRuntimeFixture(pluginDir, "0.2.0", "release-0.2.0");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: npHome,
+      USERPROFILE: npHome,
+      AGY_FAST_CACHE_DIR: cacheDir,
+      AGY_FAST_REPO: originRepoUrl,
+    };
+    delete env.GEMINI_HOME;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+
+    // Confirm legacy fixture starts with bare "node"
+    const beforeMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    const beforeHooks = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "hooks.json"), "utf8"),
+    ) as { "agy-fast-snapshot": { SessionStart: Array<{ command: string }> } };
+    assert.equal(beforeMcp.mcpServers.fast.command, "node");
+    assert.match(beforeHooks["agy-fast-snapshot"].SessionStart[0]!.command, /^node -e /);
+
+    // 1. runPluginUpdate upgrades bare "node" to resolved absolute Node executable
+    const updRes = await runPluginUpdate({
+      pluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(updRes.status, "updated");
+
+    const afterMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    const afterHooks = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "hooks.json"), "utf8"),
+    ) as { "agy-fast-snapshot": { SessionStart: Array<{ command: string }> } };
+    assert.notEqual(afterMcp.mcpServers.fast.command, "node");
+    assert.ok(path.isAbsolute(afterMcp.mcpServers.fast.command));
+    assert.equal(afterHooks["agy-fast-snapshot"].SessionStart[0]!.command.startsWith("node "), false);
+
+    // 2. Reverting mcp_config.json + hooks.json back to bare "node" on an already up-to-date
+    //    install is healed automatically by `scripts/install.mjs update`
+    await fs.copyFile(path.join(REPO_ROOT, "mcp_config.json"), path.join(pluginDir, "mcp_config.json"));
+    await fs.copyFile(path.join(REPO_ROOT, "hooks.json"), path.join(pluginDir, "hooks.json"));
+    const healOut = execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "update", "--target", pluginDir],
+      { env, encoding: "utf8" },
+    );
+    assert.match(healOut, /already up to date/i);
+    const healedMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    assert.notEqual(healedMcp.mcpServers.fast.command, "node");
+    assert.ok(path.isAbsolute(healedMcp.mcpServers.fast.command));
+
+    // 3. Persisted nodePath: "node" is honored by runPluginUpdate across updates
+    await fs.writeFile(
+      path.join(cacheDir, "config.json"),
+      JSON.stringify({ nodePath: "node" }),
+      "utf8",
+    );
+    const bareForceRes = await runPluginUpdate({
+      pluginDir,
+      force: true,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(bareForceRes.status, "updated");
+    const keptBareMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    assert.equal(keptBareMcp.mcpServers.fast.command, "node");
+
+    // 4. Stale/deleted pinned Node path on an up-to-date install is also self-healed by `update` under auto mode
+    await fs.writeFile(path.join(cacheDir, "config.json"), JSON.stringify({}), "utf8");
+    const staleMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    staleMcp.mcpServers.fast.command = path.join(npHome, "removed-node-v20");
+    await fs.writeFile(
+      path.join(pluginDir, "mcp_config.json"),
+      `${JSON.stringify(staleMcp, null, 2)}\n`,
+      "utf8",
+    );
+    execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "update", "--target", pluginDir],
+      { env, encoding: "utf8" },
+    );
+    const rehealedMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    assert.notEqual(rehealedMcp.mcpServers.fast.command, path.join(npHome, "removed-node-v20"));
+    assert.ok(path.isAbsolute(rehealedMcp.mcpServers.fast.command));
+  });
+
+  it("fails closed on confirmed SHA256SUMS.txt asset errors and guards non-string config.json values", async () => {
+    const repoUrl = "https://github.com/example/agy-fast-test.git";
+
+    // 1. fetchReleaseChecksumsAsset classifies post-discovery failures as fatal, API rate-limit as non-fatal
+    const makeAssetMockFetch =
+      (assets: Array<{ name: string; browser_download_url: string; size?: number }>, dlRes?: Response): typeof fetch =>
+      async (input) => {
+        const url = String(input);
+        if (url.includes("/releases/tags/")) {
+          return new Response(JSON.stringify({ assets }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return dlRes ?? new Response("should not download", { status: 500 });
+      };
+
+    const untrustedHostRes = await fetchReleaseChecksumsAsset({
+      repoUrl,
+      tag: "v0.5.0",
+      timeoutMs: 5000,
+      fetchFn: makeAssetMockFetch([
+        {
+          name: "SHA256SUMS.txt",
+          browser_download_url: "https://evil.example.com/SHA256SUMS.txt",
+          size: 128,
+        },
+      ]),
+    });
+    assert.equal(untrustedHostRes.status, "error");
+    assert.equal(untrustedHostRes.fatal, true);
+    assert.match(untrustedHostRes.reason, /untrusted host/i);
+
+    const nonHttpsRes = await fetchReleaseChecksumsAsset({
+      repoUrl,
+      tag: "v0.5.0",
+      timeoutMs: 5000,
+      fetchFn: makeAssetMockFetch([
+        {
+          name: "SHA256SUMS.txt",
+          browser_download_url: "http://github.com/example/agy-fast-test/releases/download/v0.5.0/SHA256SUMS.txt",
+          size: 128,
+        },
+      ]),
+    });
+    assert.equal(nonHttpsRes.status, "error");
+    assert.equal(nonHttpsRes.fatal, true);
+    assert.match(nonHttpsRes.reason, /untrusted host/i);
+
+    const oversizedAssetRes = await fetchReleaseChecksumsAsset({
+      repoUrl,
+      tag: "v0.5.0",
+      timeoutMs: 5000,
+      fetchFn: makeAssetMockFetch([
+        {
+          name: "SHA256SUMS.txt",
+          browser_download_url: "https://github.com/example/agy-fast-test/releases/download/v0.5.0/SHA256SUMS.txt",
+          size: 64 * 1024 + 1,
+        },
+      ]),
+    });
+    assert.equal(oversizedAssetRes.status, "error");
+    assert.equal(oversizedAssetRes.fatal, true);
+    assert.match(oversizedAssetRes.reason, /maximum allowed size/i);
+
+    const dlFailRes = await fetchReleaseChecksumsAsset({
+      repoUrl,
+      tag: "v0.5.0",
+      timeoutMs: 5000,
+      fetchFn: makeAssetMockFetch(
+        [
+          {
+            name: "SHA256SUMS.txt",
+            browser_download_url: "https://objects.githubusercontent.com/github-production-release-asset/123/SHA256SUMS.txt",
+            size: 128,
+          },
+        ],
+        new Response("bad gateway", { status: 500 }),
+      ),
+    });
+    assert.equal(dlFailRes.status, "error");
+    assert.equal(dlFailRes.fatal, true);
+    assert.match(dlFailRes.reason, /HTTP 500/i);
+
+    const rateLimitRes = await fetchReleaseChecksumsAsset({
+      repoUrl,
+      tag: "v0.5.0",
+      timeoutMs: 5000,
+      fetchFn: async () => new Response("rate limit exceeded", { status: 403 }),
+    });
+    assert.equal(rateLimitRes.status, "error");
+    assert.equal(rateLimitRes.fatal, false);
+    assert.match(rateLimitRes.reason, /HTTP 403/i);
+
+    // 2. End-to-end runPluginUpdate fails closed on confirmed asset errors even without AGY_FAST_REQUIRE_CHECKSUMS
+    const sumBare = path.join(rootTmp, "failclosed-origin.git");
+    const sumWork = path.join(rootTmp, "failclosed-work");
+    await fs.mkdir(sumBare, { recursive: true });
+    await fs.mkdir(sumWork, { recursive: true });
+    git(sumBare, ["init", "--bare"]);
+    const sumBareUrl = pathToFileURL(sumBare).href;
+
+    git(sumWork, ["init", "-b", "main"]);
+    git(sumWork, ["config", "user.email", "test@example.com"]);
+    git(sumWork, ["config", "user.name", "Test"]);
+    git(sumWork, ["remote", "add", "origin", sumBareUrl]);
+    await copyRuntimeFixture(sumWork, "0.5.0", "failclosed-0.5.0");
+    git(sumWork, ["add", "."]);
+    git(sumWork, ["commit", "-m", "release v0.5.0"]);
+    git(sumWork, ["tag", "-a", "v0.5.0", "-m", "v0.5.0"]);
+    git(sumWork, ["push", "origin", "main", "--tags"]);
+
+    const makeSubEnv = async (name: string, extra: NodeJS.ProcessEnv = {}) => {
+      const subHome = path.join(rootTmp, `failclosed-${name}`);
+      const pluginDir = path.join(subHome, ".gemini", "config", "plugins", "agy-fast");
+      const cacheDir = path.join(subHome, ".gemini", "cache", "agy-fast");
+      await copyRuntimeFixture(pluginDir, "0.2.0", `installed-${name}`);
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: subHome,
+        USERPROFILE: subHome,
+        AGY_FAST_CACHE_DIR: cacheDir,
+        AGY_FAST_REPO: repoUrl,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: `url.${sumBareUrl}.insteadOf`,
+        GIT_CONFIG_VALUE_0: repoUrl,
+        ...extra,
+      };
+      delete env.GEMINI_HOME;
+      delete env.ANTIGRAVITY_APP_DATA_DIR;
+      delete env.AGY_FAST_REQUIRE_CHECKSUMS;
+      delete env.AGY_FAST_AUTO_UPDATE;
+      delete env.AGY_FAST_UPDATE_CHANNEL;
+      delete env.AGY_FAST_UPDATE_INTERVAL_HOURS;
+      if (extra.AGY_FAST_REQUIRE_CHECKSUMS !== undefined) {
+        env.AGY_FAST_REQUIRE_CHECKSUMS = extra.AGY_FAST_REQUIRE_CHECKSUMS;
+      }
+      return { pluginDir, env };
+    };
+
+    const untrustedSub = await makeSubEnv("untrusted-host");
+    const untrustedUpdate = await runPluginUpdate({
+      pluginDir: untrustedSub.pluginDir,
+      env: untrustedSub.env,
+      fetchFn: makeAssetMockFetch([
+        {
+          name: "SHA256SUMS.txt",
+          browser_download_url: "https://evil.example.com/SHA256SUMS.txt",
+          size: 128,
+        },
+      ]),
+    });
+    assert.equal(untrustedUpdate.status, "error");
+    assert.match(untrustedUpdate.message, /Security check failed/i);
+    assert.match(untrustedUpdate.message, /untrusted host/i);
+    assert.equal(await readInstalledVersion(untrustedSub.pluginDir), "0.2.0");
+
+    const oversizedSub = await makeSubEnv("oversized");
+    const oversizedUpdate = await runPluginUpdate({
+      pluginDir: oversizedSub.pluginDir,
+      env: oversizedSub.env,
+      fetchFn: makeAssetMockFetch([
+        {
+          name: "SHA256SUMS.txt",
+          browser_download_url: "https://github.com/example/agy-fast-test/releases/download/v0.5.0/SHA256SUMS.txt",
+          size: 64 * 1024 + 1,
+        },
+      ]),
+    });
+    assert.equal(oversizedUpdate.status, "error");
+    assert.match(oversizedUpdate.message, /Security check failed/i);
+    assert.match(oversizedUpdate.message, /maximum allowed size/i);
+    assert.equal(await readInstalledVersion(oversizedSub.pluginDir), "0.2.0");
+
+    const api403AllowSub = await makeSubEnv("api-403-allow");
+    const api403AllowUpdate = await runPluginUpdate({
+      pluginDir: api403AllowSub.pluginDir,
+      env: api403AllowSub.env,
+      fetchFn: async () => new Response("rate limit exceeded", { status: 403 }),
+    });
+    assert.equal(api403AllowUpdate.status, "updated");
+    assert.equal(api403AllowUpdate.checksumVerified, false);
+    assert.equal(await readInstalledVersion(api403AllowSub.pluginDir), "0.5.0");
+
+    const api403StrictSub = await makeSubEnv("api-403-strict", {
+      AGY_FAST_REQUIRE_CHECKSUMS: "1",
+    });
+    const api403StrictUpdate = await runPluginUpdate({
+      pluginDir: api403StrictSub.pluginDir,
+      env: api403StrictSub.env,
+      fetchFn: async () => new Response("rate limit exceeded", { status: 403 }),
+    });
+    assert.equal(api403StrictUpdate.status, "error");
+    assert.match(api403StrictUpdate.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/i);
+    assert.equal(await readInstalledVersion(api403StrictSub.pluginDir), "0.2.0");
+
+    // 3. Guard non-string config.json values and UTF-8 BOM without crashing
+    assert.equal(parseAutoUpdateMode(true), "auto");
+    assert.equal(parseAutoUpdateMode(false), "off");
+    assert.equal(parseAutoUpdateMode(123), null);
+    assert.equal(parseUpdateChannel(123), null);
+
+    const cfgSub = await makeSubEnv("config-types");
+    delete cfgSub.env.AGY_FAST_REPO;
+    const cfgPaths = getUpdaterPaths(cfgSub.env);
+    await fs.mkdir(path.dirname(cfgPaths.configFile), { recursive: true });
+
+    await fs.writeFile(cfgPaths.configFile, JSON.stringify({ autoUpdate: false }), "utf8");
+    const offSettings = await resolveUpdaterSettings(cfgSub.env);
+    assert.equal(offSettings.mode, "off");
+    const offBgResult = await runPluginUpdate({
+      pluginDir: cfgSub.pluginDir,
+      background: true,
+      env: cfgSub.env,
+    });
+    assert.equal(offBgResult.status, "skipped-disabled");
+
+    await fs.writeFile(
+      cfgPaths.configFile,
+      `\uFEFF${JSON.stringify({
+        autoUpdate: true,
+        channel: 123,
+        repoUrl: true,
+        checkIntervalHours: null,
+      })}`,
+      "utf8",
+    );
+    const bomSettings = await resolveUpdaterSettings(cfgSub.env);
+    assert.equal(bomSettings.mode, "auto");
+    assert.equal(bomSettings.channel, "release");
+    assert.equal(bomSettings.repoUrl, "https://github.com/INK-Q/agy-fast.git");
+    assert.equal(bomSettings.checkIntervalHours, 4);
+
+    const checkWithBoolConfig = await runPluginUpdate({
+      pluginDir: cfgSub.pluginDir,
+      checkOnly: true,
+      env: { ...cfgSub.env, AGY_FAST_REPO: sumBareUrl },
+    });
+    assert.equal(checkWithBoolConfig.status, "available");
+    assert.equal(checkWithBoolConfig.latestVersion, "0.5.0");
+
+    // 4. rulesProfile resolves from config / AGY_FAST_RULES_PROFILE and persists across copied updates (#194)
+    const rulesSub = await makeSubEnv("rules-profile-update", {
+      AGY_FAST_REPO: sumBareUrl,
+    });
+    delete rulesSub.env.AGY_FAST_RULES_PROFILE;
+    const rulesCfgPaths = getUpdaterPaths(rulesSub.env);
+    await fs.mkdir(path.dirname(rulesCfgPaths.configFile), { recursive: true });
+    await fs.writeFile(
+      rulesCfgPaths.configFile,
+      JSON.stringify({ rulesProfile: "compact" }),
+      "utf8",
+    );
+    const resolvedCompact = await resolveUpdaterSettings(rulesSub.env);
+    assert.equal(resolvedCompact.rulesProfile, "compact");
+    const resolvedEnvDefault = await resolveUpdaterSettings({
+      ...rulesSub.env,
+      AGY_FAST_RULES_PROFILE: "default",
+    });
+    assert.equal(resolvedEnvDefault.rulesProfile, "default");
+
+    const updatedCompact = await runPluginUpdate({
+      pluginDir: rulesSub.pluginDir,
+      env: rulesSub.env,
+    });
+    assert.equal(updatedCompact.status, "updated", updatedCompact.message);
+    const afterRules = await fs.readFile(
+      path.join(rulesSub.pluginDir, "rules", "AGENTS.md"),
+      "utf8",
+    );
+    assert.equal(afterRules, renderCompactPluginRules());
+    assert.ok(afterRules.includes(COMPACT_RULES_MARKER));
+    const afterBackup = await fs.readFile(
+      path.join(rulesSub.pluginDir, "scripts", ".rules-default.md"),
+      "utf8",
+    );
+    assert.ok(!afterBackup.includes(COMPACT_RULES_MARKER));
   });
 });

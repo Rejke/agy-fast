@@ -207,6 +207,21 @@ function isExplicitThirdPartyClient(rawName: unknown): boolean {
   return EXPLICIT_THIRD_PARTY_CLIENT_RE.test(rawName.trim());
 }
 
+/**
+ * Claude Code defers MCP tools behind tool search unless a server marks them
+ * `_meta["anthropic/alwaysLoad"]`. Claude Code reports `clientInfo.name = "claude-code"`.
+ * `AGY_FAST_ALWAYS_LOAD=0|false|off|no` opts out; `1|true|on|yes` forces it for any client.
+ */
+export function shouldAlwaysLoadTools(
+  clientName: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const flag = env.AGY_FAST_ALWAYS_LOAD?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  if (flag === "1" || flag === "true" || flag === "on" || flag === "yes") return true;
+  return typeof clientName === "string" && /^claude[-_\s]?code$/i.test(clientName.trim());
+}
+
 function parseSurfaceFromClientName(rawName: unknown): HostSurface | null {
   if (typeof rawName !== "string") return null;
   const s = rawName.trim().toLowerCase();

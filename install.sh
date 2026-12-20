@@ -18,14 +18,35 @@ else
   DEFAULT_TARGET=""
 fi
 
-if ! command -v node >/dev/null 2>&1; then
+NODE_BIN="$(command -v node 2>/dev/null || true)"
+if [ -z "${NODE_BIN}" ]; then
+  for cand in \
+    /opt/homebrew/bin/node \
+    /usr/local/bin/node \
+    /home/linuxbrew/.linuxbrew/bin/node \
+    /opt/local/bin/node \
+    /usr/bin/node \
+    "${HOME:+${HOME}/.local/bin/node}" \
+    "${HOME:+${HOME}/.volta/bin/node}" \
+    "${HOME:+${HOME}/.local/share/fnm/aliases/default/bin/node}" \
+    "${HOME:+${HOME}/.nvm/current/bin/node}" \
+    "${ANTIGRAVITY_NODE_PATH:-}" \
+    "${HOME:+${HOME}/Library/Application Support/Antigravity/bin/agy-node}"; do
+    if [ -n "${cand}" ] && [ -f "${cand}" ] && [ -x "${cand}" ]; then
+      NODE_BIN="${cand}"
+      break
+    fi
+  done
+fi
+
+if [ -z "${NODE_BIN}" ]; then
   echo "Error: Node.js >= 20 is required. Install Node.js first: https://nodejs.org/" >&2
   exit 1
 fi
 
-NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
+NODE_MAJOR="$("${NODE_BIN}" -p "process.versions.node.split('.')[0]")"
 if [ "${NODE_MAJOR}" -lt 20 ]; then
-  echo "Error: Node.js >= 20 is required (found $(node -v))." >&2
+  echo "Error: Node.js >= 20 is required (found $("${NODE_BIN}" -v))." >&2
   exit 1
 fi
 
@@ -41,7 +62,7 @@ for arg in "$@"; do
     --)
       break
       ;;
-    --target|--project|--bin-shim-dir|--auto-update|--interval|--channel|--repo|--edits-format|--tool-loading|--profile|--spill|--skip-version|--host|--tools|--schema-compat)
+    --target|--project|--bin-shim-dir|--auto-update|--interval|--channel|--repo|--edits-format|--tool-loading|--profile|--rules-profile|--node-path|--spill|--swarm-rules|--skip-version|--host|--tools|--schema-compat)
       EXPECT_VAL=1
       ;;
     -h|--help)
@@ -83,17 +104,17 @@ esac
 if [ -n "$SCRIPT_DIR" ] &&
    [ -f "${SCRIPT_DIR}/plugin.json" ] &&
    [ -f "${SCRIPT_DIR}/scripts/install.mjs" ] &&
-   node -e 'const fs = require("node:fs"); try { if (JSON.parse(fs.readFileSync(process.argv[1], "utf8")).name !== "agy-fast") process.exit(1); } catch { process.exit(1); }' "${SCRIPT_DIR}/plugin.json"; then
+   "${NODE_BIN}" -e 'const fs = require("node:fs"); try { if (JSON.parse(fs.readFileSync(process.argv[1], "utf8")).name !== "agy-fast") process.exit(1); } catch { process.exit(1); }' "${SCRIPT_DIR}/plugin.json"; then
   if [ "${HAS_SUBCMD}" -eq 1 ]; then
-    exec node "${SCRIPT_DIR}/scripts/install.mjs" "$@"
+    exec "${NODE_BIN}" "${SCRIPT_DIR}/scripts/install.mjs" "$@"
   else
-    exec node "${SCRIPT_DIR}/scripts/install.mjs" install "$@"
+    exec "${NODE_BIN}" "${SCRIPT_DIR}/scripts/install.mjs" install "$@"
   fi
 fi
 
 # Allow running doctor/status/uninstall directly against an existing install
 if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${SUBCMD}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
-  exec node "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
+  exec "${NODE_BIN}" "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
 fi
 
 # Remote clone mode when executed via pipe (e.g. curl -fsSL ... | sh)
@@ -104,7 +125,7 @@ case "${REPO_URL}" in
     exit 1
     ;;
 esac
-if ! node -e 'const u = process.argv[1]; if (!u || !u.trim() || u.trim().startsWith("-") || /[\0\r\n]/.test(u)) process.exit(1);' -- "${REPO_URL}"; then
+if ! "${NODE_BIN}" -e 'const u = process.argv[1]; if (!u || !u.trim() || u.trim().startsWith("-") || /[\0\r\n]/.test(u)) process.exit(1);' -- "${REPO_URL}"; then
   echo "Error: Invalid AGY_FAST_REPO URL: ${REPO_URL}" >&2
   exit 1
 fi
@@ -124,7 +145,7 @@ echo "Cloning agy-fast from ${REPO_URL}..."
 git clone --depth 1 -- "${REPO_URL}" "${TMP_CLONE}"
 
 if [ "${HAS_SUBCMD}" -eq 1 ]; then
-  node "${TMP_CLONE}/scripts/install.mjs" "$@"
+  "${NODE_BIN}" "${TMP_CLONE}/scripts/install.mjs" "$@"
 else
-  node "${TMP_CLONE}/scripts/install.mjs" install "$@"
+  "${NODE_BIN}" "${TMP_CLONE}/scripts/install.mjs" install "$@"
 fi

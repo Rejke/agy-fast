@@ -26,6 +26,7 @@ import {
   MAX_ENCLOSING_CONCURRENCY,
   MAX_ENCLOSING_FILES,
   stripCommentsPreservingStrings,
+  createSymbolClassifier,
 } from "../src/utils/smart-search.js";
 
 describe("batch_search", () => {
@@ -1914,7 +1915,7 @@ describe("batch_search", () => {
     const badQueryRes = await runBatchSearch({
       queries: [{ type: "unknown" as never, pattern: "foo" }],
     });
-    assert.equal(badQueryRes.isError, false);
+    assert.equal(badQueryRes.isError, true);
     assert.match(badQueryRes.text, /Example: \{"queries":/);
   });
 
@@ -4133,5 +4134,124 @@ describe("batch_search", () => {
     } finally {
       await fs.rm(expDir, { recursive: true, force: true });
     }
+  });
+
+  it("supports queries[].cwd as path alias and clamps contextLines above 20 cleanly (#184)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-bs-ergo-"));
+    try {
+      await fs.mkdir(path.join(dir, "sub-a"), { recursive: true });
+      await fs.mkdir(path.join(dir, "sub-b"), { recursive: true });
+      await fs.writeFile(path.join(dir, "sub-a", "a.ts"), "export const ALPHA_KEY = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "sub-b", "leak.ts"), "export const ALPHA_KEY = 999;\n", "utf8");
+      const lines = Array.from({ length: 55 }, (_, idx) => `const row_${idx + 1} = ${idx + 1};`);
+      lines[27] = "export const BETA_KEY = 2;";
+      await fs.writeFile(path.join(dir, "sub-b", "b.ts"), `${lines.join("\n")}\n`, "utf8");
+
+      // 1. queries[].cwd works relative and absolute, path takes precedence over cwd,
+      //    and contextLines > MAX_CONTEXT_LINES (20) soft-clamps to 20
+      const aliasRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "ALPHA_KEY", cwd: "sub-a" } as never,
+          { type: "text", pattern: "BETA_KEY", path: "sub-b", cwd: "sub-a" } as never,
+          { type: "text", pattern: "BETA_KEY", cwd: path.join(dir, "sub-b"), contextLines: 50 } as never,
+        ],
+      });
+      assert.equal(aliasRes.isError, false);
+      const sections = aliasRes.text.split("\n\n");
+      assert.equal(sections.length, 3);
+      assert.match(sections[0]!, /in sub-a\).*a\.ts/s);
+      assert.doesNotMatch(sections[0]!, /leak\.ts/);
+      assert.match(sections[1]!, /in sub-b\).*b\.ts/s);
+      assert.match(sections[2]!, /row_8\b/);
+      assert.doesNotMatch(sections[2]!, /\brow_1\b/);
+      assert.doesNotMatch(sections[2]!, /\brow_55\b/);
+
+      // 2. Non-string path / cwd fails cleanly with isError: true when every query is schema-invalid
+      const badTypeRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "ALPHA_KEY", cwd: 123 } as never,
+          { type: "text", pattern: "BETA_KEY", path: { dir: "sub-b" } } as never,
+        ],
+      });
+      assert.equal(badTypeRes.isError, true);
+      assert.match(badTypeRes.text, /ERROR:.*Query 'cwd' must be a string path/);
+      assert.match(badTypeRes.text, /ERROR:.*Query 'path' must be a string path/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects all-schema-invalid queries with isError=true (#206) and accepts OpenAI strict-schema null optionals (#237)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-strict-schema-"));
+    try {
+      await fs.writeFile(path.join(dir, "sample.ts"), "export const STRICT_ALPHA = 1;\n", "utf8");
+
+      // #206 Sealmark robust-input probe: array item missing required 'type' must return isError: true
+      const missingType = await runBatchSearch({
+        cwd: dir,
+        queries: [{ pattern: "x" } as never],
+      });
+      assert.equal(missingType.isError, true);
+      assert.match(missingType.text, /Unsupported query type: undefined/);
+
+      // Mixed batch (1 schema-invalid + 1 valid) still returns valid results without failing the batch
+      const mixed = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { pattern: "x" } as never,
+          { type: "text", pattern: "STRICT_ALPHA" },
+        ],
+      });
+      assert.equal(mixed.isError, false);
+      assert.match(mixed.text, /STRICT_ALPHA/);
+
+      // #237 OpenAI strict-schema hosts (Codex / Pi) fill omitted optionals with null
+      const strictNulls = await runBatchSearch({
+        cwd: dir,
+        maxChars: null as unknown as number,
+        queries: [
+          {
+            type: "text",
+            pattern: "STRICT_ALPHA",
+            path: null,
+            cwd: null,
+            glob: null,
+            fileType: null,
+            multiline: null,
+            enclosing: null,
+            caseSensitive: null,
+            outputMode: null,
+            sortBy: null,
+            contextLines: null,
+            maxResults: null,
+          } as never,
+        ],
+      });
+      assert.equal(strictNulls.isError, false, strictNulls.text);
+      assert.match(strictNulls.text, /sample\.ts/);
+      assert.match(strictNulls.text, /STRICT_ALPHA/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("createSymbolClassifier C preprocessor lines", () => {
+  it("buckets #define / #ifdef lines as symbol hits instead of comments", () => {
+    const classify = createSymbolClassifier("MAX_SIZE");
+    assert.equal(classify("src/buf.c", "#define MAX_SIZE 1024"), "definitions");
+    assert.equal(classify("include/buf.hpp", "#  define MAX_SIZE(x) ((x) * 2)"), "definitions");
+    assert.equal(classify("src/buf.c", "#ifdef MAX_SIZE"), "usages");
+    assert.equal(classify("src/buf.c", "#if MAX_SIZE > 8"), "usages");
+    assert.equal(
+      classify("scripts/build.sh", "# MAX_SIZE must stay a power of two"),
+      "tests/comments",
+    );
+    // Hash-comment languages (Python, Shell, YAML) must still treat `# if ...` / `# define ...` / `# error ...` as comments
+    assert.equal(classify("scripts/build.sh", "# define MAX_SIZE before calling"), "tests/comments");
+    assert.equal(classify("src/app.py", "# if MAX_SIZE > 8, shrink buffer"), "tests/comments");
+    assert.equal(classify("config.yml", "# warning: MAX_SIZE is deprecated"), "tests/comments");
   });
 });

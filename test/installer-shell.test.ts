@@ -7,6 +7,7 @@ import { test } from "node:test";
 
 const ROOT_DIR = process.cwd();
 const INSTALL_SH = path.resolve(ROOT_DIR, "install.sh");
+const INSTALL_PS1 = path.resolve(ROOT_DIR, "install.ps1");
 const TEST_RUNNER_SCRIPT = path.resolve(ROOT_DIR, "scripts", "test.mjs");
 const BUILD_SCRIPT = path.resolve(ROOT_DIR, "scripts", "build.mjs");
 const STRESS_BENCHMARK_SCRIPT = path.resolve(ROOT_DIR, "scripts", "stress-benchmark.mjs");
@@ -233,6 +234,37 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     });
     assert.equal(spillInstallDefault.status, 0, spillInstallDefault.stderr);
     assert.deepEqual(JSON.parse(spillInstallDefault.stdout), ["install", "--spill", "off"]);
+
+    // --node-path consumes its value accurately for subcommand detection
+    const nodePathBeforeSubcmd = spawnSync("sh", [localShell, "--node-path", "auto", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(nodePathBeforeSubcmd.status, 0, nodePathBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(nodePathBeforeSubcmd.stdout), ["--node-path", "auto", "doctor"]);
+
+    const nodePathValueMatchesSubcmd = spawnSync("sh", [localShell, "--node-path", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(nodePathValueMatchesSubcmd.status, 0, nodePathValueMatchesSubcmd.stderr);
+    assert.deepEqual(JSON.parse(nodePathValueMatchesSubcmd.stdout), ["install", "--node-path", "doctor"]);
+
+    // When PATH has no node, install.sh resolves Node via fallback locations / ANTIGRAVITY_NODE_PATH
+    const noPathEnv: NodeJS.ProcessEnv = {
+      ...env,
+      PATH: "",
+      ANTIGRAVITY_NODE_PATH: process.execPath,
+    };
+    const fallbackNodeRes = spawnSync("/bin/sh", [localShell, "doctor"], {
+      cwd: project,
+      env: noPathEnv,
+      encoding: "utf8",
+    });
+    assert.equal(fallbackNodeRes.status, 0, fallbackNodeRes.stderr);
+    assert.deepEqual(JSON.parse(fallbackNodeRes.stdout), ["doctor"]);
   });
 });
 
@@ -353,4 +385,133 @@ test("scripts/build.mjs marks all shebang entrypoints executable and stress-benc
   assert.doesNotMatch(stressSrc, /env:\s*\{\s*\.\.\.process\.env,\s*PATH:\s*""\s*\}/);
   assert.match(stressSrc, /key\.toUpperCase\(\)\s*===\s*"PATH"/);
   assert.match(stressSrc, /nodeFallbackEnv\.PATH\s*=\s*""/);
+});
+
+test("install.ps1 keeps value-flag parity with install.sh and detects subcommands after leading flags", async () => {
+  const shSrc = await fs.readFile(INSTALL_SH, "utf8");
+  const ps1Src = await fs.readFile(INSTALL_PS1, "utf8");
+
+  // 1. Static cross-platform check: install.ps1 $valueFlags includes every value flag in install.sh
+  const shCaseMatch = /case "\$\{arg\}" in[\s\S]*?^\s*(--target[^\n)]+)\)/m.exec(shSrc);
+  assert.ok(shCaseMatch?.[1], "Expected value-flag case pattern in install.sh");
+  const shValueFlags = shCaseMatch[1].split("|").map((s) => s.trim()).filter(Boolean);
+  const psFlagsMatch = /\$valueFlags\s*=\s*@\(([^)]+)\)/.exec(ps1Src);
+  assert.ok(psFlagsMatch?.[1], "Expected $valueFlags array in install.ps1");
+  const psValueFlags = [...psFlagsMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(psValueFlags, shValueFlags, "install.ps1 $valueFlags must match install.sh");
+
+  // 2. Runtime check across installed PowerShell binaries (pwsh + powershell.exe on Windows)
+  const psCandidates = process.platform === "win32" ? ["pwsh", "powershell.exe"] : ["pwsh"];
+  const availableBins: string[] = [];
+  for (const bin of psCandidates) {
+    const probe = spawnSync(bin, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], {
+      encoding: "utf8",
+    });
+    if (!(probe.error as NodeJS.ErrnoException | undefined)?.code && probe.status === 0) {
+      availableBins.push(bin);
+    }
+  }
+  if (process.platform === "win32") {
+    assert.ok(
+      availableBins.includes("powershell.exe"),
+      "Expected powershell.exe on Windows",
+    );
+  }
+  if (availableBins.length === 0) return;
+
+  await withFixture(async ({ tmp, project, repo, env }) => {
+    await fs.copyFile(INSTALL_PS1, path.join(repo, "install.ps1"));
+    await fs.writeFile(path.join(repo, "plugin.json"), JSON.stringify({ name: "agy-fast" }), "utf8");
+    await fs.writeFile(
+      path.join(repo, "scripts", "install.mjs"),
+      "console.log(JSON.stringify(process.argv.slice(2)));\n",
+      "utf8",
+    );
+
+    const installedScripts = path.join(env.HOME!, ".gemini", "config", "plugins", "agy-fast", "scripts");
+    await fs.mkdir(installedScripts, { recursive: true });
+    await fs.writeFile(
+      path.join(installedScripts, "install.mjs"),
+      'console.log("INSTALLED_SHORTCUT", JSON.stringify(process.argv.slice(2)));\n',
+      "utf8",
+    );
+
+    const buildPsEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => {
+      const e: NodeJS.ProcessEnv = { ...env, USERPROFILE: env.HOME };
+      let origPath = "";
+      for (const k of Object.keys(e)) {
+        if (k.toLowerCase() === "path") {
+          origPath = origPath || e[k] || "";
+          delete e[k];
+        }
+      }
+      const binDir = path.join(tmp, "bin");
+      const nodeDir = path.dirname(process.execPath);
+      e.PATH = `${binDir}${path.delimiter}${nodeDir}${origPath ? `${path.delimiter}${origPath}` : ""}`;
+      for (const [k, v] of Object.entries(extra)) {
+        if (v === undefined) delete e[k];
+        else e[k] = v;
+      }
+      return e;
+    };
+
+    if (process.platform === "win32") {
+      await fs.writeFile(
+        path.join(tmp, "bin", "git.cmd"),
+        "@echo off\r\necho REMOTE_CLONE_ATTEMPT 1>&2\r\nexit /b 19\r\n",
+        "utf8",
+      );
+    }
+
+    const localPs1 = path.join(repo, "install.ps1");
+    for (const bin of availableBins) {
+      const baseFlags =
+        process.platform === "win32"
+          ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+          : ["-NoProfile", "-NonInteractive"];
+
+      const cases: Array<{ args: string[]; expected: string[] }> = [
+        { args: ["--quiet", "doctor"], expected: ["--quiet", "doctor"] },
+        { args: ["--profile", "readonly", "doctor"], expected: ["--profile", "readonly", "doctor"] },
+        { args: ["--profile=readonly", "config"], expected: ["--profile=readonly", "config"] },
+        { args: ["--spill", "off", "config"], expected: ["--spill", "off", "config"] },
+        { args: ["--quiet", "--help"], expected: ["--quiet", "--help"] },
+        { args: ["--project", "doctor"], expected: ["install", "--project", "doctor"] },
+        { args: ["--profile", "doctor"], expected: ["install", "--profile", "doctor"] },
+        { args: ["--profile", "readonly"], expected: ["install", "--profile", "readonly"] },
+      ];
+
+      for (const tc of cases) {
+        const res = spawnSync(bin, [...baseFlags, "-File", localPs1, ...tc.args], {
+          cwd: project,
+          env: buildPsEnv(),
+          encoding: "utf8",
+        });
+        assert.equal(res.status, 0, `${bin} ${tc.args.join(" ")} failed: ${res.stderr}`);
+        assert.deepEqual(
+          JSON.parse(res.stdout),
+          tc.expected,
+          `${bin}: mismatch for [${tc.args.join(", ")}]`,
+        );
+      }
+
+      // Non-local execution with leading flags still routes to installed installer instead of cloning
+      const shortcutRes = spawnSync(
+        bin,
+        [
+          ...baseFlags,
+          "-Command",
+          "$src = Get-Content -LiteralPath $env:AGY_TEST_PS1_PATH -Raw; & ([scriptblock]::Create($src)) --quiet doctor",
+        ],
+        {
+          cwd: project,
+          env: buildPsEnv({ AGY_TEST_PS1_PATH: INSTALL_PS1 }),
+          encoding: "utf8",
+        },
+      );
+      assert.equal(shortcutRes.status, 0, `${bin} shortcut failed: ${shortcutRes.stderr}`);
+      assert.match(shortcutRes.stdout, /INSTALLED_SHORTCUT \["--quiet","doctor"\]/);
+      assert.doesNotMatch(`${shortcutRes.stdout}\n${shortcutRes.stderr}`, /REMOTE_CLONE_ATTEMPT/);
+    }
+  });
 });

@@ -11,6 +11,7 @@ import {
 import {
   readSavedEditsFormatSync,
   resolveHostCompat,
+  shouldAlwaysLoadTools,
   type EditsFormatMode,
   type ResolvedHostCompat,
 } from "./utils/host-compat.js";
@@ -25,7 +26,7 @@ import {
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { detectPluginInstallDir } from "./utils/session-workspace.js";
 
-const SERVER_VERSION = "0.3.5";
+const SERVER_VERSION = "0.4.0";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -301,6 +302,10 @@ function detectPluginInstallCwd(
 }
 
 const ALWAYS_LOAD_TOOL_META = { "antigravity/alwaysLoad": true } as const;
+const READ_ONLY_TOOL_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+} as const;
 
 function buildApplyEditsToolDefinition(
   compat: ResolvedHostCompat,
@@ -341,7 +346,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Multi-file OR 1-file edit+verify/verifyCommands (CI=1, failFast). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort), dryRun, diff. <=9600B. Abs cwd.`;
+  const baseDesc = `Edit+verify/verifyCommands (CI=1). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort), dryRun, diff. <=9600B. Abs cwd.`;
 
   return {
     name: "apply_edits",
@@ -513,10 +518,15 @@ export function createAgyFastServer(
     return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
   };
 
+  let alwaysLoadTools = shouldAlwaysLoadTools(undefined, env);
+
   const server = new McpStdioServer({
     name: "agy-fast",
     version: SERVER_VERSION,
+    toolDefinitionMeta: () =>
+      alwaysLoadTools ? { "anthropic/alwaysLoad": true } : undefined,
     onInitialize: ({ clientInfo }) => {
+      alwaysLoadTools = shouldAlwaysLoadTools(clientInfo?.name, env);
       hostCompat = resolveHostCompat({
         clientInfo,
         env,
@@ -551,7 +561,8 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: text, regex, symbol (def-first), related (imports/tests/co-change), fuzzy, glob (*/{a,b}, no |), read-only git. Skips lockfiles, *.min.*, *.map. expand=auto expands surgical hits; symbol/enclosing forces it. Broad: files_with_matches|count. Abs cwd if no roots. maxChars=9400 (9600B max).",
+        "Parallel text|regex|symbol|related|fuzzy|glob|git(ro). outputMode (not type): content|files_with_matches|count. path/cwd, expand=auto|symbol, enclosing. Skips lockfiles/*.min.*/*.map. Abs cwd; <=9600B.",
+      annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {
         type: "object",
@@ -570,6 +581,7 @@ export function createAgyFastServer(
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
+                cwd: { type: "string" },
                 glob: { type: "string" },
                 multiline: { type: "boolean" },
                 outputMode: {
@@ -579,7 +591,7 @@ export function createAgyFastServer(
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
                 caseSensitive: { type: "boolean" },
-                contextLines: { type: "integer", minimum: 0, maximum: 20 },
+                contextLines: { type: "integer", minimum: 0 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
                 expand: { type: "string", enum: ["auto", "none", "symbol"] },
                 enclosing: { type: "boolean" },
@@ -617,6 +629,7 @@ export function createAgyFastServer(
       name: "read_slices",
       description:
         "Direct symbol bodies ('path::fn,Cls.m'/'path#sym'), filterable outlines (prefer 5-8), & <=120L slices. >150 known lines -> parallel read_file (46KB/call, 0 check). Abs cwd if no roots. lineRanges: 'path:s-e,s2-e2'. maxChars=9400 (9600B max).",
+      annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {
         type: "object",
@@ -677,6 +690,7 @@ export function createAgyFastServer(
       name: "quick_outline",
       description:
         "Symbol outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GD/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 files, or filter/skeleton up to 40) before ranged read_file or read_slices(symbols). Abs cwd if no roots/list. maxChars=9400 (9600B max).",
+      annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {
         type: "object",
@@ -708,7 +722,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell cmds concurrently (for 1 command or stdout inspection, use run_command). Defaults CI=1 (override: empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. failFast aborts remaining on first failure. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd if no roots; command.cwd overrides. maxChars=9400 (9600B max).`,
+        `Batch >=2 tests, builds, lints, or pass/fail checks (for 1 command or stdout inspection, use run_command; parallel run_command for full-stdout). CI=1 (override: empty CI=). 'compact' default (1-line pass summary + fails); use 'full' ONLY to inspect passing (exit-0) warnings. failFast, concurrency=4, ${MCP_CALL_BUDGET_SEC}s budget. Abs cwd; <=9600B.`,
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {
         type: "object",

@@ -13,6 +13,7 @@ import {
   MCP_CALL_BUDGET_SEC,
   buildNonInteractiveCheckEnv,
   detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
   runShellCommandAsync,
   type ExecResult,
 } from "../utils/exec-utils.js";
@@ -367,7 +368,7 @@ export async function runChecks(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
-  if (input.failFast !== undefined && typeof input.failFast !== "boolean") {
+  if (input.failFast !== undefined && (input.failFast as unknown) !== null && typeof input.failFast !== "boolean") {
     return {
       text: "Error: 'failFast' must be a boolean.",
       isError: true,
@@ -375,9 +376,21 @@ export async function runChecks(
   }
   const failFast = input.failFast === true;
 
+  const rawOutputMode = (input.outputMode as unknown) === null || (input.outputMode as unknown) === ""
+    ? undefined
+    : input.outputMode;
+  if (rawOutputMode !== undefined && rawOutputMode !== "compact" && rawOutputMode !== "full") {
+    return {
+      text: withValidationExample(
+        `Error: 'outputMode' must be "compact" or "full" (got ${JSON.stringify(rawOutputMode)}).`,
+        TOOL_VALIDATION_EXAMPLES.run_checks,
+      ),
+      isError: true,
+    };
+  }
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
-  const outputMode = input.outputMode === "full" ? "full" : "compact";
+  const outputMode = rawOutputMode === "full" ? "full" : "compact";
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9_400);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 
@@ -652,12 +665,21 @@ export async function runChecks(
             ? `spawn error: ${result.error}`
             : combined || "(no output)";
           const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
-          const rawBody = watchHint ? `${baseBody}\n${watchHint}` : baseBody;
+          const sqHint =
+            !result.error && !result.timedOut && !passed
+              ? detectWindowsCmdSingleQuoteHint(spec.command, result.exitCode, process.platform, {
+                  cwd: spec.cwd,
+                  env: checkEnv,
+                })
+              : null;
+          const hints = [watchHint, sqHint].filter(Boolean);
+          const rawBody = hints.length > 0 ? `${baseBody}\n${hints.join("\n")}` : baseBody;
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
             notRun: false as const,
-            passed,
+            passed: Boolean(passed),
             isFailFastStop: false as const,
+            isCollapsedPass: false as boolean,
             spec,
             echoCmd,
             headerLine,
@@ -787,9 +809,18 @@ export async function runChecks(
         error: result.error,
       });
       const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
-      const prepared = watchHint
-        ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${watchHint}` }
-        : rawPrepared;
+      const sqHint =
+        !result.error && !result.timedOut && !passed
+          ? detectWindowsCmdSingleQuoteHint(spec.command, result.exitCode, process.platform, {
+              cwd: spec.cwd,
+              env: checkEnv,
+            })
+          : null;
+      const hints = [watchHint, sqHint].filter(Boolean);
+      const prepared =
+        hints.length > 0
+          ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${hints.join("\n")}` }
+          : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
@@ -859,38 +890,13 @@ export async function runChecks(
 
       const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const needsFailFastCollapse =
+      const initialOverBudget =
         initialRawChars > availChars || initialRawBytes > availBytes;
 
-      // Collapse verbose [SKIPPED]/[CANCELLED] command echoes BEFORE water-fill
-      // budgeting when the batch overflows so they never starve [FAIL] diagnostics.
-      const rawEntries = needsFailFastCollapse
-        ? initialRawEntries.map((entry) => {
-            if (!entry.notRun && entry.isFailFastStop) {
-              const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
-              if (compactLine !== entry.fullBlock) {
-                truncated = true;
-              }
-              return {
-                ...entry,
-                fullBlock: compactLine,
-                charSize: compactLine.length,
-                byteSize: Buffer.byteLength(compactLine, "utf8"),
-              };
-            }
-            return entry;
-          })
-        : initialRawEntries;
-
-      const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
-      const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const rawOverBudget =
-        totalRawFullChars > availChars || totalRawFullBytes > availBytes;
-
       // When combined full output exceeds budget, first apply lossless O(N) noise compression
-      // (repeated lines, pass-tick runs, vendor stack frames) BEFORE any head-tail truncation or spill.
-      let workingEntries = rawOverBudget
-        ? rawEntries.map((entry) => {
+      // (repeated lines, pass-tick runs, vendor stack frames) BEFORE collapsing PASS or spilling.
+      const compressedEntries = initialOverBudget
+        ? initialRawEntries.map((entry) => {
             if (entry.notRun || entry.isFailFastStop) return entry;
             if (entry.compressedBody === undefined) {
               entry.compressedBody = compressNoisyCommandOutput(entry.rawBody, {
@@ -907,48 +913,80 @@ export async function runChecks(
               byteSize: Buffer.byteLength(fullBlock, "utf8"),
             };
           })
-        : rawEntries;
+        : initialRawEntries;
 
-      let totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
-      let totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      let autoCompactedPassingInFullMode = false;
-      // If mixed PASS+FAIL full output STILL overflows after lossless noise compression,
-      // auto-compact verbose PASSing bodies so FAIL diagnostics fit inline without spilling.
-      if (
-        failedCount > 0 &&
-        passedCount > 0 &&
-        (totalWorkingChars > availChars || totalWorkingBytes > availBytes)
-      ) {
-        workingEntries = workingEntries.map((entry) => {
-          if (entry.notRun || !entry.passed || entry.rawBody.length <= 400) return entry;
-          const lines = entry.rawBody.split("\n");
-          const preview = lines.slice(0, 2).join("\n");
-          const tail = lines.length > 3 ? `\n${lines[lines.length - 1]!}` : "";
-          const compactedBody =
-            lines.length > 3
-              ? `${preview}\n[... ${lines.length - 3} passing lines auto-compacted to preserve FAIL output]${tail}`
-              : entry.rawBody;
-          if (compactedBody.length >= entry.rawBody.length) return entry;
-          autoCompactedPassingInFullMode = true;
-          const fullBlock = `${entry.fullPrefix}${compactedBody}`;
-          return {
-            ...entry,
-            rawBody: compactedBody,
-            fullBlock,
-            charSize: fullBlock.length,
-            byteSize: Buffer.byteLength(fullBlock, "utf8"),
-          };
-        });
-        totalWorkingChars = workingEntries.reduce((sum, e) => sum + e.charSize, 0);
-        totalWorkingBytes = workingEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      }
+      const compressedChars = compressedEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const compressedBytes = compressedEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const overflowChars = compressedChars > availChars;
+      const overflowBytes = compressedBytes > availBytes;
+      const needsFailFastCollapse = overflowChars || overflowBytes;
+      const failures = compressedEntries.map(
+        (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed,
+      );
+      const hasFullFailure = failures.some(Boolean);
+
+      // Collapse verbose [SKIPPED]/[CANCELLED] echoes — and in mixed PASS+FAIL
+      // overflow, collapse passing output/echoes first — BEFORE water-fill budgeting
+      // so passing entries never starve [FAIL]/[ERROR]/[TIMEOUT] diagnostics.
+      const rawEntries = needsFailFastCollapse
+        ? compressedEntries.map((entry, idx) => {
+            if (!entry.notRun && entry.isFailFastStop) {
+              const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+              if (compactLine !== entry.fullBlock) {
+                truncated = true;
+              }
+              return {
+                ...entry,
+                fullBlock: compactLine,
+                charSize: compactLine.length,
+                byteSize: Buffer.byteLength(compactLine, "utf8"),
+              };
+            }
+            if (
+              hasFullFailure &&
+              !entry.notRun &&
+              !entry.isFailFastStop &&
+              entry.passed
+            ) {
+              const origEntry = initialRawEntries[idx];
+              const origBody =
+                origEntry && !origEntry.notRun ? origEntry.rawBody : entry.rawBody;
+              const hasOutput = origBody !== "(no output)";
+              const outputBytes = hasOutput ? Buffer.byteLength(origBody, "utf8") : 0;
+              const compactBody = hasOutput
+                ? `passed (${outputBytes} B output collapsed)`
+                : "passed (no output)";
+              const compactPass = `${entry.headerLine}: ${compactBody}`;
+              const compactPassBytes = Buffer.byteLength(compactPass, "utf8");
+              const shrinksChars = compactPass.length < entry.charSize;
+              const shrinksBytes = compactPassBytes < entry.byteSize;
+              if (shrinksChars || (overflowBytes && !overflowChars && shrinksBytes)) {
+                truncated = true;
+                if (hasOutput) {
+                  fullModeTruncated = true;
+                }
+                return {
+                  ...entry,
+                  isCollapsedPass: true,
+                  rawBody: compactBody,
+                  fullBlock: compactPass,
+                  charSize: compactPass.length,
+                  byteSize: compactPassBytes,
+                };
+              }
+            }
+            return entry;
+          })
+        : compressedEntries;
+
+      const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull =
-        totalWorkingChars > availChars || totalWorkingBytes > availBytes;
-      if (autoCompactedPassingInFullMode) {
-        fullModeTruncated = true;
-      }
+        fullModeTruncated ||
+        totalRawFullChars > availChars ||
+        totalRawFullBytes > availBytes;
       const canReserveFullTip =
-        (willTruncateFull || autoCompactedPassingInFullMode) &&
+        willTruncateFull &&
         failedCount > 0 &&
         hasPassingOutputInFullMode &&
         bodyBudget >= 400 + fullModeTip.length &&
@@ -956,91 +994,57 @@ export async function runChecks(
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
 
-      const poolChars = Math.max(0, availChars - reserveTipChars);
-      const poolBytes = Math.max(0, availBytes - reserveTipBytes);
-
-      const allocatePriorityBudgets = (
-        sizes: number[],
-        totalPool: number,
-      ): number[] => {
-        if (!willTruncateFull || failedCount === 0 || passedCount === 0) {
-          return computeWaterFillBudgets(sizes, totalPool);
-        }
-        const failIdx: number[] = [];
-        const passIdx: number[] = [];
-        const otherIdx: number[] = [];
-        let otherDemand = 0;
-        let failDemand = 0;
-        let passDemand = 0;
-        for (let i = 0; i < workingEntries.length; i++) {
-          const e = workingEntries[i]!;
-          const sz = sizes[i] ?? 0;
-          if (e.notRun || e.isFailFastStop) {
-            otherDemand += sz;
-          } else if (e.passed) {
-            passIdx.push(i);
-            passDemand += sz;
-          } else {
-            failIdx.push(i);
-            failDemand += sz;
-          }
-        }
-        const remainingPool = Math.max(0, totalPool - otherDemand);
-        const failFloor = Math.floor(remainingPool * 0.65);
-        const failPool = Math.min(
-          failDemand,
-          Math.max(failFloor, remainingPool - passDemand),
+      // Even collapsed summaries can crowd out a failure in a 12-command batch.
+      // Reserve up to 60% for diagnostics, returning any unused space to other entries.
+      const allocateFullBudget = (sizes: number[], budget: number): number[] => {
+        if (!hasFullFailure || !needsFailFastCollapse) return computeWaterFillBudgets(sizes, budget);
+        const demand = sizes.reduce((sum, size, i) => sum + (failures[i] ? size : 0), 0);
+        const reserve = Math.min(demand, Math.floor(budget * 0.6));
+        const otherCaps = computeWaterFillBudgets(
+          sizes.map((size, i) => failures[i] ? 0 : size),
+          budget - reserve,
         );
-        const passPool = Math.max(0, remainingPool - failPool);
-        const failAllocs = computeWaterFillBudgets(
-          failIdx.map((i) => sizes[i] ?? 0),
-          failPool,
+        return computeWaterFillBudgets(
+          sizes.map((size, i) => failures[i] ? size : otherCaps[i]!),
+          budget,
         );
-        const passAllocs = computeWaterFillBudgets(
-          passIdx.map((i) => sizes[i] ?? 0),
-          passPool,
-        );
-        const out = new Array<number>(sizes.length).fill(0);
-        for (const i of otherIdx) out[i] = sizes[i] ?? 0;
-        for (let k = 0; k < failIdx.length; k++) out[failIdx[k]!] = failAllocs[k] ?? 0;
-        for (let k = 0; k < passIdx.length; k++) out[passIdx[k]!] = passAllocs[k] ?? 0;
-        return out;
       };
-
-      const fullCharBudgets = allocatePriorityBudgets(
-        workingEntries.map((e) => e.charSize),
-        poolChars,
+      const fullCharBudgets = allocateFullBudget(
+        rawEntries.map((e) => e.charSize),
+        Math.max(0, availChars - reserveTipChars),
       );
-      const fullByteBudgets = allocatePriorityBudgets(
-        workingEntries.map((e) => e.byteSize),
-        poolBytes,
+      const fullByteBudgets = allocateFullBudget(
+        rawEntries.map((e) => e.byteSize),
+        Math.max(0, availBytes - reserveTipBytes),
       );
 
-      blocks = workingEntries.map((entry, idx) => {
-        if (entry.notRun) return entry.block;
+      blocks = rawEntries.map((entry, idx) => {
         const charShare = fullCharBudgets[idx] ?? 0;
         const byteShare = fullByteBudgets[idx] ?? 0;
+        const fit = (text: string) => sliceUtf8Bytes(sliceSafeChars(text, charShare), byteShare);
+        if (entry.notRun) return hasFullFailure ? fit(entry.block) : entry.block;
         if (entry.charSize <= charShare && entry.byteSize <= byteShare) {
           return entry.fullBlock;
         }
         truncated = true;
         fullModeTruncated = true;
-        if (entry.isFailFastStop) {
-          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
-          if (
-            compactLine.length <= charShare &&
-            Buffer.byteLength(compactLine, "utf8") <= byteShare
-          ) {
-            return compactLine;
-          }
-          return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        if (entry.isFailFastStop || entry.isCollapsedPass || (hasFullFailure && entry.passed)) {
+          return fit(entry.headerLine);
         }
-        const prefix = formatCmdHeaderPrefix(
+        let prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.echoCmd,
           charShare,
           byteShare,
         );
+        // Long command names and echoes must fit their own share, with space for the error.
+        if (failures[idx]) {
+          const headerChars = charShare - Math.min(entry.rawBody.length, Math.floor(charShare / 2), 120);
+          const headerBytes = byteShare - Math.min(Buffer.byteLength(entry.rawBody), Math.floor(byteShare / 2), 120);
+          if (prefix.length > headerChars || Buffer.byteLength(prefix) > headerBytes) {
+            prefix = sliceUtf8Bytes(sliceSafeChars(entry.headerLine, headerChars - 1), headerBytes - 1) + "\n";
+          }
+        }
         const allowedChars = Math.max(0, charShare - prefix.length);
         const allowedBytes = Math.max(
           0,

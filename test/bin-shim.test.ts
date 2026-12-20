@@ -23,6 +23,7 @@ interface ShimHelpers {
   inspectBinShim: (
     binDir: string,
     spec: { name: string; relTarget: string },
+    variant?: string,
   ) => Promise<{
     status: string;
     owned: boolean;
@@ -31,12 +32,26 @@ interface ShimHelpers {
     pluginDir: string | null;
   }>;
   isInsideNodeModules: (targetPath: string) => boolean;
+  isPowerShellExecutionPolicyPermissive: (policy: string) => boolean;
   parseShimWrapper: (content: string) => {
     hasMarker: boolean;
     targetPath: string | null;
   };
+  probeWindowsPowerShellExecutionPolicy: (opts?: {
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  }) => {
+    allowed: boolean;
+    policy: string;
+    source: string;
+  };
   renderPosixShimWrapper: (targetScriptPath: string) => string;
   renderWindowsCmdShim: (targetScriptPath: string) => string;
+  renderWindowsPs1Shim: (targetScriptPath: string, nodeExecutable?: string | null) => string;
+  resolveWindowsPs1NodeExecutable: (
+    explicitNodePath?: string,
+    env?: NodeJS.ProcessEnv,
+  ) => Promise<string | null>;
   writeFileAtomically: (
     filePath: string,
     content: string,
@@ -237,7 +252,10 @@ describe("installer --bin-shim", () => {
     );
 
     assert.match(out, /Installed bin shim\(s\) in .*\.local[\\/]+bin: agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)?/);
-    assert.match(out, /Bin shims\s+: OK \(agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)? in /);
+    assert.match(
+      out,
+      /Bin shims\s+: OK \(agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)?(?:, agy-fast\.ps1, agy-fast-mcp\.ps1)? in /,
+    );
 
     const cliShim = path.join(localBin, shimFileName("agy-fast"));
     const mcpShim = path.join(localBin, shimFileName("agy-fast-mcp"));
@@ -314,7 +332,10 @@ describe("installer --bin-shim", () => {
 
     const docRes = runInstaller(["doctor", "--target", pluginDir], env);
     assert.equal(docRes.status, 0, docRes.stderr);
-    assert.match(docRes.stdout, /Bin shims\s+: OK \(agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)? in /);
+    assert.match(
+      docRes.stdout,
+      /Bin shims\s+: OK \(agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)?(?:, agy-fast\.ps1, agy-fast-mcp\.ps1)? in /,
+    );
 
     const rmOut = execFileSync(
       process.execPath,
@@ -1050,7 +1071,10 @@ describe("installer --bin-shim", () => {
     );
     const okDoc = runInstaller(["status", "--target", pluginDir], env);
     assert.equal(okDoc.status, 0, okDoc.stderr);
-    assert.match(okDoc.stdout, /Bin shims\s+: OK \(agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)? in /);
+    assert.match(
+      okDoc.stdout,
+      /Bin shims\s+: OK \(agy-fast(?:\.cmd)?, agy-fast-mcp(?:\.cmd)?(?:, agy-fast\.ps1, agy-fast-mcp\.ps1)? in /,
+    );
 
     // POSIX fallback wrapper with marker (and single-quote escaping) is recognized and executable
     if (!IS_WIN) {
@@ -1172,6 +1196,14 @@ describe("installer --bin-shim", () => {
     const pluginBMcpTarget = path.join(pluginB, "dist", "mcp-server.mjs");
     if (IS_WIN) {
       await fs.writeFile(mcpShim, helpers.renderWindowsCmdShim(pluginBMcpTarget), "utf8");
+      const mcpPs1Shim = path.join(binDir, "agy-fast-mcp.ps1");
+      if (fsSync.existsSync(mcpPs1Shim)) {
+        await fs.writeFile(
+          mcpPs1Shim,
+          helpers.renderWindowsPs1Shim(pluginBMcpTarget, process.execPath),
+          "utf8",
+        );
+      }
     } else {
       await fs.symlink(pluginBMcpTarget, mcpShim);
     }
@@ -1186,10 +1218,13 @@ describe("installer --bin-shim", () => {
       { env, encoding: "utf8" },
     );
     assert.match(rmA, /Removed agy-fast from /);
-    assert.match(rmA, /Removed bin shim\(s\) from .*agy-fast(?:\.cmd)?$/m);
+    assert.match(rmA, /Removed bin shim\(s\) from .*agy-fast(?:\.cmd(?:, agy-fast\.ps1)?)?$/m);
 
-    // pluginA's agy-fast shim was removed, while pluginB's agy-fast-mcp shim & unrelated file survived
+    // pluginA's agy-fast shim(s) were removed, while pluginB's agy-fast-mcp shim(s) & unrelated file survived
     await assert.rejects(fs.lstat(path.join(binDir, shimFileName("agy-fast"))));
+    if (IS_WIN) {
+      await assert.rejects(fs.lstat(path.join(binDir, "agy-fast.ps1")));
+    }
     assert.ok(await fs.lstat(mcpShim));
     assert.equal(await fs.readFile(unrelated, "utf8"), "unrelated");
 
@@ -1202,6 +1237,9 @@ describe("installer --bin-shim", () => {
     );
     assert.match(rmDangling, /Removed bin shim\(s\) from .*agy-fast-mcp(?:\.cmd)?/);
     await assert.rejects(fs.lstat(mcpShim));
+    if (IS_WIN) {
+      await assert.rejects(fs.lstat(path.join(binDir, "agy-fast-mcp.ps1")));
+    }
   });
 
   it("validates --bin-shim-dir and rejects unsupported command combinations", async () => {
@@ -1223,6 +1261,262 @@ describe("installer --bin-shim", () => {
       const res = runInstaller([cmd, "--bin-shim"], env);
       assert.notEqual(res.status, 0);
       assert.match(res.stderr, /only supported with install, update, status, doctor, and uninstall/);
+    }
+  });
+
+  it("renders ASCII-safe Windows PowerShell .ps1 shims, preserves '|'/'&' regex args & stdin, and respects ExecutionPolicy", async () => {
+    // 1. ExecutionPolicy classification & env overrides (cross-platform)
+    for (const okPolicy of ["RemoteSigned", "Unrestricted", "Bypass", "remotesigned", " BYPASS "]) {
+      assert.equal(helpers.isPowerShellExecutionPolicyPermissive(okPolicy), true, okPolicy);
+    }
+    for (const badPolicy of ["Restricted", "AllSigned", "Default", "Undefined", ""]) {
+      assert.equal(helpers.isPowerShellExecutionPolicyPermissive(badPolicy), false, badPolicy);
+    }
+    assert.deepEqual(
+      helpers.probeWindowsPowerShellExecutionPolicy({
+        env: { AGY_FAST_BIN_SHIM_PS1: "1" },
+        platform: "win32",
+      }),
+      { allowed: true, policy: "env-override", source: "env" },
+    );
+    assert.deepEqual(
+      helpers.probeWindowsPowerShellExecutionPolicy({
+        env: { AGY_FAST_BIN_SHIM_PS1: "0" },
+        platform: "win32",
+      }),
+      { allowed: false, policy: "env-disabled", source: "env" },
+    );
+
+    // 2. ASCII path + pinned node.exe with PATH fallback (e.g. bypasses Volta cmd.exe shims)
+    const asciiTarget = "C:\\Users\\O'Brien\\$dir 100%!\\agy-fast\\dist\\mcp-server.mjs";
+    const asciiNode = "C:\\Users\\O'Brien\\Volta\\tools\\image\\node\\24.14.1\\node.exe";
+    const asciiPs1 = helpers.renderWindowsPs1Shim(asciiTarget, asciiNode);
+    assert.match(asciiPs1, /^[\x20-\x7e\r\n]+$/);
+    assert.match(asciiPs1, /^# agy-fast-bin-shim\r\n/);
+    assert.match(asciiPs1, /\$nodeBin = 'C:\\Users\\O''Brien\\Volta\\tools\\image\\node\\24\.14\.1\\node\.exe'/);
+    assert.match(asciiPs1, /if \(-not \(Test-Path -LiteralPath \$nodeBin\)\) \{ \$nodeBin = 'node' \}/);
+    assert.match(asciiPs1, /\$MyInvocation\.ExpectingInput/);
+    assert.match(asciiPs1, /exit \$LASTEXITCODE/);
+    assert.deepEqual(helpers.parseShimWrapper(asciiPs1), {
+      hasMarker: true,
+      targetPath: asciiTarget,
+    });
+    // Fallback parse when # agy-fast-target metadata line is removed
+    const asciiWithoutMeta = asciiPs1
+      .split("\r\n")
+      .filter((l) => !l.startsWith("# agy-fast-target:"))
+      .join("\r\n");
+    assert.deepEqual(helpers.parseShimWrapper(asciiWithoutMeta), {
+      hasMarker: true,
+      targetPath: asciiTarget,
+    });
+
+    // 3. Bare "node" fallback mode (no Test-Path block)
+    const barePs1 = helpers.renderWindowsPs1Shim(asciiTarget, null);
+    assert.match(barePs1, /\$nodeBin = 'node'/);
+    assert.doesNotMatch(barePs1, /Test-Path/);
+
+    // 4. Non-ASCII / CJK / emoji / single-quote / '$' / '`' in BOTH target & node path stay strictly 7-bit ASCII
+    const unicodeTarget = "C:\\Users\\张三!100% O'Brien $x `y & 🚀\\agy-fast\\dist\\mcp-server.mjs";
+    const unicodeNode = "C:\\Users\\张三\\node\\node.exe";
+    const unicodePs1 = helpers.renderWindowsPs1Shim(unicodeTarget, unicodeNode);
+    assert.match(
+      unicodePs1,
+      /^[\x20-\x7e\r\n]+$/,
+      "Non-ASCII Windows .ps1 shim must stay strictly 7-bit ASCII for Windows PowerShell 5.1",
+    );
+    assert.deepEqual(helpers.parseShimWrapper(unicodePs1), {
+      hasMarker: true,
+      targetPath: unicodeTarget,
+    });
+    const unicodeWithoutMeta = unicodePs1
+      .split("\r\n")
+      .filter((l) => !l.startsWith("# agy-fast-target:"))
+      .join("\r\n");
+    assert.deepEqual(helpers.parseShimWrapper(unicodeWithoutMeta), {
+      hasMarker: true,
+      targetPath: unicodeTarget,
+    });
+
+    // Rejects control characters in target or node path
+    for (const bad of ["C:\\bad\npath", "C:\\bad\rpath", "C:\\bad\0path"]) {
+      assert.throws(() => helpers.renderWindowsPs1Shim(bad), /Unsafe character/);
+      assert.throws(() => helpers.renderWindowsPs1Shim(asciiTarget, bad), /Unsafe character/);
+    }
+
+    // 4b. resolveWindowsPs1NodeExecutable honors saved config.json nodePath, AGY_FAST_NODE_PATH, and explicit override
+    const ps1CfgCache = path.join(tmpRoot, "case-ps1-node-cache");
+    await fs.mkdir(ps1CfgCache, { recursive: true });
+    await fs.writeFile(
+      path.join(ps1CfgCache, "config.json"),
+      JSON.stringify({ nodePath: "node" }),
+      "utf8",
+    );
+    const savedNodeRes = await helpers.resolveWindowsPs1NodeExecutable("", {
+      ...process.env,
+      AGY_FAST_CACHE_DIR: ps1CfgCache,
+      AGY_FAST_NODE_PATH: "",
+    });
+    assert.equal(
+      savedNodeRes,
+      null,
+      "Saved config.json nodePath='node' must produce portable $nodeBin = 'node' in .ps1 shims",
+    );
+    const explicitOverrideRes = await helpers.resolveWindowsPs1NodeExecutable(process.execPath, {
+      ...process.env,
+      AGY_FAST_CACHE_DIR: ps1CfgCache,
+      AGY_FAST_NODE_PATH: "node",
+    });
+    assert.equal(explicitOverrideRes, process.execPath);
+    const envOverrideRes = await helpers.resolveWindowsPs1NodeExecutable("", {
+      ...process.env,
+      AGY_FAST_CACHE_DIR: ps1CfgCache,
+      AGY_FAST_NODE_PATH: process.execPath,
+    });
+    assert.equal(envOverrideRes, process.execPath);
+
+    // 5. Live Windows PowerShell execution & guard tests
+    if (IS_WIN) {
+      const systemRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+      const psExe = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const home = path.join(tmpRoot, "case-win-ps1-home");
+      const binDir = path.join(tmpRoot, "case-win-ps1-bin");
+      const pluginDir = path.join(tmpRoot, "case-win-ps1-用户!O'Brien", "agy-fast");
+      await fs.mkdir(home, { recursive: true });
+      await fs.mkdir(binDir, { recursive: true });
+
+      // 5a. AGY_FAST_BIN_SHIM_PS1=0 simulates Restricted policy: skips .ps1, installs .cmd, doctor OK
+      const disabledEnv = makeIsolatedEnv(home, [binDir], { AGY_FAST_BIN_SHIM_PS1: "0" });
+      const disabledRes = runInstaller(
+        ["install", "--target", pluginDir, "--bin-shim-dir", binDir, "--no-enable"],
+        disabledEnv,
+      );
+      assert.equal(disabledRes.status, 0, disabledRes.stderr);
+      assert.ok(fsSync.existsSync(path.join(binDir, "agy-fast-mcp.cmd")));
+      assert.equal(fsSync.existsSync(path.join(binDir, "agy-fast-mcp.ps1")), false);
+      const disabledDoc = runInstaller(
+        ["doctor", "--target", pluginDir, "--bin-shim-dir", binDir],
+        disabledEnv,
+      );
+      assert.equal(disabledDoc.status, 0, disabledDoc.stderr);
+
+      // 5b. With .ps1 enabled: installs both .cmd and .ps1 (strictly ASCII even for CJK/O'Brien path)
+      const enabledEnv = makeIsolatedEnv(home, [binDir], { AGY_FAST_BIN_SHIM_PS1: "1" });
+      const enabledRes = runInstaller(
+        ["install", "--target", pluginDir, "--bin-shim-dir", binDir, "--no-enable"],
+        enabledEnv,
+      );
+      assert.equal(enabledRes.status, 0, enabledRes.stderr);
+      const ps1Path = path.join(binDir, "agy-fast-mcp.ps1");
+      assert.ok(fsSync.existsSync(ps1Path));
+      const ps1Disk = await fs.readFile(ps1Path, "utf8");
+      assert.match(ps1Disk, /^[\x20-\x7e\r\n]+$/);
+
+      const runPs = (script: string, extraEnv = enabledEnv) => {
+        const wrapped = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n${script}`;
+        const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
+        return spawnSync(
+          psExe,
+          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+          {
+            env: extraEnv,
+            encoding: "utf8",
+            windowsHide: true,
+          },
+        );
+      };
+
+      // Verify PowerShell resolves agy-fast-mcp to .ps1 and preserves '|' regex without cmd.exe truncation
+      const manifestPath = path.join(pluginDir, "plugin.json");
+      const pipeSearch = runPs(
+        `$r = (Get-Command agy-fast-mcp).Source; Write-Output "SRC=$r"; agy-fast-mcp --cli search --path '${manifestPath.replace(/'/g, "''")}' --regex 'version|name'; exit $LASTEXITCODE`,
+      );
+      assert.equal(pipeSearch.status, 0, pipeSearch.stderr + pipeSearch.stdout);
+      assert.match(pipeSearch.stdout, /SRC=.*agy-fast-mcp\.ps1/i);
+      assert.match(pipeSearch.stdout, /"name": "agy-fast"/);
+      assert.match(pipeSearch.stdout, /"version":/);
+
+      // Verify piped stdin works through .ps1
+      const stdinPayload = JSON.stringify({
+        queries: [{ type: "regex", pattern: "version|name", path: manifestPath }],
+      });
+      const stdinTest = runPs(
+        `'${stdinPayload.replace(/'/g, "''")}' | agy-fast-mcp --cli search --stdin; exit $LASTEXITCODE`,
+      );
+      assert.equal(stdinTest.status, 0, stdinTest.stderr + stdinTest.stdout);
+      assert.match(stdinTest.stdout, /"name": "agy-fast"/);
+
+      // Verify non-zero exit code propagates cleanly
+      const badExit = runPs("agy-fast-mcp --cli --no-such-flag-xyz; exit $LASTEXITCODE");
+      assert.notEqual(badExit.status, 0);
+
+      // Verify exact argv forwarding of shell metacharacters (|, &, <, >, %, !, quotes) via custom fixture
+      const echoScript = path.join(pluginDir, "echo-ps1-argv.mjs");
+      await fs.writeFile(
+        echoScript,
+        "process.stdout.write(JSON.stringify(process.argv.slice(1)));\n",
+        "utf8",
+      );
+      const echoPs1 = path.join(binDir, "echo-ps1-test.ps1");
+      await fs.writeFile(
+        echoPs1,
+        helpers.renderWindowsPs1Shim(echoScript, process.execPath),
+        "utf8",
+      );
+      const metaRes = runPs(
+        `& '${echoPs1.replace(/'/g, "''")}' 'a|b' 'c&d' '<x>y' '%PATH%' '!bang!' 'hello world'; exit $LASTEXITCODE`,
+      );
+      assert.equal(metaRes.status, 0, metaRes.stderr + metaRes.stdout);
+      assert.deepEqual(JSON.parse(metaRes.stdout), [
+        echoScript,
+        "a|b",
+        "c&d",
+        "<x>y",
+        "%PATH%",
+        "!bang!",
+        "hello world",
+      ]);
+      await fs.unlink(echoPs1);
+
+      // 5c. Switching back to disabled/Restricted cleans up stale owned .ps1 shims (no split-brain or PSSecurityException)
+      const relockRes = runInstaller(
+        ["install", "--target", pluginDir, "--bin-shim-dir", binDir, "--no-enable"],
+        disabledEnv,
+      );
+      assert.equal(relockRes.status, 0, relockRes.stderr);
+      assert.ok(fsSync.existsSync(path.join(binDir, "agy-fast-mcp.cmd")));
+      assert.equal(fsSync.existsSync(path.join(binDir, "agy-fast-mcp.ps1")), false);
+      assert.equal(fsSync.existsSync(path.join(binDir, "agy-fast.ps1")), false);
+
+      // 5d. Anti-clobber: foreign .cmd prevents shadowing with .ps1; foreign .ps1 stays untouched (both enabled & disabled)
+      const guardBin = path.join(tmpRoot, "case-win-ps1-guard-bin");
+      await fs.mkdir(guardBin, { recursive: true });
+      const foreignCmd = path.join(guardBin, "agy-fast.cmd");
+      const foreignPs1 = path.join(guardBin, "agy-fast-mcp.ps1");
+      await fs.writeFile(foreignCmd, "@echo FOREIGN_CMD\r\n", "utf8");
+      await fs.writeFile(foreignPs1, "Write-Output 'FOREIGN_PS1'\r\n", "utf8");
+      const guardRes = runInstaller(
+        ["install", "--target", pluginDir, "--bin-shim-dir", guardBin, "--no-enable"],
+        makeIsolatedEnv(home, [guardBin], { AGY_FAST_BIN_SHIM_PS1: "1" }),
+      );
+      assert.equal(guardRes.status, 0, guardRes.stderr);
+      assert.equal(
+        fsSync.existsSync(path.join(guardBin, "agy-fast.ps1")),
+        false,
+        "Must NOT create agy-fast.ps1 to shadow a foreign agy-fast.cmd",
+      );
+      assert.equal(await fs.readFile(foreignPs1, "utf8"), "Write-Output 'FOREIGN_PS1'\r\n");
+      assert.ok(fsSync.existsSync(path.join(guardBin, "agy-fast-mcp.cmd")));
+      const guardDisabledRes = runInstaller(
+        ["install", "--target", pluginDir, "--bin-shim-dir", guardBin, "--no-enable"],
+        makeIsolatedEnv(home, [guardBin], { AGY_FAST_BIN_SHIM_PS1: "0" }),
+      );
+      assert.equal(guardDisabledRes.status, 0, guardDisabledRes.stderr);
+      assert.equal(
+        await fs.readFile(foreignPs1, "utf8"),
+        "Write-Output 'FOREIGN_PS1'\r\n",
+        "Must NOT delete foreign .ps1 when .ps1 shims are disabled",
+      );
     }
   });
 });

@@ -8,6 +8,7 @@ import { hydrateErrorContext } from "../src/utils/error-hydrate.js";
 import { compressNoisyCommandOutput } from "../src/utils/output-filter.js";
 import {
   WATCH_MODE_TIMEOUT_HINT,
+  WINDOWS_CMD_SINGLE_QUOTE_HINT,
   buildEnrichedPath,
   buildNonInteractiveCheckEnv,
   buildPowerShellUtf8Command,
@@ -15,6 +16,7 @@ import {
   buildWindowsCmdBatchScript,
   decodeProcessOutput,
   detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
   encodePowerShellCommand,
   execBinaryAsync,
   extractExplicitWindowsPowerShellInvocation,
@@ -27,6 +29,7 @@ import {
   mergeWindowsPowerShellFlags,
   needsPowerShellOnWindows,
   parseDirectMultilineCommand,
+  parseDirectWindowsInlineScriptCommand,
   parseExplicitMultilinePowerShell,
   parseWindowsCodePage,
   planWindowsShellRoute,
@@ -35,6 +38,7 @@ import {
   resetWindowsShellCache,
   resolveBundledRipgrepBinary,
   resolveExplicitWindowsPowerShellExecPath,
+  resolvePosixShellOption,
   resolveRipgrepBinary,
   resolveWindowsCommandPathSync,
   resolveWindowsPowerShell,
@@ -4717,6 +4721,386 @@ describe("run_checks", () => {
       assert.match(okComp.text, /ALL_OK_SUMMARY/);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("direct-execs single-quoted python/node inline scripts and hints cmd.exe single-quote failures on Windows (#183)", async () => {
+    // 1. Standalone single-line single-quoted python/node inline scripts bypass cmd.exe
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("python -c 'print({\"a\": 1})'"),
+      { bin: "python", args: ["-c", 'print({"a": 1})'] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("python3.12 -u -c 'print(1 < 2)'"),
+      { bin: "python3.12", args: ["-u", "-c", "print(1 < 2)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("py -3 -c 'print(\"%s\" % 42)'"),
+      { bin: "py", args: ["-3", "-c", 'print("%s" % 42)'] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node -e 'const o = { a: 1 }; console.log(o.a < 2)'"),
+      { bin: "node", args: ["-e", "const o = { a: 1 }; console.log(o.a < 2)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node --eval='console.log(1)'"),
+      { bin: "node", args: ["--eval=console.log(1)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node -p '1 < 2'"),
+      { bin: "node", args: ["-p", "1 < 2"] },
+    );
+    assert.equal(planWindowsShellRoute("python -c 'print(1 < 2)'").kind, "direct-single");
+
+    // 2. Rejects outer shell operators, %ENV% in double quotes, non-single-quoted inline scripts, and .cmd shims
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)' && echo ok"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)' | findstr 1"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)' > out.txt"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c ^'print(1)^'"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand('node "%PATH%" -e \'console.log(1)\''), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand('python -c "print(1)"'), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python script.py 'arg'"), null);
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-inline-sq-"));
+    try {
+      const shimDir = path.join(tmp, "bin");
+      await fs.mkdir(shimDir, { recursive: true });
+      await fs.writeFile(path.join(shimDir, "python.cmd"), "@echo off\r\n", "utf8");
+      const shimOpts = { cwd: tmp, env: { PATH: shimDir }, platform: "win32" as const };
+      assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)'", shimOpts), null);
+      assert.equal(planWindowsShellRoute("python -c 'print(1)'", shimOpts).kind, "cmd-single");
+
+      // 3. detectWindowsCmdSingleQuoteHint positive & negative guards
+      assert.equal(detectWindowsCmdSingleQuoteHint("python -c 'a < b' && echo ok", 255, "win32"), WINDOWS_CMD_SINGLE_QUOTE_HINT);
+      assert.equal(detectWindowsCmdSingleQuoteHint("echo '{o.get}' && echo ok", 1, "win32"), WINDOWS_CMD_SINGLE_QUOTE_HINT);
+      assert.equal(detectWindowsCmdSingleQuoteHint("python -c 'a < b' && echo ok", 0, "win32"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint("python -c 'a < b' && echo ok", 255, "linux"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint("$env:X = '1'; python -c 'a < b'", 1, "win32"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint("echo don't fail && echo it's ok", 1, "win32"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint('echo "a < b" && exit /b 1', 1, "win32"), null);
+
+      if (process.platform === "win32") {
+        // 4. Live Windows execution of single-quoted inline node script with `{}` and `<`
+        const nodeQuoted = JSON.stringify(process.execPath);
+        const liveDirect = await runShellCommandAsync(
+          `${nodeQuoted} -e 'const o = { a: 1 }; console.log(o.a < 2 ? "DIRECT_SQ_OK" : "NO")'`,
+          { cwd: tmp, timeoutMs: 10_000 },
+        );
+        assert.equal(liveDirect.exitCode, 0, liveDirect.stderr);
+        assert.match(liveDirect.stdout, /DIRECT_SQ_OK/);
+
+        // 5. Live Windows runChecks compact + full modes append hint on cmd.exe failure with '<' inside '...'
+        const cmdFail = "cmd /c echo 'a < b' && exit /b 1";
+        for (const outputMode of ["compact", "full"] as const) {
+          const checkRes = await runChecks({
+            cwd: tmp,
+            outputMode,
+            commands: [{ name: "sq-fail", command: cmdFail }],
+          });
+          assert.equal(checkRes.isError, false);
+          assert.match(checkRes.text, /FAIL/);
+          assert.ok(checkRes.text.includes(WINDOWS_CMD_SINGLE_QUOTE_HINT));
+        }
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves POSIX shell explicitly for non-standard Android/Termux PREFIX (#196)", async () => {
+    // 1. Windows always keeps `shell: true`
+    assert.equal(resolvePosixShellOption({ PREFIX: "/data/user/0/com.agy/files/usr" }, "win32", () => false), true);
+
+    // 2. Standard macOS/Linux keeps `shell: true` when /bin/sh exists
+    assert.equal(
+      resolvePosixShellOption({ PATH: "/usr/bin:/bin", SHELL: "/bin/zsh" }, "darwin", (p) => p === "/bin/sh"),
+      true,
+    );
+    assert.equal(
+      resolvePosixShellOption({ PATH: "/usr/bin:/bin" }, "linux", (p) => p === "/bin/sh"),
+      true,
+    );
+
+    // 3. Standard Termux prefix keeps `shell: true` when default com.termux sh exists
+    assert.equal(
+      resolvePosixShellOption(
+        { PREFIX: "/data/data/com.termux/files/usr" },
+        "android",
+        (p) => p === "/data/data/com.termux/files/usr/bin/sh",
+      ),
+      true,
+    );
+
+    // 4. Non-standard Android PREFIX (e.g. com.agy) resolves $PREFIX/bin/sh instead of hardcoded com.termux sh
+    assert.equal(
+      resolvePosixShellOption(
+        {
+          PREFIX: "/data/user/0/com.agy/files/usr/",
+          SHELL: "/data/user/0/com.agy/files/usr/bin/fish",
+          PATH: "/data/user/0/com.agy/files/usr/bin:/system/bin",
+        },
+        "android",
+        (p) => p === "/data/user/0/com.agy/files/usr/bin/sh" || p === "/system/bin/sh",
+      ),
+      "/data/user/0/com.agy/files/usr/bin/sh",
+    );
+
+    // 5. Linux-reported Termux/Android sandbox with /data/user/0/... PREFIX also resolves $PREFIX/bin/sh
+    assert.equal(
+      resolvePosixShellOption(
+        {
+          PREFIX: "/data/user/0/com.agy/files/usr",
+          PATH: "/data/user/0/com.agy/files/usr/bin",
+        },
+        "linux",
+        (p) => p === "/data/user/0/com.agy/files/usr/bin/sh",
+      ),
+      "/data/user/0/com.agy/files/usr/bin/sh",
+    );
+
+    // 6. Falls back to PATH sh -> /system/bin/sh -> POSIX $SHELL, skipping non-POSIX shells (fish) and relative paths
+    assert.equal(
+      resolvePosixShellOption(
+        { PREFIX: "relative/prefix", PATH: "./rel:/custom/bin", SHELL: "/usr/bin/fish" },
+        "android",
+        (p) => p === "./rel/sh" || p === "/custom/bin/sh" || p === "/usr/bin/fish",
+      ),
+      "/custom/bin/sh",
+    );
+    assert.equal(
+      resolvePosixShellOption(
+        { PATH: "", SHELL: "/usr/bin/fish" },
+        "android",
+        (p) => p === "/system/bin/sh" || p === "/usr/bin/fish",
+      ),
+      "/system/bin/sh",
+    );
+    assert.equal(
+      resolvePosixShellOption(
+        { PATH: "", SHELL: "/custom/bin/bash" },
+        "android",
+        (p) => p === "/custom/bin/bash",
+      ),
+      "/custom/bin/bash",
+    );
+    assert.equal(
+      resolvePosixShellOption(
+        { PATH: "", SHELL: "/custom/bin/fish" },
+        "android",
+        (p) => p === "/custom/bin/fish",
+      ),
+      true,
+    );
+
+    // 7. Live POSIX execution smoke test with custom /data/user/0-style or TERMUX_VERSION PREFIX
+    if (process.platform !== "win32") {
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-posix-sh-"));
+      try {
+        const fakePrefixBin = path.join(tmp, "bin");
+        const fakeSh = path.join(fakePrefixBin, "sh");
+        await fs.mkdir(fakePrefixBin, { recursive: true });
+        await fs.writeFile(fakeSh, "#!/bin/sh\necho CUSTOM_PREFIX_SH_ACTIVE\nexec /bin/sh \"$@\"\n", "utf8");
+        await fs.chmod(fakeSh, 0o755);
+
+        const res = await runShellCommandAsync("echo INNER_OK", {
+          cwd: tmp,
+          timeoutMs: 10_000,
+          env: {
+            ...process.env,
+            PREFIX: tmp,
+            TERMUX_VERSION: "0.118.0",
+          },
+        });
+        assert.equal(res.exitCode, 0, res.stderr);
+        assert.match(res.stdout, /CUSTOM_PREFIX_SH_ACTIVE/);
+        assert.match(res.stdout, /INNER_OK/);
+      } finally {
+        await fs.rm(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("accepts OpenAI strict-schema null optionals (#237) and rejects invalid outputMode values", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-checks-strict-"));
+    try {
+      const nodeBin = JSON.stringify(process.execPath);
+      const res = await runChecks({
+        cwd: dir,
+        commands: [
+          {
+            name: null as unknown as string,
+            command: `${nodeBin} -e "console.log('STRICT_CHECK_OK')"`,
+            cwd: null as unknown as string,
+            timeoutSec: null as unknown as number,
+          },
+        ],
+        failFast: null as unknown as boolean,
+        outputMode: null as unknown as "compact",
+        concurrency: null as unknown as number,
+        timeoutSec: null as unknown as number,
+        maxChars: null as unknown as number,
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.match(res.text, /Checks: 1\/1 passed/);
+
+      const badMode = await runChecks({
+        cwd: dir,
+        commands: [{ command: `${nodeBin} -e "console.log('x')"` }],
+        outputMode: "verbose" as unknown as "compact",
+      });
+      assert.equal(badMode.isError, true);
+      assert.match(badMode.text, /'outputMode' must be "compact" or "full"/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("collapses PASS stdout first when outputMode='full' overflows with mixed PASS+FAIL, preserving non-overflow and all-PASS full runs", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      // 1. Mixed PASS+FAIL overflow in full mode collapses verbose PASS and gives FAIL >70% of budget
+      const mixedOverflow = await runChecks({
+        outputMode: "full",
+        maxChars: 2400,
+        commands: [
+          {
+            name: "verbose-pass",
+            command: `${nodeBin} -e "for (let i = 0; i < 120; i++) console.log('PASS_NOISE_' + i + '_' + 'p'.repeat(30))"`,
+          },
+          {
+            name: "verbose-fail",
+            command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.error('FAIL_DIAG_' + i + '_' + 'f'.repeat(24)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(mixedOverflow.isError, false);
+      assert.ok(mixedOverflow.text.length <= 2400);
+      assert.match(mixedOverflow.text, /\[PASS\b[^\n]*verbose-pass[^\n]*collapsed/);
+      assert.doesNotMatch(mixedOverflow.text, /PASS_NOISE_0_/);
+      const failIdx = mixedOverflow.text.indexOf("## [FAIL");
+      assert.ok(failIdx > 0, "Expected FAIL section");
+      assert.ok(
+        mixedOverflow.text.length - failIdx >= 1650,
+        `Expected FAIL section to receive >=1650 chars after PASS collapse, got ${mixedOverflow.text.length - failIdx}`,
+      );
+      assert.match(mixedOverflow.text, /Tip: omit outputMode \(defaults to "compact"\)/);
+
+      // 2. Non-overflow mixed PASS+FAIL in full mode keeps PASS stdout intact
+      const mixedFits = await runChecks({
+        outputMode: "full",
+        maxChars: 4000,
+        commands: [
+          { name: "warn-pass", command: `${nodeBin} -e "console.log('EXIT0_WARNING_VISIBLE')"` },
+          { name: "small-fail", command: `${nodeBin} -e "console.error('SMALL_FAIL'); process.exit(1)"` },
+        ],
+      });
+      assert.match(mixedFits.text, /EXIT0_WARNING_VISIBLE/);
+      assert.match(mixedFits.text, /SMALL_FAIL/);
+
+      // 3. All-PASS overflow in full mode keeps water-filled PASS output (exit-0 warning mode)
+      const allPassOverflow = await runChecks({
+        outputMode: "full",
+        maxChars: 1400,
+        commands: [
+          { name: "p1", command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('P1_WARN_' + i)"` },
+          { name: "p2", command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('P2_WARN_' + i)"` },
+        ],
+      });
+      assert.match(allPassOverflow.text, /P1_WARN_0/);
+      assert.match(allPassOverflow.text, /P2_WARN_0/);
+
+      // 4. Collapsed PASS reports actual output bytes (not header + command echo), collapses long silent PASS,
+      //    never re-injects `$ cmd` under tight secondary truncation, and avoids char-inflating CJK collapses.
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-full-collapse-"));
+      try {
+        await fs.writeFile(path.join(dir, "cjk.mjs"), 'process.stdout.write("一二三四五六七八九十\\n");\n', "utf8");
+        await fs.writeFile(path.join(dir, "noisy.mjs"), 'console.log("P".repeat(200));\n', "utf8");
+        await fs.writeFile(path.join(dir, "fail.mjs"), 'console.error("FAIL_DIAG"); process.exit(1);\n', "utf8");
+
+        const accurateBytes = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 550,
+          commands: [
+            {
+              name: "tiny-out-long-cmd",
+              command: `${nodeBin} -e "/* ${"x".repeat(220)} */ console.log('ok')"`,
+            },
+            {
+              name: "silent-long-cmd",
+              command: `${nodeBin} -e "/* ${"y".repeat(220)} */"`,
+            },
+            {
+              name: "big-fail",
+              command: `${nodeBin} -e "console.error('E'.repeat(600)); process.exit(1)"`,
+            },
+          ],
+        });
+        assert.match(
+          accurateBytes.text,
+          /## \[PASS\] tiny-out-long-cmd \(\d+ms\): passed \(2 B output collapsed\)/,
+        );
+        assert.match(
+          accurateBytes.text,
+          /## \[PASS\] silent-long-cmd \(\d+ms\): passed \(no output\)/,
+        );
+        assert.doesNotMatch(accurateBytes.text, /yyyyyyyy/);
+
+        const tightRes = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 520,
+          commands: [
+            ...Array.from({ length: 11 }, (_, idx) => ({
+              name: `p${idx + 1}`,
+              command: "node noisy.mjs",
+            })),
+            { name: "fail", command: "node fail.mjs" },
+          ],
+        });
+        assert.ok(tightRes.text.length <= 520);
+        assert.match(tightRes.text, /FAIL_DIAG/);
+        assert.doesNotMatch(tightRes.text, /\$ node noisy\.mjs/);
+        assert.doesNotMatch(tightRes.text, /\npass/);
+
+        const multipleFailures = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 600,
+          commands: [
+            { name: "first", command: "node fail.mjs" },
+            ...Array.from({ length: 10 }, (_, idx) => ({
+              name: `pass-${idx}-${"检查".repeat(60)}`,
+              command: "node noisy.mjs",
+            })),
+            { name: "last", command: "node fail.mjs" },
+          ],
+        });
+        assert.ok(multipleFailures.text.length <= 600);
+        assert.equal(multipleFailures.text.match(/FAIL_DIAG/g)?.length, 2, multipleFailures.text);
+
+        const cjkCharOverflow = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 600,
+          commands: [
+            { name: "c", command: "node cjk.mjs" },
+            {
+              name: "f",
+              command: `${nodeBin} -e "console.error('F'.repeat(700)); process.exit(1)"`,
+            },
+          ],
+        });
+        assert.ok(cjkCharOverflow.text.length <= 600);
+        assert.match(cjkCharOverflow.text, /一二三四五六七八九十/);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
     }
   });
 });

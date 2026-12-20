@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { existsSync as fsSyncExists, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import {
+  COMPACT_RULES_MARKER,
+  renderCompactPluginRules,
+} from "../src/utils/rules-profile.js";
 import { isSpillEnabled } from "../src/utils/spill.js";
 
 const INSTALL_SCRIPT = path.resolve(process.cwd(), "scripts", "install.mjs");
@@ -1773,7 +1778,9 @@ describe("installer", () => {
         editsFormat: "array",
         toolLoading: "lazy",
         toolProfile: "full",
+        rulesProfile: "default",
         spill: true,
+        swarmRules: false,
       });
       assert.deepEqual(setJson.envOverrides, {});
       assert.match(
@@ -1831,7 +1838,9 @@ describe("installer", () => {
         editsFormat: "auto",
         toolLoading: "eager",
         toolProfile: "full",
+        rulesProfile: "default",
         spill: true,
+        swarmRules: false,
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
         lastCheckAt: "2026-06-03T10:00:00Z",
@@ -3587,6 +3596,585 @@ describe("installer", () => {
       );
     } finally {
       await fs.rm(sbHome, { recursive: true, force: true });
+    }
+  });
+
+  it("pins resolved Node path in copied mcp_config.json and hooks.json, supports --node-path & AGY_FAST_NODE_PATH, and runs under empty PATH", async () => {
+    const npHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-nodepath-inst-"));
+    try {
+      const env = makeIsolatedEnv(npHome, {
+        AGY_FAST_AUTO_UPDATE: "off",
+        AGY_FAST_CACHE_DIR: path.join(npHome, ".gemini", "cache", "agy-fast"),
+      });
+      delete env.AGY_FAST_NODE_PATH;
+
+      // 1. Default copied install pins a real absolute Node executable (never bare "node")
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const pluginDir = path.join(npHome, ".gemini", "config", "plugins", "agy-fast");
+      const mcpCfgPath = path.join(pluginDir, "mcp_config.json");
+      const hooksPath = path.join(pluginDir, "hooks.json");
+
+      const installedMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string; args: string[] } };
+      };
+      const installedHooks = JSON.parse(await fs.readFile(hooksPath, "utf8")) as {
+        "agy-fast-snapshot": { SessionStart: Array<{ command: string }> };
+      };
+
+      assert.notEqual(installedMcp.mcpServers.fast.command, "node");
+      assert.ok(path.isAbsolute(installedMcp.mcpServers.fast.command));
+      const hookCmd = installedHooks["agy-fast-snapshot"].SessionStart[0]!.command;
+      assert.notEqual(hookCmd.startsWith("node "), true);
+
+      // Verify doctor JSON and text report nodeCommand
+      const docJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      ) as { ok: boolean; nodeCommand: string };
+      assert.equal(docJson.ok, true);
+      assert.equal(docJson.nodeCommand, installedMcp.mcpServers.fast.command);
+
+      // Verify installed mcp_config.json command actually launches MCP server even with empty PATH
+      const winSystemEnv: NodeJS.ProcessEnv =
+        process.platform === "win32"
+          ? {
+              ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+              ...(process.env.ComSpec ? { ComSpec: process.env.ComSpec } : {}),
+              ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+            }
+          : {};
+      const mcpSmokeRes = spawnSync(
+        installedMcp.mcpServers.fast.command,
+        [path.join(pluginDir, "dist", "mcp-server.mjs")],
+        {
+          env: { ...winSystemEnv, HOME: npHome, USERPROFILE: npHome, PATH: "" },
+          input:
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "gui-empty-path", version: "1.0" },
+              },
+            }) +
+            "\n" +
+            JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) +
+            "\n",
+          encoding: "utf8",
+          windowsHide: true,
+        },
+      );
+      assert.equal(mcpSmokeRes.status, 0, mcpSmokeRes.stderr);
+      const listLine = mcpSmokeRes.stdout.trim().split(/\r?\n/)[1]!;
+      assert.equal(JSON.parse(listLine).result.tools.length, 5);
+
+      // Verify installed hooks.json runs cleanly under empty PATH (GUI host simulation)
+      const wsDir = path.join(npHome, "gui-ws");
+      await fs.mkdir(wsDir, { recursive: true });
+      await fs.writeFile(path.join(wsDir, "package.json"), '{"name":"gui-test-ws"}', "utf8");
+      const hookSmokeRes = spawnSync(hookCmd, {
+        cwd: pluginDir,
+        shell: true,
+        env: {
+          ...winSystemEnv,
+          HOME: npHome,
+          USERPROFILE: npHome,
+          PATH: "",
+          PLUGIN_ROOT: pluginDir,
+          AGY_FAST_AUTO_UPDATE: "off",
+        },
+        input: JSON.stringify({ cwd: wsDir, workspacePaths: [wsDir] }),
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      assert.equal(hookSmokeRes.status, 0, hookSmokeRes.stderr);
+      assert.match(hookSmokeRes.stdout, /gui-test-ws/);
+
+      // 2. config --node-path node persists bare "node" and reverts mcp_config.json + hooks.json,
+      //    and doctor surfaces an actionable GUI hint without failing
+      const bareOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", "--node-path", "node"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(bareOut, /nodePath\s+: node/);
+      assert.match(bareOut, /Applied nodePath='node'/);
+
+      const bareMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string } };
+      };
+      const bareHooks = JSON.parse(await fs.readFile(hooksPath, "utf8")) as {
+        "agy-fast-snapshot": { SessionStart: Array<{ command: string }> };
+      };
+      assert.equal(bareMcp.mcpServers.fast.command, "node");
+      assert.match(bareHooks["agy-fast-snapshot"].SessionStart[0]!.command, /^node -e /);
+
+      const bareDocOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(bareDocOut, /MCP command\s+: bare "node"/);
+
+      // 3. config --reset clears nodePath back to auto and re-pins absolute Node path
+      const resetJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "config", "--no-acp", "--reset", "--json"],
+          { env, encoding: "utf8" },
+        ),
+      ) as { saved: Record<string, unknown>; effective: Record<string, unknown> };
+      assert.equal("nodePath" in resetJson.saved, false);
+      assert.equal("nodePath" in resetJson.effective, false);
+
+      const repinnedMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string } };
+      };
+      assert.notEqual(repinnedMcp.mcpServers.fast.command, "node");
+      assert.ok(path.isAbsolute(repinnedMcp.mcpServers.fast.command));
+
+      // 4. Explicit --node-path <execPath> & AGY_FAST_NODE_PATH env override
+      const explicitOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", `--node-path=${process.execPath}`, "--json"],
+        { env, encoding: "utf8" },
+      );
+      const explicitJson = JSON.parse(explicitOut) as {
+        saved: { nodePath?: string };
+        effective: { nodePath?: string };
+      };
+      assert.equal(explicitJson.saved.nodePath, path.normalize(process.execPath));
+      assert.equal(explicitJson.effective.nodePath, path.normalize(process.execPath));
+
+      const envOverrideJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: { ...env, AGY_FAST_NODE_PATH: "node" },
+          encoding: "utf8",
+        }),
+      ) as { effective: { nodePath?: string }; envOverrides: Record<string, string> };
+      assert.equal(envOverrideJson.effective.nodePath, "node");
+      assert.equal(envOverrideJson.envOverrides.nodePath, "AGY_FAST_NODE_PATH");
+
+      // 5. mcp-config supports --node-path auto while keeping default bare "node"
+      const mcpCfgAuto = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--node-path", "auto"],
+          { env, encoding: "utf8" },
+        ),
+      ) as { mcpServers: { "agy-fast": { command: string } } };
+      assert.notEqual(mcpCfgAuto.mcpServers["agy-fast"].command, "node");
+      assert.ok(path.isAbsolute(mcpCfgAuto.mcpServers["agy-fast"].command));
+
+      // 6. doctor fails clearly when mcp_config.json points to a missing Node executable
+      const brokenMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string } };
+      };
+      brokenMcp.mcpServers.fast.command = path.join(npHome, "missing-node-bin");
+      await fs.writeFile(mcpCfgPath, `${JSON.stringify(brokenMcp, null, 2)}\n`, "utf8");
+      const brokenRes = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(brokenRes.status, 0);
+      const brokenJson = JSON.parse(brokenRes.stdout) as { ok: boolean; mcpError: string };
+      assert.equal(brokenJson.ok, false);
+      assert.match(brokenJson.mcpError, /Configured MCP Node\.js executable not found/);
+
+      // 7. Reject invalid --node-path values and unsupported command combinations
+      for (const [badArgs, pattern] of [
+        [["config", "--node-path="], /Missing value after --node-path/],
+        [["config", "--node-path", path.join(npHome, "no-such-node")], /Invalid value after --node-path/],
+        [["doctor", "--node-path", "auto"], /--node-path is only supported/],
+        [["config", "--reset", "--node-path", "node"], /--reset cannot be combined/],
+      ] as Array<[string[], RegExp]>) {
+        const res = spawnSync(process.execPath, [INSTALL_SCRIPT, ...badArgs], {
+          env,
+          encoding: "utf8",
+        });
+        assert.notEqual(res.status, 0);
+        assert.match(res.stderr, pattern);
+      }
+    } finally {
+      await fs.rm(npHome, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor surfaces Antigravity ACP 1.5.25+ eager warning, captures agyCliVersion, and notes LS version drift (#185)", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-acp-warn-"));
+    try {
+      const home = path.join(tmp, "home");
+      const binDir = path.join(tmp, "bin");
+      await fs.mkdir(home, { recursive: true });
+      await fs.mkdir(binDir, { recursive: true });
+
+      const t3Root = path.join(home, ".t3", "userdata", "providers", "antigravity", "abc12345");
+      await fs.mkdir(path.join(t3Root, "config"), { recursive: true });
+      await fs.mkdir(path.join(t3Root, "antigravity-acp"), { recursive: true });
+
+      if (process.platform === "win32") {
+        await fs.writeFile(
+          path.join(binDir, "agy.cmd"),
+          '@echo off\r\nif "%~1"=="--version" (\r\n  echo agy 1.5.26\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n',
+          "utf8",
+        );
+      } else {
+        const agySh = path.join(binDir, "agy");
+        await fs.writeFile(
+          agySh,
+          '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then\n  echo "agy 1.5.26"\n  exit 0\nfi\nexit 0\n',
+          "utf8",
+        );
+        await fs.chmod(agySh, 0o755);
+      }
+
+      const buildEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => {
+        const e = makeIsolatedEnv(home, extra);
+        let origPath = "";
+        for (const k of Object.keys(e)) {
+          if (k.toLowerCase() === "path") {
+            origPath = origPath || e[k] || "";
+            delete e[k];
+          }
+        }
+        const nodeDir = path.dirname(process.execPath);
+        const filteredOrig = origPath
+          .split(path.delimiter)
+          .filter(Boolean)
+          .filter((dir) => {
+            try {
+              const names = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
+              return !names.some((n) => fsSyncExists(path.join(dir, n)));
+            } catch {
+              return true;
+            }
+          });
+        e.PATH = [binDir, nodeDir, ...filteredOrig].join(path.delimiter);
+        return e;
+      };
+
+      const baseEnv = buildEnv();
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+
+      // 1. ACP surface + eager + cli-1.5.25 (while agy --version reports 1.5.26): non-fatal ok=true, warns clearly
+      const lsEnv = buildEnv({ ANTIGRAVITY_LS_VERSION: "cli-1.5.25" });
+      const json1525 = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(json1525.ok, true);
+      assert.equal(json1525.agyCliVersion, "1.5.26");
+      assert.equal(json1525.toolLoading.acpEagerRisk, true);
+
+      const text1525 = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+        env: lsEnv,
+        encoding: "utf8",
+      });
+      assert.match(text1525, /Warning: Antigravity ACP \(1\.5\.25\+\) may fail to load eager MCP tools/);
+      assert.match(text1525, /config --tool-loading lazy/);
+      assert.match(text1525, /Host compat : editsFormat=.*host=cli-1\.5\.25\)/);
+      assert.match(text1525, /Note: host=cli-1\.5\.25 comes from ANTIGRAVITY_LS_VERSION, while 'agy --version' reports v1\.5\.26\./);
+
+      // 2. Switching to lazy clears acpEagerRisk and removes the warning
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--tool-loading", "lazy", "--quiet"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      const jsonLazy = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(jsonLazy.ok, true);
+      assert.equal(jsonLazy.toolLoading.acpEagerRisk, false);
+
+      // 3. Switch back to eager: pre-1.5.25 CLI and non-ACP surfaces do not report acpEagerRisk
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--tool-loading", "eager", "--quiet"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      const json1524 = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: buildEnv({ ANTIGRAVITY_LS_VERSION: "cli-1.5.24" }),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(json1524.toolLoading.acpEagerRisk, false);
+
+      const jsonNonAcp = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(jsonNonAcp.toolLoading.acpEagerRisk, false);
+
+      // 4. Symlink install on ACP omits 'config --tool-loading' command suggestion
+      const symTarget = path.join(tmp, "sym-plugin");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--link", "--target", symTarget, "--no-enable", "--no-acp"],
+        { env: baseEnv, encoding: "utf8" },
+      );
+      const symText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", symTarget],
+        {
+          env: buildEnv({ ANTIGRAVITY_LS_VERSION: "antigravity-acp-1.5.26" }),
+          encoding: "utf8",
+        },
+      );
+      assert.match(symText, /Warning: Antigravity ACP \(1\.5\.25\+\) may fail to load eager MCP tools/);
+      assert.match(symText, /manually/);
+      assert.doesNotMatch(symText, /config --tool-loading/);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps compact rules and their backup when isolated installs fall back to copying", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rules-fallback-"));
+    try {
+      const isolated = path.join(tmp, "isolated");
+      await fs.mkdir(path.join(isolated, "config"), { recursive: true });
+      const env = makeIsolatedEnv(tmp, { GEMINI_HOME: isolated });
+      const noLinks = path.join(tmp, "no-links.mjs");
+      await fs.writeFile(noLinks, `
+        import { promises as fs } from "node:fs";
+        fs.symlink = async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); };
+      `);
+      execFileSync(process.execPath, [
+        "--import", pathToFileURL(noLinks).href, INSTALL_SCRIPT,
+        "install", "--no-enable", "--rules-profile", "compact", "--quiet",
+      ], { env });
+      const copy = path.join(isolated, "config", "plugins", "agy-fast");
+      assert.ok((await fs.lstat(copy)).isDirectory());
+      const rules = path.join(copy, "rules", "AGENTS.md");
+      const source = await fs.readFile(path.resolve("rules", "AGENTS.md"), "utf8");
+      assert.equal(await fs.readFile(rules, "utf8"), renderCompactPluginRules());
+      assert.equal(await fs.readFile(path.join(copy, "scripts", ".rules-default.md"), "utf8"), source);
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--quiet"], { env });
+      assert.equal(await fs.readFile(rules, "utf8"), source);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves unrelated targets and linked rules directories untouched on config changes", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-unmanaged-"));
+    try {
+      const env = makeIsolatedEnv(tmp, { AGY_FAST_CACHE_DIR: path.join(tmp, "cache") });
+      const target = path.join(tmp, "other");
+      const config = (...flags: string[]) => JSON.parse(execFileSync(
+        process.execPath, [INSTALL_SCRIPT, "config", "--target", target, "--json", ...flags],
+        { env, encoding: "utf8" },
+      ));
+      const rules = path.join(target, "rules", "AGENTS.md");
+      const backup = path.join(target, "scripts", ".rules-default.md");
+      const mcp = path.join(target, "mcp_config.json");
+      const originalMcp = JSON.stringify({ mcpServers: { fast: { command: "custom" } } });
+      await fs.mkdir(path.dirname(rules), { recursive: true });
+      await fs.mkdir(path.dirname(backup), { recursive: true });
+      await fs.writeFile(rules, "my rules");
+      await fs.writeFile(backup, "my backup");
+      await fs.writeFile(mcp, originalMcp);
+      await fs.writeFile(path.join(target, "package.json"), '{"name":"agy-fast"}');
+      for (const manifest of [null, '{"name":"different"}', "{bad json"]) {
+        if (manifest) await fs.writeFile(path.join(target, "plugin.json"), manifest);
+        for (const flags of [["--reset"], ["--rules-profile", "compact"]]) {
+          const result = config(...flags);
+          assert.equal(await fs.readFile(rules, "utf8"), "my rules");
+          assert.equal(await fs.readFile(backup, "utf8"), "my backup");
+          assert.equal(await fs.readFile(mcp, "utf8"), originalMcp);
+          assert.match(result.appliedRulesProfileNote, /skipped rewriting/);
+        }
+      }
+      await fs.writeFile(path.join(target, "plugin.json"), '{"name":"agy-fast"}');
+      const outside = path.join(tmp, "outside");
+      await fs.rename(path.dirname(rules), outside);
+      await fs.symlink(outside, path.dirname(rules), process.platform === "win32" ? "junction" : "dir");
+      assert.match(config("--rules-profile", "compact").appliedRulesProfileNote, /skipped rewriting/);
+      assert.equal(await fs.readFile(rules, "utf8"), "my rules");
+      assert.equal(await fs.readFile(backup, "utf8"), "my backup");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --rules-profile default|compact across install, config, reset, doctor, env overrides, and mcp-config --rules (#194)", async () => {
+    const installerMod = (await import(pathToFileURL(INSTALL_SCRIPT).href)) as {
+      applyRulesProfileToCopiedPluginDir: (
+        pluginDir: string,
+        rulesProfile?: string,
+        opts?: { defaultSourcePath?: string | null },
+      ) => Promise<{ applied: boolean; reason: string | null; profile?: string }>;
+      renderCompactPluginRules: () => string;
+    };
+    const compactText = installerMod.renderCompactPluginRules();
+    assert.equal(
+      compactText,
+      renderCompactPluginRules(),
+      "scripts/install.mjs and src/utils/rules-profile.ts compact templates must stay byte-identical",
+    );
+    const compactBytes = Buffer.byteLength(compactText, "utf8");
+    const defaultSource = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
+    const defaultSourceBytes = Buffer.byteLength(defaultSource, "utf8");
+    assert.ok(compactBytes <= 2_600, `Expected compact rules <= 2600 bytes, got ${compactBytes}`);
+    assert.ok(
+      defaultSourceBytes <= 2_600 || compactBytes < defaultSourceBytes * 0.4,
+      "Compact rules must cut bulky default rules footprint by >60%",
+    );
+    assert.ok(compactText.includes(COMPACT_RULES_MARKER));
+    assert.match(compactText, /quick_outline\(mode: "skeleton"\)/);
+    assert.match(compactText, /Omit `startLine`\/`endLine` on unique targets/);
+    assert.match(compactText, />150k/);
+    assert.match(compactText, /agy-fast-mcp --cli/);
+    assert.match(compactText, /no MCP\/rules/);
+    assert.match(compactText, /never MCP names alone/);
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rules-profile-"));
+    try {
+      const cacheDir = path.join(tmp, "cache");
+      const targetDir = path.join(tmp, "plugin");
+      const env = makeIsolatedEnv(tmp, {
+        AGY_FAST_CACHE_DIR: cacheDir,
+        AGY_FAST_RULES_PROFILE: undefined,
+      });
+
+      // 1. Install with --rules-profile compact writes compact AGENTS.md + default backup and passes doctor
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", targetDir, "--rules-profile", "compact", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const installedCompact = await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8");
+      assert.equal(installedCompact, compactText);
+      const backupText = await fs.readFile(path.join(targetDir, "scripts", ".rules-default.md"), "utf8");
+      assert.equal(backupText, defaultSource);
+
+      const docCompact = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--target", targetDir, "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(docCompact.ok, true);
+      assert.equal(docCompact.rulesProfile.installed, "compact");
+      assert.equal(docCompact.rulesProfile.effective, "compact");
+      assert.equal(docCompact.rulesProfile.mismatch, false);
+
+      // 2. config --rules-profile default restores full default rules in-place and cleans backup
+      const cfgDefaultOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--rules-profile", "default", "--no-acp", "--json"],
+        { env, encoding: "utf8" },
+      );
+      const cfgDefault = JSON.parse(cfgDefaultOut);
+      assert.equal(cfgDefault.effective.rulesProfile, "default");
+      assert.equal(await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8"), defaultSource);
+      assert.equal(fsSyncExists(path.join(targetDir, "scripts", ".rules-default.md")), false);
+
+      // 3. config --rules-profile compact switches back, then config --reset restores default
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--rules-profile=compact", "--no-acp", "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8"), compactText);
+
+      // Env override mismatch shows cleanly in doctor
+      const docEnvMismatch = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--target", targetDir, "--json"], {
+          env: { ...env, AGY_FAST_RULES_PROFILE: "default" },
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(docEnvMismatch.rulesProfile.installed, "compact");
+      assert.equal(docEnvMismatch.rulesProfile.effective, "default");
+      assert.equal(docEnvMismatch.rulesProfile.mismatch, true);
+      assert.equal(docEnvMismatch.rulesProfile.envOverride, "AGY_FAST_RULES_PROFILE");
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--reset", "--no-acp", "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8"), defaultSource);
+
+      // 4. mcp-config --rules --rules-profile compact emits tailored compact generic rules
+      const genericCompact = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--rules", "--rules-profile", "compact", "--profile", "readonly", "--target", targetDir, "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      assert.ok(genericCompact.includes(COMPACT_RULES_MARKER));
+      assert.match(genericCompact, /batch_search/);
+      assert.match(genericCompact, /quick_outline/);
+      assert.doesNotMatch(genericCompact, /apply_edits/);
+      assert.doesNotMatch(genericCompact, /run_checks/);
+
+      // 5. Reject --rules-profile with mcp-config when --rules is omitted, and reject invalid values
+      const missingRulesFlag = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--rules-profile", "compact"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(missingRulesFlag.status, 0);
+      assert.match(missingRulesFlag.stderr, /requires --rules/);
+
+      const invalidProfile = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--rules-profile", "turbo"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(invalidProfile.status, 0);
+      assert.match(invalidProfile.stderr, /expected: default \| compact/);
+
+      // 6. Syncing compact rules from a compact primary propagates its sibling .rules-default.md backup to isolated copies
+      const compactPrimary = path.join(tmp, "compact-primary");
+      const isolatedCopy = path.join(tmp, "isolated-copy");
+      await fs.mkdir(path.join(compactPrimary, "rules"), { recursive: true });
+      await fs.mkdir(path.join(compactPrimary, "scripts"), { recursive: true });
+      await fs.mkdir(path.join(isolatedCopy, "rules"), { recursive: true });
+      await fs.writeFile(path.join(isolatedCopy, "plugin.json"), '{"name":"agy-fast"}', "utf8");
+      await fs.writeFile(path.join(compactPrimary, "rules", "AGENTS.md"), compactText, "utf8");
+      await fs.writeFile(path.join(compactPrimary, "scripts", ".rules-default.md"), defaultSource, "utf8");
+      await fs.writeFile(path.join(isolatedCopy, "rules", "AGENTS.md"), compactText, "utf8");
+
+      const isoCompactRes = await installerMod.applyRulesProfileToCopiedPluginDir(
+        isolatedCopy,
+        "compact",
+        { defaultSourcePath: path.join(compactPrimary, "rules", "AGENTS.md") },
+      );
+      assert.equal(isoCompactRes.applied, true);
+      assert.equal(
+        await fs.readFile(path.join(isolatedCopy, "scripts", ".rules-default.md"), "utf8"),
+        defaultSource,
+      );
+      const isoRestoreRes = await installerMod.applyRulesProfileToCopiedPluginDir(
+        isolatedCopy,
+        "default",
+        { defaultSourcePath: path.join(compactPrimary, "rules", "AGENTS.md") },
+      );
+      assert.equal(isoRestoreRes.applied, true);
+      assert.equal(await fs.readFile(path.join(isolatedCopy, "rules", "AGENTS.md"), "utf8"), defaultSource);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 });

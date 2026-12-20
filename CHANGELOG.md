@@ -5,6 +5,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- **Automatic workspace `GEMINI.md` Swarm Worker CLI injection (`--swarm-rules on|off`, `AGY_FAST_SWARM_RULES`) (`src/utils/swarm-rules.ts`, `src/session-start.ts`, `scripts/install.mjs`, `install.sh`, `install.ps1`)**
+  - Added opt-in `SessionStart` injection (`--swarm-rules on`, default `off`) that writes a compact marker-fenced `<!-- agy-fast:swarm-cli:start -->` block into `<workspace>/GEMINI.md` so Antigravity Swarm workers automatically receive `agy-fast-mcp --cli` (or fallback `node "<plugin>/dist/mcp-server.mjs" --cli`) instructions even though plugins are stripped from worker sessions.
+  - Git-safe by design: adds `/GEMINI.md` inside a managed block in `<gitCommonDir>/info/exclude` before creating a new `GEMINI.md` in git repositories (keeping `git status` clean and preventing accidental commits), skips git-tracked `GEMINI.md`, refuses unsafe paths (`$HOME`, filesystem root, bare temp dir, plugin dir, `~/.gemini`), symlinks, binary/UTF-16 files, and files that would exceed Antigravity's 24,000 B rule cap, surfaces tracked workspace count in `doctor`, and cleanly strips/deletes managed blocks and exclude entries on `--swarm-rules off`, `config --reset`, or `uninstall`.
+- **Compact rules preset (`--rules-profile default|compact`, `AGY_FAST_RULES_PROFILE`) (`src/utils/rules-profile.ts`, `scripts/install.mjs`, `src/utils/updater-core.ts`, #194)**
+  - Added a ~2.5 KB compact always-on rules preset (cutting baseline rule footprint by ~68% vs. the ~8.1 KB default) with explicit Swarm/subagent CLI brief guardrails, backed up in `scripts/.rules-default.md` and preserved across upgrades and isolated copies.
+- **Claude Code upfront tool loading (`AGY_FAST_ALWAYS_LOAD`) (`src/protocol/mcp.ts`, `src/mcp-server-core.ts`, `src/utils/host-compat.ts`, #209, thanks `@Futuri-Risk`)**
+  - `tools/list` sets `_meta["anthropic/alwaysLoad"] = true` on every tool when `clientInfo.name === "claude-code"` so Claude Code loads tools immediately instead of behind tool search (staying within 1,280 bytes per definition; set `AGY_FAST_ALWAYS_LOAD=0` to opt out or `1` to force).
+- **Workspace outline cache, ENOENT path suggestions, nested rules index & `.gitignore`-aware scanning (`src/utils/workspace-cache.ts`, `src/utils/snapshot.ts`, `src/tools/batch-search.ts`, #198 thanks `@feriaref`; #200, #203 thanks `@AlexZander85`)**
+  - Added outline caching reused across `quick_outline`, `read_slices`, and `batch_search(enclosing: true)`, ENOENT nearby-path suggestions, nested workspace rule indexing, and a shared linear wildmatch `.gitignore`/`.ignore`/`.rgignore` engine across `walkFiles`, `glob`, `fuzzy`, Node fallback, and `SessionStart` `Layout`/`Workspaces` anchors.
+- **GUI Node path pinning & Windows PowerShell `.ps1` companion bin shims (`scripts/install.mjs`, `src/utils/node-path.ts`, #193 thanks `@gwx90`; #239 thanks `@elpsykongloo`)**
+  - Added `--node-path auto|node|<path>` resolution and pinning across copied `mcp_config.json`, `hooks.json`, and Windows `.ps1` shims so GUI hosts with minimal `$PATH` launch reliably and PowerShell regex arguments (`|`/`&`) stay intact.
+- **Failure-first `run_checks` overflow & Antigravity ACP diagnostics (`src/tools/run-checks.ts`, `scripts/install.mjs`, #189 thanks `@UnnamedPeople-Chin`; #199 thanks `@feriaref`)**
+  - Collapsed verbose passing entries first on mixed PASS+FAIL overflow (including empty-output echoes) so failure diagnostics never get starved, and added Antigravity ACP 1.5.25+ eager-mode warnings and `agy` CLI version reporting in `doctor`.
+
+### Fixed
+
+- **Strict-schema compatibility, partial-edit summaries & `batch_search`/`run_checks` ergonomics (#184, #187 thanks `@UnnamedPeople-Chin`; #206, #236, #237)**
+  - Fixed Sealmark schema validation issues, accepted explicit `null` optional fields from strict-schema hosts, refined `batch_search` schema ergonomics and `run_checks` routing scope, and improved partial-edit summaries.
+- **Subagent `SessionStart` isolation, manifest guards & snapshot safety (`src/session-start.ts`, `src/utils/snapshot.ts`, `scripts/install.mjs`, #241 thanks `@elpsykongloo`)**
+  - Skipped background updater checks and preserved one-shot notices for delegated subagents; checked copied plugin manifests before mutating configs; propagated `.rules-default.md` backups to isolated copies; realpathed `package.json` against symlinks; and excluded negative workspace globs from snapshot counts.
+- **CLI symbol exit codes, C preprocessor bucketing, Windows quoting, installer parity & updater hardening (#183, #188, #190, #191, #192 thanks `@UnnamedPeople-Chin`; #186 thanks `@CJstate`; #194, #196; #197 thanks `@feriaref`)**
+  - Determined CLI `slice --symbol` success before output truncation and handled apostrophes in missing symbol names; direct-executed single-quoted inline scripts on Windows with `cmd.exe` hints; kept `install.ps1` value-flag parity with `install.sh` (including `--swarm-rules`) and subcommand detection after leading flags; synced `benchmark` CLI flag parsing and fd redirections; scoped C preprocessor comment exemptions to C/C++ extensions; enforced fail-closed updater checksum checks and strict config type guards; and resolved custom Android/Termux `PREFIX` shells.
+
+### 简体中文摘要（v0.4.0）
+
+- **新增工作区 `GEMINI.md` Swarm Worker CLI 自动注入（`--swarm-rules on|off`、`AGY_FAST_SWARM_RULES`）**：开启后主会话 `SessionStart` 自动向工作区根目录写入带标记块的紧凑 `agy-fast-mcp --cli` 规则（无 shim 时自动回退插件绝对路径），让不挂载插件的 Swarm Worker 开箱自动继承 CLI 路由；Git 仓库自动通过 `.git/info/exclude` 隐藏新建文件保持 `git status` 干净、跳过已跟踪的 `GEMINI.md`，具备软链/二进制/24 KB 上限/敏感目录防护，并在 `--swarm-rules off`、`config --reset` 或 `uninstall` 时自动清理受管块与 exclude 条目。
+- **新增精简规则预设 `--rules-profile compact`（#194）**：常驻规则体积从 ~8.1 KB 缩减至 ~2.5 KB（降幅 ~68%），同时收紧 Swarm/Subagent `--cli` 简报引导，升级与隔离副本均完整保留默认备份。
+- **原生支持 Claude Code `alwaysLoad`（#209，感谢 `@Futuri-Risk`）**：面向 `claude-code` 客户端在 `tools/list` 自动注入 `_meta["anthropic/alwaysLoad"] = true`（支持 `AGY_FAST_ALWAYS_LOAD=0|1`），免去延迟检索工具的额外轮次。
+- **新增 Outline 缓存、ENOENT 路径纠错、嵌套规则索引与 `.gitignore` 全链路对齐（#198 感谢 `@feriaref`；#200/#203 感谢 `@AlexZander85`）**：`quick_outline` / `read_slices` / `enclosing` 共享大纲缓存，`walkFiles`/`glob`/`fuzzy`/Node 回退与 `SessionStart` 目录树统一使用线性 wildmatch 规则。
+- **GUI Node 路径固化与 Windows `.ps1` shim（#193 感谢 `@gwx90`；#239 感谢 `@elpsykongloo`）**：自动探测并固化 Node 可执行路径（`--node-path`），并在 Windows 策略允许时生成伴生 `.ps1` shim 避免 PowerShell 管道/正则转义问题。
+- **稳定性与多端体验修复**：`run_checks` 混排溢出优先折叠通过项保真报错（#199）；`doctor` 增加 ACP 1.5.25+ eager 警告与 CLI 版本探测（#189）；子代理 `SessionStart` 跳过更新检查（#241）；修复 Sealmark 与严格 schema `null` 兼容（#206/#237）、CLI 符号退出码（#197）、Windows 单引号脚本直跑（#183/#188）、`install.ps1`/`install.sh` 参数对齐（#190）、`benchmark` CLI 统计对齐（#191）与 C 预处理器归类（#186）。
+
+---
+
 ## [0.3.5] - 2026-12-08
 
 ### Added

@@ -183,7 +183,7 @@ Empirical analysis of **55 real Antigravity sessions** (**8,446 LLM turns**, **1
 | :--- | :--- | :--- |
 | **Plugin Manifest** | [`plugin.json`](plugin.json) | Standard Antigravity manifest; passes `agy plugin validate --strict` |
 | **Local Stdio MCP Server** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | Persistent local process exposing 5 eagerly loaded composite tools (`"eager": true`) under `agy-fast_fast` |
-| **Startup Snapshot Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`~35–50 ms`, `250 ms` scan circuit-breaker + OS/home-dir skip list), emitting a `≤1.5 KB` workspace snapshot |
+| **Startup Snapshot & Swarm Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`~35–50 ms`, `250 ms` scan circuit-breaker + OS/home-dir skip list), emitting a `≤1.5 KB` workspace snapshot and optional **Beta** Swarm Worker CLI injection into `<workspace>/GEMINI.md` (`--swarm-rules on`) |
 | **Routing & Hygiene Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Compact (`~6.3 KB`) routing guide with inlined schemas (supports user-owned `rules/AGENTS.local.md` with `trigger: always_on` frontmatter, preserved across updates) |
 | **Background Update Checker** | [`dist/updater.mjs`](dist/updater.mjs) | Detached 4 h release checker (**`notify`-only by default**; optional opt-in `auto` with staged MCP smoke verification) |
 | **Offline Benchmark CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | Local `transcript.jsonl` analyzer and before/after A/B comparator |
@@ -267,9 +267,11 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | Run ≥2 independent build, lint, test, or diagnostic commands | **`run_checks`** | Concurrent execution with head-tail folded error-focused output |
 
 > [!NOTE]
-> **Antigravity eager loading:** Antigravity is the first-class plugin target — `agy-fast` ships its `hooks.json` hooks, `rules/AGENTS.md` rules, installer, and zero-latency auto-updater for it. Under eager loading, the host injects a required `toolSummary` argument into every `mcp_agy-fast_fast_*` call (see [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)); this injection is an Antigravity eager-loading behavior — it does not apply to lazy `call_mcp_tool` calls or standalone MCP hosts. Include it (a short summary of what the call does) or the first call fails with `missing property 'toolSummary'`.
+> **Antigravity eager loading:** Antigravity is the first-class plugin target — `agy-fast` ships its `hooks.json` hooks, `rules/AGENTS.md` rules, installer, and zero-latency auto-updater for it. Under eager loading, the host injects a required `toolSummary` argument into every `mcp_agy-fast_fast_*` call (see [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)); this injection is an Antigravity eager-loading behavior — it does not apply to lazy `call_mcp_tool` calls or standalone MCP hosts. Include it (a short summary of what the call does) or the first call fails with `missing property 'toolSummary'`. *(On Antigravity ACP / T3 Code `1.5.25+`, eager declarations in `mcp_config.json` can cause `"tool ... is not enabled for server agy-fast_fast"`; switch to `lazy` with `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` while Desktop 2.0 / IDE continue using `eager`.)*
 >
 > **Standard MCP hosts (Codex, Claude Code, etc.):** mount the same server via `npx -y agy-fast mcp` (or `node <plugin-dir>/scripts/install.mjs mcp`) and print host-agnostic routing rules with `npx -y agy-fast mcp-config --rules` (or see the standalone MCP section of Quick Start) — no manual wiring of `dist/mcp-server.mjs` — optionally passing `--tools` (tool subset) and/or `--schema-compat=minimal` (strict JSON Schema subset hosts; runtime validation stays unchanged).
+>
+> **Claude Code:** register the server with `claude mcp add agy-fast -- npx -y agy-fast mcp`. Claude Code defers MCP tools behind tool search, so models rarely reach for deferred tools; `agy-fast` therefore marks its tools `_meta["anthropic/alwaysLoad"]` when the client reports `clientInfo.name = "claude-code"`, so they are listed up front (Claude Code then waits up to 5 s for the server to connect at startup). Set `AGY_FAST_ALWAYS_LOAD=0` to opt out (`1` forces it for any client). On older Claude Code versions that ignore the `_meta` flag, add `"alwaysLoad": true` to the `agy-fast` entry under `mcpServers` in `.mcp.json` (or `~/.claude.json`); a user-config `alwaysLoad` overrides the server-side flag.
 
 ### 1. `batch_search` — Concurrent Code, Path & Read-Only Git Search
 - **Up to 20 mixed queries per call:** `text`, `regex`, `glob`, `fuzzy`, and read-only `git` (`status`, `diff`, `log`, `show`, `branch`, `rev-parse`, `ls-files`, `ls-tree`, `blame`, `shortlog`, `describe`, `tag --list`, `remote -v`, `grep`, `rev-list`, `cat-file`), including cross-repo lookups via per-query `path`.
@@ -320,6 +322,31 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 </details>
 
+## Swarm Worker CLI Acceleration (Beta)
+
+> **Beta feature (`v0.4.0+`):** Currently opt-in via `--swarm-rules on` while we gather cross-repo feedback (planned to graduate to enabled-by-default in an upcoming release). Feedback and edge-case reports are welcome in Issues.
+
+Antigravity strips **plugin** components (`plugins/*/rules/`, MCP servers, hooks, and skills) when spawning `/swarm` workers, while still loading **workspace `GEMINI.md`** into every worker's `<user_rules>`. Without workspace CLI guidance, Swarm workers fall back to serial `rg`/`grep`/`edit_file` loops even when the coordinator has `agy-fast` installed.
+
+`agy-fast` bridges this with **direct `--cli` mode** + **automatic `SessionStart` injection into `<workspace>/GEMINI.md`**:
+
+- **Automatic `SessionStart` injection:** Once enabled (`config --swarm-rules on`), starting a new main session writes a compact (~926 B) marker-fenced `<!-- agy-fast:swarm-cli:start -->` block into `<workspace>/GEMINI.md`. Every Swarm worker spawned in that workspace automatically inherits `agy-fast-mcp --cli` (when installed with `--bin-shim`) or falls back to `node "<plugin>/dist/mcp-server.mjs" --cli`.
+- **Git-safe by design:**
+  - In Git repositories without a `GEMINI.md`, `agy-fast` writes `/GEMINI.md` into a managed block in `<gitCommonDir>/info/exclude` *before* creating `GEMINI.md` — keeping `git status` clean and preventing accidental `git add -A` commits.
+  - If `<workspace>/GEMINI.md` is **already tracked by Git**, injection is skipped automatically so your working tree is never dirtied.
+  - Refuses `$HOME`, filesystem root, plugin directories, `~/.gemini`, symlinks, binary/UTF-16 files, and files that would exceed Antigravity's 24,000 B rule cap.
+- **Clean removal:** Running `config --swarm-rules off`, `config --reset`, or `uninstall` strips the managed block from all tracked workspaces (deleting `GEMINI.md` only if `agy-fast` created it and no user content was added) and removes the managed `.git/info/exclude` entry.
+
+```bash
+# Enable Swarm Worker CLI auto-injection (Beta) and expose `agy-fast-mcp` on PATH
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim --swarm-rules on
+
+# Disable & cleanly remove managed workspace GEMINI.md blocks anytime
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off
+```
+
+> **Note:** Workers spawned with `workspace: "branch"` (fresh `git clone`) do not copy untracked `.git/info/exclude` files; those workers are still covered by coordinator briefs (`rules/AGENTS.md` Rule 6 / `agy-fast swarm-brief`).
+
 ## Updates, Diagnostics, and Uninstall
 
 ### Day-to-Day CLI Reference
@@ -331,7 +358,8 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **Update now** *(stages & runs MCP smoke test before swapping)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
 | **Interactive update / skip a version** *(`[y]es/[n]o/[s]kip`, or `none` to clear)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *(or `update --skip-version <ver\|none>`)* |
 | **Enable / configure auto-update** *(`auto` \| `notify` [default] \| `off`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *(or `--auto-update notify --interval 24`)* |
-| **Switch MCP tool loading / edits format** *(`--tool-loading eager\|lazy`, `--edits-format auto\|array\|string`; preserved across updates)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` *(or `config --edits-format array`)* |
+| **Switch MCP tool loading / edits format / rules profile** *(`--tool-loading eager\|lazy`, `--edits-format auto\|array\|string`, `--rules-profile default\|compact`; preserved across updates)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *(or `--tool-loading lazy` / `--edits-format array`)* |
+| **Auto-inject Swarm Worker CLI rules (`GEMINI.md`, Beta)** *(opt-in via `SessionStart`; git-safe via `.git/info/exclude`, skips tracked `GEMINI.md`, auto-cleaned on `off`/`uninstall`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *(pair with `install --bin-shim` for `agy-fast-mcp` on `PATH`)* |
 | **Direct CLI mode** *(for Swarm workers & non-MCP scripts)* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **Standalone MCP stdio server** *(standard MCP hosts; forwards `--tools`, `--schema-compat=minimal`, `--cli`)* | `npx -y agy-fast mcp` *(or `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`)* |
 | **Generate MCP config / generic rules** *(`--host mcp-only\|json\|generic\|antigravity`, `--tools`, `--rules`)* | `npx -y agy-fast mcp-config --rules` *(or `node .../scripts/install.mjs mcp-config`)* |
@@ -359,6 +387,9 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_TOOL_LOADING` | `eager` *(default)* \| `lazy` | Overrides the MCP tool loading mode written to `mcp_config.json` during install/update (also `config --tool-loading`) |
 | `AGY_FAST_CACHE_DIR` | Directory path *(default: `~/.gemini/cache/agy-fast`)* | Overrides the local cache directory for `config.json`, update state, lock files, and overflow `spills/` |
 | `AGY_FAST_SPILL` | `1` *(default)* \| `0` \| `off` | Enables/disables zero-dep spill-on-overflow saving full output of truncated `run_checks` / `apply_edits(verify)` / `batch_search` calls under `<cache>/spills/` (capped at 2 MiB/file, 20-file FIFO rotation) |
+| `AGY_FAST_RULES_PROFILE` | `default` *(default)* \| `compact` | Overrides bundled `rules/AGENTS.md` preset (`compact` is ~2.5 KB vs. ~8.1 KB default; also `config --rules-profile`) |
+| `AGY_FAST_SWARM_RULES` | `off` *(default)* \| `on` | Opt-in workspace `GEMINI.md` Swarm Worker CLI injection during `SessionStart` (git-safe via `.git/info/exclude`; skips git-tracked `GEMINI.md`; also `config --swarm-rules on\|off`) |
+| `AGY_FAST_ALWAYS_LOAD` | auto *(Claude Code: `1`)* \| `0` \| `1` | Controls `_meta["anthropic/alwaysLoad"]` on `tools/list` (`0` opts out; `1` forces for any client) |
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *(default)* \| `1` | By default `apply_edits` blocks file writes and `verify.cwd` outside workspace `cwd` (including symlink escapes); set to `1` only if cross-workspace writes are intentional |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *(default)* \| `array` \| `string` | Controls `apply_edits.edits` schema (`auto` uses token-saving native arrays on eager-capable CLI ≥1.5.8, Desktop 2.0, IDE, and third-party hosts, and switches to JSON array strings on pre-eager CLI 1.5.0–1.5.7; server always accepts both) |
 | `AGY_FAST_HOST` | e.g. `cli@1.5.14`, `ide@2.7.0`, `desktop@2.34.0` | Overrides auto-detected Antigravity host surface & version |
@@ -418,7 +449,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 ```
 
 ### Which Antigravity editions and operating systems are supported?
-`agy-fast` supports **Antigravity CLI (`agy`)**, **Antigravity Desktop 2.0**, and **Antigravity IDE** across **macOS, Linux, and Windows**. It requires **Node.js >= 20** with zero runtime dependencies (optional `ripgrep`/`rg` with automatic pure-Node.js fallback).
+`agy-fast` supports **Antigravity CLI (`agy`)**, **Antigravity ACP** *(T3 Code; switch to `--tool-loading lazy` on `1.5.25+` if eager tools report `not enabled`)*, **Antigravity Desktop 2.0**, and **Antigravity IDE** across **macOS, Linux, and Windows**. It requires **Node.js >= 20** with zero runtime dependencies (optional `ripgrep`/`rg` with automatic pure-Node.js fallback).
 
 ### Does `agy-fast` send any code or transcript data to external servers?
 No. All MCP tools, the `SessionStart` snapshot hook, and the transcript benchmark CLI operate 100% locally. The only optional network request is the notify-only background update checker checking public GitHub release tags once every 4 hours (never modifying local files unless you run `update` or opt in via `config --auto-update auto`), which can be disabled completely via `config --auto-update off` or `AGY_FAST_AUTO_UPDATE=off`.

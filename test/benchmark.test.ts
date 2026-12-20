@@ -3849,4 +3849,82 @@ describe("benchmark analyzer & CLI", () => {
     });
     assert.match(noisySplitMd, /## Actionable Diagnostics/);
   });
+
+  it("parses --cli --json-b64, --mode, --symbol/--related, inline edits, and fd/combined redirections accurately", () => {
+    const checkB64 = Buffer.from(
+      JSON.stringify({
+        outputMode: "full",
+        commands: ["npm run typecheck", "npm test"],
+      }),
+      "utf8",
+    ).toString("base64");
+    const sliceB64 = Buffer.from(
+      JSON.stringify({
+        outlines: ["src/a.ts", "src/b.ts"],
+        lineRanges: ["src/c.ts:1-20,30-40"],
+      }),
+      "utf8",
+    ).toString("base64");
+
+    const makeCliStep = (id: string, commandLine: string): TranscriptStep => ({
+      type: "PLANNER_RESPONSE",
+      created_at: `2026-12-08T10:00:0${id.length}Z`,
+      output_tokens: 100,
+      tool_calls: [{ id, name: "run_command", args: { CommandLine: commandLine } }],
+    });
+
+    // 1. --cli check --json-b64 (2 build/test commands in full mode) -> ops=2, full=1, buildTest=1, single=0
+    const checkRes = analyzeTranscriptSessions([
+      [makeCliStep("c1", `node dist/mcp-server.mjs --cli check --json-b64 ${checkB64}`)],
+    ]);
+    assert.equal(checkRes.agyFastLogicalOps, 2);
+    assert.equal(checkRes.runChecksFullModeCalls, 1);
+    assert.equal(checkRes.runChecksFullModeBuildTestCalls, 1);
+    assert.equal(checkRes.runChecksSingleCommandCalls, 0);
+
+    // 2. --cli outline --mode skeleton a.ts b.ts -> ops=2 (must not count "skeleton")
+    const outlineRes = analyzeTranscriptSessions([
+      [makeCliStep("o1", "node dist/mcp-server.mjs --cli outline --mode skeleton src/a.ts src/b.ts")],
+    ]);
+    assert.equal(outlineRes.agyFastLogicalOps, 2);
+
+    // 3. --cli search --symbol/--related/-s + fd/combined redirections + PowerShell `&` + `&&`
+    const searchRes = analyzeTranscriptSessions([
+      [
+        makeCliStep("s1", "node dist/mcp-server.mjs --cli search --symbol=alpha --related=src/a.ts -s beta"),
+        makeCliStep("s2", "node dist/mcp-server.mjs --cli search 2>&1 --text alpha --text beta"),
+        makeCliStep("s3", "node dist/mcp-server.mjs --cli search --text alpha &>/dev/null --text beta"),
+        makeCliStep("s4", "node dist/mcp-server.mjs --cli search --text alpha 2>& 1 --text beta"),
+        makeCliStep("s5", "& node dist/mcp-server.mjs --cli search --text a --text b && echo ok"),
+      ],
+    ]);
+    assert.equal(searchRes.agyFastLogicalOps, 3 + 2 + 2 + 2 + 2);
+
+    // 4. --cli check with 2>&1 before --full still detects --full and case-insensitive --output-mode=FULL
+    const checkRedirRes = analyzeTranscriptSessions([
+      [
+        makeCliStep("cr1", 'node dist/mcp-server.mjs --cli check "npm test" "npm run build" 2>&1 --full'),
+        makeCliStep("cr2", 'node dist/mcp-server.mjs --cli check --output-mode=FULL "npm test" "npm run build"'),
+      ],
+    ]);
+    assert.equal(checkRedirRes.runChecksFullModeCalls, 2);
+    assert.equal(checkRedirRes.agyFastLogicalOps, 4);
+
+    // 5. --cli slice --json-b64 -> outlines(2) + lineRanges(2) = 4
+    const sliceRes = analyzeTranscriptSessions([
+      [makeCliStep("sl1", `node dist/mcp-server.mjs --cli slice --json-b64=${sliceB64}`)],
+    ]);
+    assert.equal(sliceRes.agyFastLogicalOps, 4);
+
+    // 6. --cli edit inline flags (--old "--dry-run" must not flip cliDryRun; 2 hunks + 1 verify = 3 ops)
+    const editRes = analyzeTranscriptSessions([
+      [
+        makeCliStep(
+          "e1",
+          'node dist/mcp-server.mjs --cli edit --path a.ts --old "--dry-run" --new "--dry" --old x --new y --verify "npm test"',
+        ),
+      ],
+    ]);
+    assert.equal(editRes.agyFastLogicalOps, 3);
+  });
 });

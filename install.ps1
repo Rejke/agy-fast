@@ -58,8 +58,38 @@ $__agyFastState = @{ ExitCode = 0 }
     return
   }
 
-  $subcommands = @("install", "update", "config", "mcp", "mcp-config", "swarm-brief", "uninstall", "status", "doctor", "-h", "--help")
-  $hasSubcmd = ($InputArgs.Length -gt 0) -and ($subcommands -contains $InputArgs[0])
+  $subcommands = @("install", "update", "config", "mcp", "mcp-config", "swarm-brief", "uninstall", "status", "doctor")
+  $valueFlags = @("--target", "--project", "--bin-shim-dir", "--auto-update", "--interval", "--channel", "--repo", "--edits-format", "--tool-loading", "--profile", "--rules-profile", "--node-path", "--spill", "--swarm-rules", "--skip-version", "--host", "--tools", "--schema-compat")
+  $hasSubcmd = $false
+  $subcmd = ""
+  $expectVal = $false
+  foreach ($arg in $InputArgs) {
+    if ($expectVal) {
+      $expectVal = $false
+      continue
+    }
+    if ($arg -ceq "--") {
+      break
+    }
+    if ($valueFlags -ccontains $arg) {
+      $expectVal = $true
+      continue
+    }
+    if ($arg -ceq "-h" -or $arg -ceq "--help") {
+      $hasSubcmd = $true
+      $subcmd = $arg
+      break
+    }
+    if ($arg.StartsWith("-")) {
+      continue
+    }
+    if ($subcommands -ccontains $arg) {
+      $hasSubcmd = $true
+      $subcmd = $arg
+      break
+    }
+    break
+  }
 
   $forwardList = New-Object 'System.Collections.Generic.List[string]'
   if (-not $hasSubcmd) {
@@ -173,7 +203,7 @@ $__agyFastState = @{ ExitCode = 0 }
   } else {
     ""
   }
-  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (-not [string]::IsNullOrEmpty($installedInstaller)) -and (Test-Path -LiteralPath $installedInstaller -PathType Leaf)) {
+  if ($hasSubcmd -and ($subcmd -cne "install") -and (-not [string]::IsNullOrEmpty($installedInstaller)) -and (Test-Path -LiteralPath $installedInstaller -PathType Leaf)) {
     Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
     return
   }

@@ -1083,6 +1083,12 @@ function splitUnquotedShellSegments(cmd: string): string[] {
       continue;
     }
     if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
+      if (
+        ch === "&" &&
+        (cmd[i + 1] === ">" || (i > 0 && (cmd[i - 1] === ">" || cmd[i - 1] === "<")))
+      ) {
+        continue;
+      }
       out.push(cmd.slice(start, i));
       if ((ch === "|" || ch === "&") && cmd[i + 1] === ch) i += 1;
       start = i + 1;
@@ -1155,7 +1161,7 @@ function stripBinExt(name: string): string {
   return name.replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
 }
 
-const BARE_REDIRECT_OP_RE = /^(?:\d*(?:>>?|<<-?|<>|<<<)|&>>?)$/;
+const BARE_REDIRECT_OP_RE = /^(?:\d*(?:>>?|<<-?|<>|<<<|[<>]&)|&>>?)$/;
 const ANY_REDIRECT_TOKEN_RE = /^(?:\d*[<>]|&>)/;
 const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
@@ -1589,10 +1595,49 @@ function splitLongFlag(raw: string, valueFlags: ReadonlySet<string>): {
   return { flag: raw, inlineVal: undefined };
 }
 
+function parseCliJsonInput(
+  jsonRaw: string | undefined,
+  jsonB64Raw: string | undefined,
+): unknown {
+  if (jsonRaw !== undefined) {
+    try {
+      return JSON.parse(jsonRaw.replace(/^\uFEFF/, "")) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  if (jsonB64Raw !== undefined) {
+    const cleaned = jsonB64Raw.replace(/\s+/g, "");
+    if (
+      !cleaned ||
+      cleaned.length % 4 === 1 ||
+      !/^[A-Za-z0-9+/_-]+={0,2}$/.test(cleaned) ||
+      (cleaned.includes("=") && cleaned.length % 4 !== 0)
+    ) {
+      return undefined;
+    }
+    const normalized = cleaned.replace(/-/g, "+").replace(/_/g, "/");
+    const padded =
+      normalized.length % 4 === 0
+        ? normalized
+        : normalized + "=".repeat(4 - (normalized.length % 4));
+    try {
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
+        Buffer.from(padded, "base64"),
+      );
+      return JSON.parse(decoded.replace(/^\uFEFF/, "")) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 const CLI_CHECK_VALUE_FLAGS = new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--json-b64",
   "--file",
   "--from-file",
   "--output-mode",
@@ -1603,6 +1648,7 @@ const CLI_CHECK_VALUE_FLAGS = new Set([
 function inspectCliRunChecks(args: string[]): RunChecksInspection {
   let cliOutputMode: "compact" | "full" | undefined;
   let jsonRaw: string | undefined;
+  let jsonB64Raw: string | undefined;
   const positionalCmds: string[] = [];
   let afterDoubleDash = false;
 
@@ -1638,12 +1684,16 @@ function inspectCliRunChecks(args: string[]): RunChecksInspection {
       continue;
     }
     if (flag === "--output-mode") {
-      const val = takeVal()?.trim();
+      const val = takeVal()?.trim().toLowerCase();
       if (val === "full" || val === "compact") cliOutputMode = val;
       continue;
     }
     if (flag === "--json") {
       jsonRaw = takeVal();
+      continue;
+    }
+    if (flag === "--json-b64") {
+      jsonB64Raw = takeVal();
       continue;
     }
     if (CLI_CHECK_VALUE_FLAGS.has(flag)) {
@@ -1659,32 +1709,28 @@ function inspectCliRunChecks(args: string[]): RunChecksInspection {
   let jsonOutputMode: "compact" | "full" | undefined;
   let jsonCmdCount: number | null = null;
   let jsonCmdStrings: string[] = [];
-  if (jsonRaw !== undefined) {
-    try {
-      const parsed: unknown = JSON.parse(jsonRaw);
-      if (
-        Array.isArray(parsed) &&
-        parsed.every((c) => typeof c === "string" || isPlainRecord(c))
-      ) {
-        jsonCmdCount = parsed.length;
-        jsonCmdStrings = extractCommandTextList(parsed);
-      } else if (isPlainRecord(parsed)) {
-        const modeVal = maybeParseJsonValue(parsed.outputMode);
-        const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim() : "";
-        if (modeStr === "full" || modeStr === "compact") {
-          jsonOutputMode = modeStr;
-        }
-        const cmds = maybeParseJsonValue(parsed.commands);
-        if (
-          Array.isArray(cmds) &&
-          cmds.every((c) => typeof c === "string" || isPlainRecord(c))
-        ) {
-          jsonCmdCount = cmds.length;
-          jsonCmdStrings = extractCommandTextList(cmds);
-        }
+  const parsed = parseCliJsonInput(jsonRaw, jsonB64Raw);
+  if (parsed !== undefined) {
+    if (
+      Array.isArray(parsed) &&
+      parsed.every((c) => typeof c === "string" || isPlainRecord(c))
+    ) {
+      jsonCmdCount = parsed.length;
+      jsonCmdStrings = extractCommandTextList(parsed);
+    } else if (isPlainRecord(parsed)) {
+      const modeVal = maybeParseJsonValue(parsed.outputMode);
+      const modeStr = typeof modeVal === "string" ? unwrapJsonString(modeVal).trim().toLowerCase() : "";
+      if (modeStr === "full" || modeStr === "compact") {
+        jsonOutputMode = modeStr;
       }
-    } catch {
-      // Malformed inline JSON falls back to CLI flags
+      const cmds = maybeParseJsonValue(parsed.commands);
+      if (
+        Array.isArray(cmds) &&
+        cmds.every((c) => typeof c === "string" || isPlainRecord(c))
+      ) {
+        jsonCmdCount = cmds.length;
+        jsonCmdStrings = extractCommandTextList(cmds);
+      }
     }
   }
 
@@ -1710,6 +1756,9 @@ const CLI_SEARCH_QUERY_FLAGS = new Set([
   "-t",
   "--regex",
   "-r",
+  "--symbol",
+  "-s",
+  "--related",
   "--glob",
   "-g",
   "--fuzzy",
@@ -1725,6 +1774,7 @@ const CLI_SEARCH_VALUE_FLAGS = new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--json-b64",
   "--file",
   "--from-file",
   "--type",
@@ -1744,8 +1794,14 @@ const CLI_EDIT_VALUE_FLAGS = new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--json-b64",
   "--file",
   "--from-file",
+  "--path",
+  "--old",
+  "--new",
+  "--start-line",
+  "--end-line",
   "--verify",
   "--verify-timeout",
   "--max-verify-chars",
@@ -1755,6 +1811,7 @@ const CLI_SLICE_VALUE_FLAGS = new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--json-b64",
   "--file",
   "--from-file",
   "--outline",
@@ -1767,8 +1824,10 @@ const CLI_OUTLINE_VALUE_FLAGS = new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--json-b64",
   "--file",
   "--from-file",
+  "--mode",
 ]);
 
 function countCliLogicalOps(
@@ -1784,6 +1843,7 @@ function countCliLogicalOps(
   if (tool === "batch_search") {
     let queryCount = 0;
     let jsonRaw: string | undefined;
+    let jsonB64Raw: string | undefined;
     let afterDoubleDash = false;
     for (let i = 0; i < args.length; i++) {
       const raw = args[i]!;
@@ -1802,6 +1862,10 @@ function countCliLogicalOps(
         jsonRaw = consumeVal();
         continue;
       }
+      if (flag === "--json-b64") {
+        jsonB64Raw = consumeVal();
+        continue;
+      }
       if (CLI_SEARCH_QUERY_FLAGS.has(flag)) {
         consumeVal();
         queryCount++;
@@ -1814,20 +1878,14 @@ function countCliLogicalOps(
       if (flag.startsWith("-")) continue;
       queryCount++;
     }
-    if (jsonRaw !== undefined) {
-      try {
-        const parsed: unknown = JSON.parse(jsonRaw);
-        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isPlainRecord)) {
-          return parsed.length;
-        }
-        if (isPlainRecord(parsed)) {
-          const qs = maybeParseJsonValue(parsed.queries);
-          if (Array.isArray(qs) && qs.length > 0 && qs.every(isPlainRecord)) {
-            return qs.length;
-          }
-        }
-      } catch {
-        // Fallback below
+    const parsedSearch = parseCliJsonInput(jsonRaw, jsonB64Raw);
+    if (Array.isArray(parsedSearch) && parsedSearch.length > 0 && parsedSearch.every(isPlainRecord)) {
+      return parsedSearch.length;
+    }
+    if (isPlainRecord(parsedSearch)) {
+      const qs = maybeParseJsonValue(parsedSearch.queries);
+      if (Array.isArray(qs) && qs.length > 0 && qs.every(isPlainRecord)) {
+        return qs.length;
       }
     }
     return Math.max(1, queryCount);
@@ -1836,6 +1894,7 @@ function countCliLogicalOps(
   if (tool === "quick_outline") {
     let pathCount = 0;
     let jsonRaw: string | undefined;
+    let jsonB64Raw: string | undefined;
     let afterDoubleDash = false;
     for (let i = 0; i < args.length; i++) {
       const raw = args[i]!;
@@ -1854,6 +1913,10 @@ function countCliLogicalOps(
         jsonRaw = consumeVal();
         continue;
       }
+      if (flag === "--json-b64") {
+        jsonB64Raw = consumeVal();
+        continue;
+      }
       if (CLI_OUTLINE_VALUE_FLAGS.has(flag)) {
         consumeVal();
         continue;
@@ -1861,24 +1924,18 @@ function countCliLogicalOps(
       if (flag.startsWith("-")) continue;
       pathCount++;
     }
-    if (jsonRaw !== undefined) {
-      try {
-        const parsed: unknown = JSON.parse(jsonRaw);
-        if (
-          Array.isArray(parsed) &&
-          parsed.length > 0 &&
-          parsed.every((p) => typeof p === "string")
-        ) {
-          return parsed.length;
-        }
-        if (isPlainRecord(parsed)) {
-          const ps = maybeParseJsonValue(parsed.paths ?? parsed.outlines ?? parsed.files);
-          if (Array.isArray(ps) && ps.length > 0 && ps.every((p) => typeof p === "string")) {
-            return ps.length;
-          }
-        }
-      } catch {
-        // Fallback below
+    const parsedOutline = parseCliJsonInput(jsonRaw, jsonB64Raw);
+    if (
+      Array.isArray(parsedOutline) &&
+      parsedOutline.length > 0 &&
+      parsedOutline.every((p) => typeof p === "string")
+    ) {
+      return parsedOutline.length;
+    }
+    if (isPlainRecord(parsedOutline)) {
+      const ps = maybeParseJsonValue(parsedOutline.paths ?? parsedOutline.outlines ?? parsedOutline.files);
+      if (Array.isArray(ps) && ps.length > 0 && ps.every((p) => typeof p === "string")) {
+        return ps.length;
       }
     }
     return Math.max(1, pathCount);
@@ -1887,6 +1944,7 @@ function countCliLogicalOps(
   if (tool === "read_slices") {
     let ops = 0;
     let jsonRaw: string | undefined;
+    let jsonB64Raw: string | undefined;
     let afterDoubleDash = false;
     for (let i = 0; i < args.length; i++) {
       const raw = args[i]!;
@@ -1905,6 +1963,10 @@ function countCliLogicalOps(
       const consumeVal = (): string | undefined => (inlineVal !== undefined ? inlineVal : args[++i]);
       if (flag === "--json") {
         jsonRaw = consumeVal();
+        continue;
+      }
+      if (flag === "--json-b64") {
+        jsonB64Raw = consumeVal();
         continue;
       }
       if (flag === "--outline" || flag === "-o") {
@@ -1926,28 +1988,24 @@ function countCliLogicalOps(
         ? countSymbolSpecOps(raw)
         : countLineRangeSpecOps(raw);
     }
-    if (jsonRaw !== undefined) {
-      try {
-        const parsed: unknown = JSON.parse(jsonRaw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.every((item) => typeof item === "string")
-            ? countReadSlicesOps({ lineRanges: parsed })
-            : countReadSlicesOps({ slices: parsed });
-        }
-        if (isPlainRecord(parsed)) {
-          return countReadSlicesOps(parsed);
-        }
-      } catch {
-        // Fallback below
-      }
+    const parsedSlice = parseCliJsonInput(jsonRaw, jsonB64Raw);
+    if (Array.isArray(parsedSlice) && parsedSlice.length > 0) {
+      return parsedSlice.every((item) => typeof item === "string")
+        ? countReadSlicesOps({ lineRanges: parsedSlice })
+        : countReadSlicesOps({ slices: parsedSlice });
+    }
+    if (isPlainRecord(parsedSlice)) {
+      return countReadSlicesOps(parsedSlice);
     }
     return Math.max(1, ops);
   }
 
   if (tool === "apply_edits") {
     let jsonRaw: string | undefined;
+    let jsonB64Raw: string | undefined;
     let cliVerify: string | undefined;
     let cliDryRun = false;
+    let inlineHunkCount = 0;
     let afterDoubleDash = false;
     for (let i = 0; i < args.length; i++) {
       const raw = args[i]!;
@@ -1963,6 +2021,15 @@ function countCliLogicalOps(
         jsonRaw = consumeVal();
         continue;
       }
+      if (flag === "--json-b64") {
+        jsonB64Raw = consumeVal();
+        continue;
+      }
+      if (flag === "--old") {
+        consumeVal();
+        inlineHunkCount += 1;
+        continue;
+      }
       if (flag === "--verify") {
         cliVerify = consumeVal();
         continue;
@@ -1975,26 +2042,20 @@ function countCliLogicalOps(
         consumeVal();
       }
     }
-    if (jsonRaw !== undefined) {
-      try {
-        const parsed: unknown = JSON.parse(jsonRaw);
-        if (Array.isArray(parsed)) {
-          return countApplyEditsOps(
-            { edits: parsed, ...(cliDryRun ? { dryRun: true } : {}) },
-            cliVerify,
-          );
-        }
-        if (isPlainRecord(parsed)) {
-          return countApplyEditsOps(
-            { ...parsed, ...(cliDryRun ? { dryRun: true } : {}) },
-            cliVerify,
-          );
-        }
-      } catch {
-        // Fallback below
-      }
+    const parsedEdit = parseCliJsonInput(jsonRaw, jsonB64Raw);
+    if (Array.isArray(parsedEdit)) {
+      return countApplyEditsOps(
+        { edits: parsedEdit, ...(cliDryRun ? { dryRun: true } : {}) },
+        cliVerify,
+      );
     }
-    return 1 + (!cliDryRun && cliVerify && cliVerify.trim().length > 0 ? 1 : 0);
+    if (isPlainRecord(parsedEdit)) {
+      return countApplyEditsOps(
+        { ...parsedEdit, ...(cliDryRun ? { dryRun: true } : {}) },
+        cliVerify,
+      );
+    }
+    return Math.max(1, inlineHunkCount) + (!cliDryRun && cliVerify && cliVerify.trim().length > 0 ? 1 : 0);
   }
 
   return 1;

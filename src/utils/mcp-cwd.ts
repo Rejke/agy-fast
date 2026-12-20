@@ -406,9 +406,14 @@ export function inferCwdFromAllAbsoluteToolArgs(
       if (qObj.path !== undefined && qObj.path !== null && typeof qObj.path !== "string") {
         return null;
       }
-      const hasExplicitPath = typeof qObj.path === "string" && qObj.path.trim().length > 0;
-      if (hasExplicitPath) {
-        if (!pushTarget(absTargets, qObj.path)) return null;
+      if (qObj.cwd !== undefined && qObj.cwd !== null && typeof qObj.cwd !== "string") {
+        return null;
+      }
+      const pathStr = typeof qObj.path === "string" ? qObj.path.trim() : "";
+      const cwdStr = typeof qObj.cwd === "string" ? qObj.cwd.trim() : "";
+      const effectivePath = pathStr || cwdStr;
+      if (effectivePath) {
+        if (!pushTarget(absTargets, effectivePath)) return null;
       } else if (qObj.type === "related") {
         if (!pushTarget(relatedRootTargets, qObj.pattern)) return null;
       } else {

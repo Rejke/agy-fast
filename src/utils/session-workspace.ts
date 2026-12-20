@@ -11,6 +11,35 @@ export interface SessionWorkspacePayload {
   workspace_roots?: unknown;
 }
 
+export interface SessionIdentityPayload {
+  conversationId?: unknown;
+  conversation_id?: unknown;
+  rootConversationId?: unknown;
+  root_conversation_id?: unknown;
+  parentConversationId?: unknown;
+  parent_conversation_id?: unknown;
+}
+
+function readNonEmptyId(a: unknown, b: unknown): string | null {
+  for (const v of [a, b]) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+/**
+ * Returns true when `SessionStart` stdin metadata identifies a delegated subagent.
+ * Strictly relies on per-invocation stdin (never ambient env) so nested terminals
+ * cannot misclassify root sessions; fails safe (`false`) on older hosts.
+ */
+export function isSubagentSession(payload: SessionIdentityPayload): boolean {
+  const convId = readNonEmptyId(payload.conversationId, payload.conversation_id);
+  if (!convId) return false;
+  const rootId = readNonEmptyId(payload.rootConversationId, payload.root_conversation_id);
+  const parentId = readNonEmptyId(payload.parentConversationId, payload.parent_conversation_id);
+  return Boolean((rootId && convId !== rootId) || (parentId && convId !== parentId));
+}
+
 export function isFullAbsolutePath(dirPath: string): boolean {
   return process.platform === "win32"
     ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath)
