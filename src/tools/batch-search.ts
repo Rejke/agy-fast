@@ -81,6 +81,12 @@ export const MAX_CONTEXT_LINES = 20;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
+const DEFAULT_BATCH_QUERY_CONCURRENCY = 6;
+const MAX_BATCH_QUERY_CONCURRENCY = 20;
+const DEFAULT_RG_THREADS_SMALL_BATCH = 4;
+const DEFAULT_RG_THREADS_LARGE_BATCH = 2;
+const LARGE_BATCH_QUERY_THRESHOLD = 4;
+const MAX_RG_THREADS = 16;
 
 export interface BatchSearchRuntimeOptions {
   forceNodeFallback?: boolean;
@@ -96,6 +102,7 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
+  rgThreads?: number;
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
   ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
 }
@@ -1157,8 +1164,22 @@ async function runTextOrRegexWithRg(
     }
   }
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
+  const rgThreads = clampInt(
+    budget.rgThreads,
+    1,
+    MAX_RG_THREADS,
+    DEFAULT_RG_THREADS_SMALL_BATCH,
+  );
 
-  const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  const args = [
+    "--no-config",
+    "--no-messages",
+    "--threads",
+    String(rgThreads),
+    "--max-filesize",
+    "2M",
+    "--crlf",
+  ];
   if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
     args.push("--hidden");
   }
@@ -4157,6 +4178,53 @@ export function parseSearchEngineMode(raw: string | undefined): SearchEngineMode
   return "auto";
 }
 
+/**
+ * Resolves the ripgrep `--threads` cap for a batch of `queryCount` queries.
+ * Defaults to 2 threads when `queryCount >= 4` and 4 threads otherwise;
+ * overrideable via `AGY_FAST_RG_THREADS` (clamped to `1..16`).
+ */
+export function resolveRipgrepThreads(
+  queryCount: number,
+  rawEnv: string | undefined = process.env.AGY_FAST_RG_THREADS,
+): number {
+  const fallback =
+    queryCount >= LARGE_BATCH_QUERY_THRESHOLD
+      ? DEFAULT_RG_THREADS_LARGE_BATCH
+      : DEFAULT_RG_THREADS_SMALL_BATCH;
+  return clampInt(rawEnv, 1, MAX_RG_THREADS, fallback);
+}
+
+/**
+ * Resolves the max concurrent query workers for `batch_search`.
+ * Defaults to 6; overrideable via `AGY_FAST_BATCH_CONCURRENCY` (clamped to `1..20`).
+ */
+export function resolveBatchQueryConcurrency(
+  rawEnv: string | undefined = process.env.AGY_FAST_BATCH_CONCURRENCY,
+): number {
+  return clampInt(rawEnv, 1, MAX_BATCH_QUERY_CONCURRENCY, DEFAULT_BATCH_QUERY_CONCURRENCY);
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  }
+
+  const workerCount = Math.max(0, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
 export async function runBatchSearch(
   input: BatchSearchInput,
   options: BatchSearchRuntimeOptions = {},
@@ -4297,10 +4365,13 @@ export async function runBatchSearch(
         typeof q.pattern === "string" &&
         buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null,
     );
+  const rgThreads = resolveRipgrepThreads(queries.length);
+  const batchConcurrency = resolveBatchQueryConcurrency();
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    rgThreads,
     ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
       ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
       : {}),
@@ -4309,8 +4380,10 @@ export async function runBatchSearch(
       : {}),
   };
 
-  const executed = await Promise.all(
-    queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget)),
+  const executed = await mapWithConcurrency(
+    queries,
+    batchConcurrency,
+    (q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget),
   );
 
   const separator = "\n\n";

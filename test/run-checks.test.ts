@@ -3,7 +3,11 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { decodeStringifiedCommandSpec, runChecks } from "../src/tools/run-checks.js";
+import {
+  decodeStringifiedCommandSpec,
+  resolveRunChecksConcurrency,
+  runChecks,
+} from "../src/tools/run-checks.js";
 import { hydrateErrorContext } from "../src/utils/error-hydrate.js";
 import { compressNoisyCommandOutput } from "../src/utils/output-filter.js";
 import {
@@ -5101,6 +5105,59 @@ describe("run_checks", () => {
     } finally {
       if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
       else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
+
+  it("clamps run_checks concurrency to AGY_FAST_MAX_CONCURRENCY when set", async () => {
+    assert.equal(resolveRunChecksConcurrency(undefined, undefined), 4);
+    assert.equal(resolveRunChecksConcurrency(8, undefined), 8);
+    assert.equal(resolveRunChecksConcurrency(2, undefined), 2);
+    assert.equal(resolveRunChecksConcurrency(undefined, "2"), 2);
+    assert.equal(resolveRunChecksConcurrency(8, "2"), 2);
+    assert.equal(resolveRunChecksConcurrency(1, "2"), 1);
+    assert.equal(resolveRunChecksConcurrency(6, "0"), 1);
+    assert.equal(resolveRunChecksConcurrency(6, "99"), 6);
+    assert.equal(resolveRunChecksConcurrency(6, "invalid"), 6);
+
+    const prevMax = process.env.AGY_FAST_MAX_CONCURRENCY;
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-max-conc-"));
+    try {
+      process.env.AGY_FAST_MAX_CONCURRENCY = "1";
+      const lockPath = path.join(dir, "active.lock");
+      const workerScript = path.join(dir, "serial-check.mjs");
+      await fs.writeFile(
+        workerScript,
+        [
+          'import fs from "node:fs";',
+          `const lock = ${JSON.stringify(lockPath)};`,
+          'fs.writeFileSync(lock, String(process.pid), { flag: "wx" });',
+          "try {",
+          "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 35);",
+          "} finally {",
+          "  fs.unlinkSync(lock);",
+          "}",
+          'console.log("ok");',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const nodeBin = JSON.stringify(process.execPath);
+      const cmd = `${nodeBin} ${JSON.stringify(workerScript)}`;
+      const res = await runChecks({
+        cwd: dir,
+        concurrency: 4,
+        commands: [
+          { name: "c1", command: cmd },
+          { name: "c2", command: cmd },
+          { name: "c3", command: cmd },
+        ],
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.match(res.text, /3\/3 passed/);
+    } finally {
+      if (prevMax === undefined) delete process.env.AGY_FAST_MAX_CONCURRENCY;
+      else process.env.AGY_FAST_MAX_CONCURRENCY = prevMax;
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });

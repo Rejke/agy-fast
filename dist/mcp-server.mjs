@@ -7455,6 +7455,18 @@ function decodeStringifiedCommandSpec(raw) {
   }
   return { kind: "corrupted", detail: "received JSON object text without a 'command' string" };
 }
+function resolveRunChecksConcurrency(requested, rawMaxEnv = process.env.AGY_FAST_MAX_CONCURRENCY) {
+  const base = clampInt(requested, 1, 8, 4);
+  if (typeof rawMaxEnv !== "string" || rawMaxEnv.trim() === "") {
+    return base;
+  }
+  const parsedMax = Number(rawMaxEnv);
+  if (!Number.isFinite(parsedMax)) {
+    return base;
+  }
+  const envCap = Math.max(1, Math.min(8, Math.trunc(parsedMax)));
+  return Math.min(base, envCap);
+}
 async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
@@ -7561,7 +7573,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       isError: true
     };
   }
-  const concurrency = clampInt(input.concurrency, 1, 8, 4);
+  const concurrency = resolveRunChecksConcurrency(input.concurrency);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = rawOutputMode === "full" ? "full" : "compact";
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9400);
@@ -18756,6 +18768,12 @@ var MAX_CONTEXT_LINES = 20;
 var DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 6e4;
 var DEFAULT_WALK_TIMEOUT_MS = 12e3;
 var DEFAULT_WALK_MAX_DIRS = 2e4;
+var DEFAULT_BATCH_QUERY_CONCURRENCY = 6;
+var MAX_BATCH_QUERY_CONCURRENCY = 20;
+var DEFAULT_RG_THREADS_SMALL_BATCH = 4;
+var DEFAULT_RG_THREADS_LARGE_BATCH = 2;
+var LARGE_BATCH_QUERY_THRESHOLD = 4;
+var MAX_RG_THREADS = 16;
 function getRemainingMs(deadline) {
   return Math.max(0, deadline - Date.now());
 }
@@ -19625,7 +19643,21 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     }
   }
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
-  const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  const rgThreads = clampInt2(
+    budget.rgThreads,
+    1,
+    MAX_RG_THREADS,
+    DEFAULT_RG_THREADS_SMALL_BATCH
+  );
+  const args = [
+    "--no-config",
+    "--no-messages",
+    "--threads",
+    String(rgThreads),
+    "--max-filesize",
+    "2M",
+    "--crlf"
+  ];
   if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
     args.push("--hidden");
   }
@@ -21983,6 +22015,27 @@ function parseSearchEngineMode(raw) {
   }
   return "auto";
 }
+function resolveRipgrepThreads(queryCount, rawEnv = process.env.AGY_FAST_RG_THREADS) {
+  const fallback = queryCount >= LARGE_BATCH_QUERY_THRESHOLD ? DEFAULT_RG_THREADS_LARGE_BATCH : DEFAULT_RG_THREADS_SMALL_BATCH;
+  return clampInt2(rawEnv, 1, MAX_RG_THREADS, fallback);
+}
+function resolveBatchQueryConcurrency(rawEnv = process.env.AGY_FAST_BATCH_CONCURRENCY) {
+  return clampInt2(rawEnv, 1, MAX_BATCH_QUERY_CONCURRENCY, DEFAULT_BATCH_QUERY_CONCURRENCY);
+}
+async function mapWithConcurrency2(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  async function runWorker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  const workerCount = Math.max(0, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
 async function runBatchSearch(input, options = {}) {
   const parsedQueries = parseMaybeJsonArray(input?.queries);
   if (!parsedQueries.ok) {
@@ -22078,15 +22131,20 @@ async function runBatchSearch(input, options = {}) {
   const hasGlobFallbackCandidate = walkQueryCount === 1 && queries.some(
     (q) => q.type === "glob" && typeof q.pattern === "string" && buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null
   );
+  const rgThreads = resolveRipgrepThreads(queries.length);
+  const batchConcurrency = resolveBatchQueryConcurrency();
   const budget = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    rgThreads,
     ...walkQueryCount >= 2 || hasGlobFallbackCandidate ? { dirCache: /* @__PURE__ */ new Map() } : {},
     ...walkQueryCount >= 1 ? { ignoreCache: /* @__PURE__ */ new Map() } : {}
   };
-  const executed = await Promise.all(
-    queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget))
+  const executed = await mapWithConcurrency2(
+    queries,
+    batchConcurrency,
+    (q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget)
   );
   const separator = "\n\n";
   const rawSections = executed.map((e) => e.text);
