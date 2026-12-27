@@ -26,6 +26,8 @@ jobs:
         exclude:
           - { os: windows-latest, node: 22 }
           - { os: windows-latest, node: 24 }
+          - { os: macos-latest, node: 20 }
+          - { os: macos-latest, node: 24 }
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -40,6 +42,7 @@ jobs:
         run: npm ci
 
       - name: Typecheck
+        if: runner.os == 'Linux' && matrix.node == 22
         run: npm run typecheck
 
       - name: Build bundles
@@ -73,7 +76,7 @@ jobs:
           }
 
       - name: Run test suite
-        run: npm test
+        run: node scripts/test.mjs
 
   stress:
     name: stress

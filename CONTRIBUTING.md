@@ -42,12 +42,12 @@ Thanks for contributing! `agy-fast` uses a protected **`main` + `dev`** branchin
    ```bash
    npm run validate
    ```
-3. Open a PR targeting **`dev`**. CI will automatically verify Linux, macOS, and Windows (`verify (ubuntu-latest, Node 20/22/24)`, `verify (macos-latest, Node 20/22/24)`, `verify (windows-latest, Node 20)`), `dist/` bundle freshness, `install.sh` syntax, `install.ps1` PowerShell AST validation, and the 11-scenario stress suite (`stress`).
+3. Open a PR targeting **`dev`**. CI will automatically verify Linux, macOS, and Windows (`verify (ubuntu-latest, Node 20/22/24)`, `verify (macos-latest, Node 22)`, `verify (windows-latest, Node 20)`), `dist/` bundle freshness, `install.sh` syntax, `install.ps1` PowerShell AST validation, and the 11-scenario stress suite (`stress`).
 
 ## Release Flow (Maintainers)
 
 1. On `dev`, bump `version` in `package.json`, `package-lock.json`, `plugin.json`, and `SERVER_VERSION` in `src/mcp-server-core.ts`, add the `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`, run `npm run typecheck && npm run build && npm test && npm run validate && npm run bench:stress`, and commit.
-2. Open a Release PR from `dev` → `main` and wait for all CI checks (`verify (ubuntu-latest, Node 20/22/24)`, `verify (macos-latest, Node 20/22/24)`, `verify (windows-latest, Node 20)`, and `stress`) to pass.
+2. Open a Release PR from `dev` → `main` and wait for all CI checks (`verify (ubuntu-latest, Node 20/22/24)`, `verify (macos-latest, Node 22)`, `verify (windows-latest, Node 20)`, and `stress`) to pass.
 3. Merge using **Create a merge commit** (avoid Squash on `dev` → `main` so branch history stays aligned), pull the merged `main`, and push a signed/annotated tag `vX.Y.Z`:
    ```bash
    git checkout main && git pull origin main

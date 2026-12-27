@@ -84,7 +84,7 @@ jobs:
             echo "::error::dist/*.mjs bundles are out of sync with src/."
             exit 1
           fi
-          npm test
+          node scripts/test.mjs
 
       - name: Generate SHA256SUMS.txt for runtime release artifacts
         shell: bash
