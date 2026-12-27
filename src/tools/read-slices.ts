@@ -1213,7 +1213,9 @@ export async function runReadSlices(
     sectionEntries.push(...symbolResults);
   }
 
-  const allSectionsFailed = sectionEntries.every((entry) => entry.kind === "error");
+  const allSectionsFailed =
+    sectionEntries.length > 0 &&
+    sectionEntries.every((entry) => entry.kind === "error");
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes =
@@ -1230,7 +1232,7 @@ export async function runReadSlices(
   if (!isOverBudget) {
     return {
       text: sectionEntries.map((s) => s.fullText).join(separator),
-      isError: false,
+      isError: allSectionsFailed,
       allSectionsFailed,
     };
   }
@@ -1334,10 +1336,10 @@ export async function runReadSlices(
     body.length + actualFooter.length <= maxChars &&
     Buffer.byteLength(body, "utf8") + Buffer.byteLength(actualFooter, "utf8") <= maxBytes
   ) {
-    return { text: `${body}${actualFooter}`, isError: false, allSectionsFailed };
+    return { text: `${body}${actualFooter}`, isError: allSectionsFailed, allSectionsFailed };
   }
 
-  return { text: body, isError: false, allSectionsFailed };
+  return { text: body, isError: allSectionsFailed, allSectionsFailed };
 }
 
 export async function runQuickOutline(

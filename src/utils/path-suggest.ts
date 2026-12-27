@@ -1,6 +1,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { DEFAULT_IGNORE_DIRS, toPosixPath } from "./fs-utils.js";
+import {
+  DEFAULT_IGNORE_DIRS,
+  DEFAULT_INCLUDED_DOT_DIRS,
+  toPosixPath,
+} from "./fs-utils.js";
 import { fuzzyScorePath } from "./fuzzy-match.js";
 import { getOrBuildWorkspaceFileIndex } from "./workspace-cache.js";
 
@@ -302,7 +306,9 @@ export async function suggestSimilarPaths(
   }
   const includeHidden =
     targetBase.startsWith(".") ||
-    relPosix.split("/").some((seg) => seg.startsWith(".") && seg !== ".agents");
+    relPosix
+      .split("/")
+      .some((seg, idx) => seg.startsWith(".") && !(idx === 0 && DEFAULT_INCLUDED_DOT_DIRS.has(seg)));
 
   let realCwd: string;
   try {
@@ -334,7 +340,13 @@ export async function suggestSimilarPaths(
 
       for (const ent of entries) {
         if (ent.name.toLowerCase() === ".git") continue;
-        if (!includeHidden && ent.name.startsWith(".") && ent.name !== ".agents") continue;
+        if (
+          !includeHidden &&
+          ent.name.startsWith(".") &&
+          !(parentRel === "" && DEFAULT_INCLUDED_DOT_DIRS.has(ent.name))
+        ) {
+          continue;
+        }
         const relCand = parentRel ? `${parentRel}/${ent.name}` : ent.name;
         if (relCand === relPosix || isGitInternalRel(relCand)) continue;
 

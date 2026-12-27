@@ -19,6 +19,7 @@ import {
 import { rankFuzzyPaths } from "../utils/fuzzy-match.js";
 import {
   DEFAULT_IGNORE_DIRS,
+  DEFAULT_INCLUDED_DOT_DIRS,
   decodeGb18030PrefixLength,
   decodeTextBuffer,
   globToRegExp,
@@ -31,7 +32,12 @@ import {
   type TextFileEncoding,
   type WalkDirEntry,
 } from "../utils/fs-utils.js";
-import type { GitignoreRule } from "../utils/gitignore.js";
+import {
+  isGitignored,
+  loadAncestorIgnoreContext,
+  loadDirIgnoreRules,
+  type GitignoreRule,
+} from "../utils/gitignore.js";
 import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
@@ -1114,6 +1120,93 @@ export function classifyRgExit2Stderr(stderrText: string): RgExit2Classification
   return { kind: "recoverable", hasPermissionDenied, hasNotFound };
 }
 
+async function collectIncludedDotDirRgTargets(
+  searchRoot: string,
+  baseCwd: string,
+  rgSearchTarget: string,
+  isInsideBaseCwd: boolean,
+  positiveGlob: string | null,
+  budget: QueryBudgetContext,
+): Promise<string[]> {
+  let entries: WalkDirEntry[] | null;
+  const cached = budget.dirCache?.get(searchRoot);
+  if (cached !== undefined) {
+    entries = await cached;
+  } else {
+    try {
+      const dirents = await fs.readdir(searchRoot, { withFileTypes: true });
+      entries = dirents.map((entry) => ({
+        name: entry.name,
+        isDirectory: entry.isDirectory(),
+        isFile: entry.isFile(),
+        isSymbolicLink: entry.isSymbolicLink(),
+      }));
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    } catch {
+      return [];
+    }
+  }
+  if (!entries || entries.length === 0) return [];
+
+  const candidateDirs = entries
+    .filter(
+      (entry) =>
+        entry.isDirectory &&
+        !entry.isSymbolicLink &&
+        DEFAULT_INCLUDED_DOT_DIRS.has(entry.name) &&
+        !DEFAULT_IGNORE_DIRS.has(entry.name),
+    )
+    .map((entry) => entry.name);
+  if (candidateDirs.length === 0) return [];
+
+  const ioOpts = {
+    ignoreCache: budget.ignoreCache,
+    deadline: budget.callDeadline,
+  };
+  const ancestorCtx = await loadAncestorIgnoreContext(searchRoot, ioOpts, baseCwd);
+  const presentIgnoreFiles = new Set<string>();
+  let inGitRepo = ancestorCtx.inGitRepo;
+  for (const entry of entries) {
+    if (entry.name === ".git") inGitRepo = true;
+    if (
+      (entry.isFile || entry.isSymbolicLink) &&
+      (entry.name === ".gitignore" || entry.name === ".ignore" || entry.name === ".rgignore")
+    ) {
+      presentIgnoreFiles.add(entry.name);
+    }
+  }
+  if (!inGitRepo) presentIgnoreFiles.delete(".gitignore");
+  let activeRules: readonly GitignoreRule[] = ancestorCtx.rules;
+  if (presentIgnoreFiles.size > 0) {
+    const localRules = await loadDirIgnoreRules(
+      searchRoot,
+      ancestorCtx.rootPrefix,
+      presentIgnoreFiles,
+      ioOpts,
+    );
+    if (localRules.length > 0) {
+      activeRules = [...ancestorCtx.rules, ...localRules];
+    }
+  }
+
+  const targets: string[] = [];
+  for (const dirName of candidateDirs) {
+    if (
+      activeRules.length > 0 &&
+      isGitignored(dirName, true, activeRules, ancestorCtx.rootPrefix) &&
+      !(positiveGlob && globTargetsDir(positiveGlob, dirName))
+    ) {
+      continue;
+    }
+    if (isInsideBaseCwd) {
+      targets.push(rgSearchTarget === "." ? dirName : path.join(rgSearchTarget, dirName));
+    } else {
+      targets.push(path.join(searchRoot, dirName));
+    }
+  }
+  return targets;
+}
+
 async function runTextOrRegexWithRg(
   query: SearchQuery,
   searchRoot: string,
@@ -1159,7 +1252,8 @@ async function runTextOrRegexWithRg(
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
 
   const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
-  if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
+  if (includeHidden) {
     args.push("--hidden");
   }
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
@@ -1209,6 +1303,9 @@ async function runTextOrRegexWithRg(
     }
   }
   if (!isFileTarget) {
+    if (!includeHidden) {
+      args.push("--glob=!**/.*");
+    }
     const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
     if (noiseFlags.excludeLockfiles) {
       for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
@@ -1226,6 +1323,19 @@ async function runTextOrRegexWithRg(
       }
     }
   }
+
+  const extraDotDirTargets =
+    !isFileTarget && !includeHidden
+      ? await collectIncludedDotDirRgTargets(
+          searchRoot,
+          baseCwd,
+          rgSearchTarget,
+          isInsideBaseCwd,
+          positiveGlob,
+          budget,
+        )
+      : [];
+  const rgSearchTargets = [rgSearchTarget, ...extraDotDirTargets];
 
   const rgBin = resolveRipgrepBinary() ?? "rg";
   let rgTimedOut = false;
@@ -1288,11 +1398,12 @@ async function runTextOrRegexWithRg(
           : ["--files-with-matches", "--null"]),
         "--",
         rgPattern,
-        rgSearchTarget,
+        ...rgSearchTargets,
       ],
       { allowPartialError: !isFileTarget },
     );
     const files: FileMatches[] = [];
+    const seenFiles = new Set<string>();
     const out = res.stdout;
     let pos = 0;
     while (pos < out.length) {
@@ -1310,7 +1421,10 @@ async function runTextOrRegexWithRg(
         pos = nul + 1;
       }
       if (!rawFile || !matchesType(rawFile)) continue;
-      files.push({ file: relativeFile(baseCwd, rawFile), lines: [], count: Number.isFinite(count) ? count : 0 });
+      const relFile = relativeFile(baseCwd, rawFile);
+      if (seenFiles.has(relFile)) continue;
+      seenFiles.add(relFile);
+      files.push({ file: relFile, lines: [], count: Number.isFinite(count) ? count : 0 });
     }
     files.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
     return {
@@ -1467,7 +1581,7 @@ async function runTextOrRegexWithRg(
         ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
         "--",
         rgPattern,
-        rgSearchTarget,
+        ...rgSearchTargets,
       ],
       { allowPartialError: !isFileTarget },
     );
@@ -1536,11 +1650,12 @@ async function runTextOrRegexWithRg(
         "--null",
         "--",
         rgPattern,
-        rgSearchTarget,
+        ...rgSearchTargets,
       ],
       { allowPartialError: !isFileTarget },
     );
     const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
+    const seenCounted = new Set<string>();
     // The text after the last newline is empty or a record cut by the output budget.
     for (const record of counts.stdout.split("\n").slice(0, -1)) {
       const sep = record.lastIndexOf("\0");
@@ -1548,7 +1663,10 @@ async function runTextOrRegexWithRg(
       if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
       const rawFile = record.slice(0, sep);
       if (!matchesType(rawFile)) continue;
-      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
+      const relFile = relativeFile(baseCwd, rawFile);
+      if (seenCounted.has(relFile)) continue;
+      seenCounted.add(relFile);
+      counted.push({ rawFile, relFile, count });
     }
     counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
 

@@ -4244,6 +4244,116 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("includes repository workflow dot-dirs (.github, .agents) directly under searchRoot while excluding .git, .env, .hidden, private agent dirs (.claude/.gemini), and nested dot-dirs", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-dotdirs-"));
+    try {
+      await fs.mkdir(path.join(dir, ".git"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".github", "workflows"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".github", ".hidden"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".agents", "workflows"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".claude"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".gemini"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".hidden"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".cache"), { recursive: true });
+      await fs.mkdir(path.join(dir, "packages", "app", ".github", "workflows"), { recursive: true });
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+
+      await fs.writeFile(path.join(dir, "src", "app.ts"), "export const pipeline_id = 'app';\n", "utf8");
+      await fs.writeFile(path.join(dir, "src", "sample.env"), "pipeline_id=public-env\n", "utf8");
+      await fs.writeFile(path.join(dir, ".github", "workflows", "ci.yml"), "env:\n  pipeline_id: ci-01\nruns-on: ubuntu-latest\n", "utf8");
+      await fs.writeFile(path.join(dir, ".github", "workflows", "release.yml"), "runs-on: ubuntu-latest\n", "utf8");
+      await fs.writeFile(path.join(dir, ".github", ".env"), "pipeline_id=secret-gh\n", "utf8");
+      await fs.writeFile(path.join(dir, ".github", ".hidden", "leak.yml"), "pipeline_id: nested-hidden-gh\n", "utf8");
+      await fs.writeFile(path.join(dir, ".agents", "workflows", "deploy.yaml"), "pipeline_id: deploy-02\n", "utf8");
+      await fs.writeFile(path.join(dir, ".claude", "settings.json"), '{"pipeline_id": "claude-secret"}\n', "utf8");
+      await fs.writeFile(path.join(dir, ".gemini", "credentials.json"), '{"pipeline_id": "gemini-secret"}\n', "utf8");
+      await fs.writeFile(path.join(dir, "packages", "app", ".github", "workflows", "ci.yml"), "pipeline_id: nested-gh\n", "utf8");
+      await fs.writeFile(path.join(dir, ".git", "config"), "pipeline_id = git-internal\n", "utf8");
+      await fs.writeFile(path.join(dir, ".env"), "pipeline_id=secret-root\n", "utf8");
+      await fs.writeFile(path.join(dir, ".hidden", "leak.yml"), "pipeline_id: hidden-leak\n", "utf8");
+      await fs.writeFile(path.join(dir, ".cache", "tmp.yml"), "pipeline_id: cache-leak\n", "utf8");
+
+      const queries = [
+        { type: "regex" as const, pattern: "pipeline[_-]?id" },
+        { type: "text" as const, pattern: "pipeline_id", glob: "**/*.yml" },
+        { type: "glob" as const, pattern: "**/*" },
+        { type: "fuzzy" as const, pattern: "deploy" },
+        { type: "text" as const, pattern: "runs-on:", glob: "**/*", outputMode: "count" as const, maxResults: 2 },
+        { type: "text" as const, pattern: "pipeline_id", glob: "*.env" },
+      ];
+
+      const rgRes = await runBatchSearch({ cwd: dir, queries });
+      const nodeRes = await runBatchSearch({ cwd: dir, queries }, { forceNodeFallback: true });
+
+      for (const [label, res] of [["rg", rgRes], ["node", nodeRes]] as const) {
+        assert.equal(res.isError, false, `${label}: ${res.text}`);
+        const secs = res.text.split("\n\n");
+
+        // Q1 regex: finds src, root .github, root .agents; excludes .claude, .gemini, nested .github, .git, .env, .hidden, .cache
+        assert.match(secs[0]!, /src\/app\.ts/, label);
+        assert.match(secs[0]!, /\.github\/workflows\/ci\.yml/, label);
+        assert.match(secs[0]!, /\.agents\/workflows\/deploy\.yaml/, label);
+        assert.doesNotMatch(secs[0]!, /\.claude\//, label);
+        assert.doesNotMatch(secs[0]!, /\.gemini\//, label);
+        assert.doesNotMatch(secs[0]!, /packages\/app\/\.github\//, label);
+        assert.doesNotMatch(secs[0]!, /\.git\/config/, label);
+        assert.doesNotMatch(secs[0]!, /\.github\/\.env\b/, label);
+        assert.doesNotMatch(secs[0]!, /\.github\/\.hidden\//, label);
+        assert.doesNotMatch(secs[0]!, /\.hidden\//, label);
+        assert.doesNotMatch(secs[0]!, /\.cache\//, label);
+
+        // Q2 text + non-dot glob: finds root .github/workflows/ci.yml only (never .github/.hidden/leak.yml)
+        assert.match(secs[1]!, /\.github\/workflows\/ci\.yml/, label);
+        assert.doesNotMatch(secs[1]!, /src\/app\.ts/, label);
+        assert.doesNotMatch(secs[1]!, /packages\/app\/\.github\//, label);
+        assert.doesNotMatch(secs[1]!, /\.github\/\.hidden\//, label);
+        assert.doesNotMatch(secs[1]!, /\.hidden\//, label);
+
+        // Q3 glob **/*: includes root .github, root .agents; excludes .claude, .gemini, nested .github, .git, .env, .hidden, .cache
+        assert.match(secs[2]!, /\.github\/workflows\/ci\.yml/, label);
+        assert.match(secs[2]!, /\.agents\/workflows\/deploy\.yaml/, label);
+        assert.doesNotMatch(secs[2]!, /\.claude\//, label);
+        assert.doesNotMatch(secs[2]!, /\.gemini\//, label);
+        assert.doesNotMatch(secs[2]!, /packages\/app\/\.github\//, label);
+        assert.doesNotMatch(secs[2]!, /\.git\//, label);
+        assert.doesNotMatch(secs[2]!, /\.github\/\.env\b/, label);
+        assert.doesNotMatch(secs[2]!, /\.github\/\.hidden\//, label);
+        assert.doesNotMatch(secs[2]!, /\.hidden\//, label);
+        assert.doesNotMatch(secs[2]!, /\.cache\//, label);
+
+        // Q4 fuzzy without dot prefix: finds .agents/workflows/deploy.yaml
+        assert.match(secs[3]!, /\.agents\/workflows\/deploy\.yaml/, label);
+
+        // Q5 deduplicated count across explicit **/* glob returns both distinct workflow files without duplicates
+        assert.match(secs[4]!, /\.github\/workflows\/ci\.yml/, label);
+        assert.match(secs[4]!, /\.github\/workflows\/release\.yml/, label);
+        assert.equal((secs[4]!.match(/\.github\/workflows\/ci\.yml/g) ?? []).length, 1, label);
+
+        // Q6 positive *.env glob matches visible src/sample.env only (never root .env or .github/.env)
+        assert.match(secs[5]!, /src\/sample\.env/, label);
+        assert.doesNotMatch(secs[5]!, /\.github\/\.env/, label);
+        assert.doesNotMatch(secs[5]!, /(?:^|\/)\.env\b/, label);
+      }
+
+      // Respects .gitignore if a config dot-dir is explicitly ignored
+      await fs.writeFile(path.join(dir, ".gitignore"), ".github/\n", "utf8");
+      const ignRg = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "regex", pattern: "pipeline[_-]?id" }],
+      });
+      const ignNode = await runBatchSearch(
+        { cwd: dir, queries: [{ type: "regex", pattern: "pipeline[_-]?id" }] },
+        { forceNodeFallback: true },
+      );
+      for (const [label, res] of [["rg-ign", ignRg], ["node-ign", ignNode]] as const) {
+        assert.doesNotMatch(res.text, /\.github\/workflows\/ci\.yml/, label);
+        assert.match(res.text, /\.agents\/workflows\/deploy\.yaml/, label);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("createSymbolClassifier C preprocessor lines", () => {
