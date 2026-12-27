@@ -268,6 +268,26 @@ export function decodeStringifiedCommandSpec(raw: string): DecodedStringCommand 
   return { kind: "corrupted", detail: "received JSON object text without a 'command' string" };
 }
 
+/**
+ * Resolves effective concurrency for `run_checks` (default 4, range `1..8`),
+ * clamping requested concurrency to `AGY_FAST_MAX_CONCURRENCY` when set.
+ */
+export function resolveRunChecksConcurrency(
+  requested: unknown,
+  rawMaxEnv: string | undefined = process.env.AGY_FAST_MAX_CONCURRENCY,
+): number {
+  const base = clampInt(requested, 1, 8, 4);
+  if (typeof rawMaxEnv !== "string" || rawMaxEnv.trim() === "") {
+    return base;
+  }
+  const parsedMax = Number(rawMaxEnv);
+  if (!Number.isFinite(parsedMax)) {
+    return base;
+  }
+  const envCap = Math.max(1, Math.min(8, Math.trunc(parsedMax)));
+  return Math.min(base, envCap);
+}
+
 export async function runChecks(
   input: RunChecksInput,
   budgetMs = MCP_CALL_BUDGET_SEC * 1000,
@@ -388,7 +408,7 @@ export async function runChecks(
       isError: true,
     };
   }
-  const concurrency = clampInt(input.concurrency, 1, 8, 4);
+  const concurrency = resolveRunChecksConcurrency(input.concurrency);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = rawOutputMode === "full" ? "full" : "compact";
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 9_400);

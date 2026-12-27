@@ -12,13 +12,15 @@ import {
   MAX_CONTEXT_LINES,
   parseSearchEngineMode,
   patternTargetsHiddenPath,
+  resolveBatchQueryConcurrency,
+  resolveRipgrepThreads,
   runBatchSearch,
   sanitizeRgIdentityEscapes,
   tokenizeArgs,
   validateReadonlyGitArgs,
 } from "../src/tools/batch-search.js";
 import { extractSymbols } from "../src/tools/outliners/index.js";
-import { isRipgrepAvailable } from "../src/utils/exec-utils.js";
+import { isRipgrepAvailable, resetRipgrepCache } from "../src/utils/exec-utils.js";
 import { globToRegExp, resolvePath, walkFiles } from "../src/utils/fs-utils.js";
 import { fuzzyScorePath, rankFuzzyPaths } from "../src/utils/fuzzy-match.js";
 import {
@@ -4241,6 +4243,103 @@ describe("batch_search", () => {
       assert.match(strictNulls.text, /sample\.ts/);
       assert.match(strictNulls.text, /STRICT_ALPHA/);
     } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds ripgrep --threads and batch query concurrency with env overrides", async () => {
+    assert.equal(resolveRipgrepThreads(1, undefined), 4);
+    assert.equal(resolveRipgrepThreads(3, undefined), 4);
+    assert.equal(resolveRipgrepThreads(4, undefined), 2);
+    assert.equal(resolveRipgrepThreads(20, undefined), 2);
+    assert.equal(resolveRipgrepThreads(1, "7"), 7);
+    assert.equal(resolveRipgrepThreads(10, "0"), 1);
+    assert.equal(resolveRipgrepThreads(10, "99"), 16);
+    assert.equal(resolveRipgrepThreads(5, "invalid"), 2);
+
+    assert.equal(resolveBatchQueryConcurrency(undefined), 6);
+    assert.equal(resolveBatchQueryConcurrency(""), 6);
+    assert.equal(resolveBatchQueryConcurrency("3"), 3);
+    assert.equal(resolveBatchQueryConcurrency("0"), 1);
+    assert.equal(resolveBatchQueryConcurrency("50"), 20);
+    assert.equal(resolveBatchQueryConcurrency("bad"), 6);
+
+    if (process.platform === "win32") return;
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rg-threads-"));
+    const prevRgPath = process.env.AGY_FAST_RG_PATH;
+    const prevRgThreads = process.env.AGY_FAST_RG_THREADS;
+    const prevBatchConc = process.env.AGY_FAST_BATCH_CONCURRENCY;
+    const prevEngine = process.env.AGY_FAST_SEARCH_ENGINE;
+    try {
+      await fs.writeFile(path.join(dir, "a.ts"), "export const x = 1;\n", "utf8");
+      const argLog = path.join(dir, "rg-args.log");
+      const lockDir = path.join(dir, "rg-active.lock");
+      const fakeRg = path.join(dir, "fake-rg");
+      await fs.writeFile(
+        fakeRg,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then echo "ripgrep 14.1.0"; exit 0; fi',
+          `if [ "$AGY_TEST_SERIAL_LOCK" = "1" ]; then`,
+          `  mkdir ${JSON.stringify(lockDir)} || exit 2`,
+          "  sleep 0.03",
+          `  rmdir ${JSON.stringify(lockDir)}`,
+          "fi",
+          `printf '%s\n' "$*" >> ${JSON.stringify(argLog)}`,
+          "exit 1",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      process.env.AGY_FAST_RG_PATH = fakeRg;
+      process.env.AGY_FAST_SEARCH_ENGINE = "rg";
+      delete process.env.AGY_FAST_RG_THREADS;
+      delete process.env.AGY_FAST_BATCH_CONCURRENCY;
+      resetRipgrepCache();
+
+      await runBatchSearch({ cwd: dir, queries: [{ type: "text", pattern: "alpha" }] });
+      const smallLog = await fs.readFile(argLog, "utf8");
+      assert.match(smallLog, /--threads 4\b/);
+
+      await fs.writeFile(argLog, "", "utf8");
+      process.env.AGY_FAST_BATCH_CONCURRENCY = "1";
+      process.env.AGY_TEST_SERIAL_LOCK = "1";
+      const largeRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "q1" },
+          { type: "text", pattern: "q2" },
+          { type: "text", pattern: "q3" },
+          { type: "text", pattern: "q4" },
+        ],
+      });
+      delete process.env.AGY_TEST_SERIAL_LOCK;
+      assert.equal(largeRes.isError, false, largeRes.text);
+      assert.doesNotMatch(largeRes.text, /ERROR:/);
+      const largeLines = (await fs.readFile(argLog, "utf8")).trim().split("\n");
+      assert.equal(largeLines.length, 4);
+      for (const line of largeLines) {
+        assert.match(line, /--threads 2\b/);
+      }
+
+      await fs.writeFile(argLog, "", "utf8");
+      process.env.AGY_FAST_RG_THREADS = "3";
+      await runBatchSearch({ cwd: dir, queries: [{ type: "text", pattern: "beta" }] });
+      const overrideLog = await fs.readFile(argLog, "utf8");
+      assert.match(overrideLog, /--threads 3\b/);
+    } finally {
+      delete process.env.AGY_TEST_SERIAL_LOCK;
+      if (prevRgPath === undefined) delete process.env.AGY_FAST_RG_PATH;
+      else process.env.AGY_FAST_RG_PATH = prevRgPath;
+      if (prevRgThreads === undefined) delete process.env.AGY_FAST_RG_THREADS;
+      else process.env.AGY_FAST_RG_THREADS = prevRgThreads;
+      if (prevBatchConc === undefined) delete process.env.AGY_FAST_BATCH_CONCURRENCY;
+      else process.env.AGY_FAST_BATCH_CONCURRENCY = prevBatchConc;
+      if (prevEngine === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
+      else process.env.AGY_FAST_SEARCH_ENGINE = prevEngine;
+      resetRipgrepCache();
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
