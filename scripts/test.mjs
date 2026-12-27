@@ -11,14 +11,23 @@ const testDir = path.join(rootDir, "test");
 const tmpDir = path.join(rootDir, ".tmp");
 const tmpOutDir = path.join(tmpDir, "tests");
 
-const entries = (await fs.readdir(testDir))
-  .filter((f) => f.endsWith(".test.ts"))
-  .sort();
+const rawEntries = (await fs.readdir(testDir)).filter((f) => f.endsWith(".test.ts"));
 
-if (entries.length === 0) {
+if (rawEntries.length === 0) {
   console.error("No test files found in test/");
   process.exit(1);
 }
+
+// Schedule largest test files first (Longest Processing Time heuristic) so heavy suites
+// launch immediately at t=0 instead of starting late alphabetically and extending the tail.
+const sizedEntries = await Promise.all(
+  rawEntries.map(async (file) => ({
+    file,
+    size: (await fs.stat(path.join(testDir, file))).size,
+  })),
+);
+sizedEntries.sort((a, b) => b.size - a.size || a.file.localeCompare(b.file));
+const entries = sizedEntries.map((entry) => entry.file);
 
 // Run the suite with an empty throw-away home so a contributor's own setup cannot change the
 // results: global and system git config (commit/tag signing, hooks, status settings), config
@@ -46,24 +55,26 @@ try {
   await fs.rm(tmpOutDir, { recursive: true, force: true });
   await fs.mkdir(tmpOutDir, { recursive: true });
 
-  const outFiles = [];
-  for (const file of entries) {
-    const outFile = path.join(tmpOutDir, file.replace(/\.ts$/, ".mjs"));
-    await build({
-      entryPoints: [path.join(testDir, file)],
-      outfile: outFile,
-      bundle: true,
-      platform: "node",
-      target: "node20",
-      format: "esm",
-      sourcemap: "inline",
-    });
-    outFiles.push(outFile);
-  }
+  await build({
+    entryPoints: entries.map((file) => path.join(testDir, file)),
+    outdir: tmpOutDir,
+    outbase: testDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    target: "node20",
+    format: "esm",
+    sourcemap: "inline",
+  });
+  const outFiles = entries.map((file) => path.join(tmpOutDir, file.replace(/\.ts$/, ".mjs")));
 
   const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
   const supportsTestConcurrency = nodeMajor > 20 || (nodeMajor === 20 && nodeMinor >= 10);
   const envConcurrency = Number.parseInt(process.env.AGY_FAST_TEST_CONCURRENCY ?? "", 10);
+  // Keep Node's default CI concurrency (availableParallelism - 1) when AGY_FAST_TEST_CONCURRENCY
+  // is unset: with LPT-first scheduling, run-checks.test.ts (which asserts 3 concurrent child node
+  // spawns complete in <480ms) runs at t=0 alongside heavy suites, so leaving 1 core of headroom
+  // avoids CPU oversubscription flakes.
   const concurrencyArgs = supportsTestConcurrency
     ? Number.isInteger(envConcurrency) && envConcurrency > 0
       ? [`--test-concurrency=${envConcurrency}`]
