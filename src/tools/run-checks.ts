@@ -1394,6 +1394,7 @@ export async function runChecks(
     return rendered.text;
   };
 
+  const hasFailure = outcomes.some((o) => !o.passed);
   const initial = renderOutput(maxChars, maxBytes);
   if (initial.truncated) {
     const spillContent = buildRunChecksSpillContent(summaryHeader, outcomes);
@@ -1418,13 +1419,13 @@ export async function runChecks(
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
         ) {
-          return { text: withFooter, isError: false };
+          return { text: withFooter, isError: hasFailure };
         }
       }
     }
   }
 
-  return { text: applyErrorHydration(initial), isError: false };
+  return { text: applyErrorHydration(initial), isError: hasFailure };
 }
 
 function buildRunChecksSpillContent(

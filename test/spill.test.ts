@@ -100,7 +100,7 @@ describe("spill-on-overflow (Issue #80)", () => {
           { name: "ok-fail", command: await writeScript("ok-fail.mjs", ["console.error('Error: tiny');", "process.exitCode = 1;"]) },
         ],
       });
-      assert.equal(smallCompact.isError, false);
+      assert.equal(smallCompact.isError, true);
       assert.equal(extractSpillPath(smallCompact.text), null);
       assert.deepEqual(await listSpillFiles(cacheDir), []);
 
@@ -132,7 +132,7 @@ describe("spill-on-overflow (Issue #80)", () => {
           { name: "fail-big", command: asciiFailCmd },
         ],
       });
-      assert.equal(compactRes.isError, false);
+      assert.equal(compactRes.isError, true);
       assert.ok(compactRes.text.length <= 9_400, `got ${compactRes.text.length}`);
       assert.ok(Buffer.byteLength(compactRes.text, "utf8") <= DEFAULT_INLINE_MAX_BYTES);
       assert.match(compactRes.text, /ROOT_HEAD_MARKER/);
@@ -182,7 +182,7 @@ describe("spill-on-overflow (Issue #80)", () => {
           outputMode: mode,
           commands: [{ name: `cjk-${mode}`, command: cjkCmd }],
         });
-        assert.equal(res.isError, false);
+        assert.equal(res.isError, true);
         assert.ok(
           Buffer.byteLength(res.text, "utf8") <= DEFAULT_INLINE_MAX_BYTES,
           `mode=${mode} exceeded 8800B: ${Buffer.byteLength(res.text, "utf8")}`,

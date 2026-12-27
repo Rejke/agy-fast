@@ -319,6 +319,7 @@ function buildApplyEditsToolDefinition(
       }
     : {
         type: "array",
+        description: "1-50 file ops (one per file).",
         minItems: 1,
         maxItems: 50,
         items: {
@@ -327,6 +328,7 @@ function buildApplyEditsToolDefinition(
             path: { type: "string" },
             hunks: {
               type: "array",
+              description: "Target/replacement hunks (XOR create).",
               items: {
                 type: "object",
                 properties: {
@@ -339,8 +341,8 @@ function buildApplyEditsToolDefinition(
                 required: ["target", "replacement"],
               },
             },
-            create: { type: "string" },
-            overwrite: { type: "boolean" },
+            create: { type: "string", description: "New file text (XOR hunks)." },
+            overwrite: { type: "boolean", description: "Overwrite existing file with create." },
           },
           required: ["path"],
         },
@@ -355,12 +357,25 @@ function buildApplyEditsToolDefinition(
     inputSchema: {
       type: "object",
       properties: {
-        cwd: { type: "string" },
+        cwd: { type: "string", description: "Abs workspace root." },
         edits: editsSchema,
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
         diff: { type: "boolean" },
-        verify: { type: "string" },
+        verify: {
+          type: ["string", "object"],
+          description: "Cmd string or {command,cwd?,timeoutSec?} (XOR verifyCommands).",
+          properties: {
+            command: { type: "string" },
+            cwd: { type: "string" },
+            timeoutSec: {
+              type: "integer",
+              minimum: 1,
+              maximum: MCP_CALL_BUDGET_SEC,
+            },
+          },
+          required: ["command"],
+        },
         verifyCommands: preferStringEdits
           ? {
               type: "string",
@@ -369,6 +384,7 @@ function buildApplyEditsToolDefinition(
             }
           : {
               type: "array",
+              description: "Ordered checks (XOR verify).",
               items: {
                 type: "object",
                 properties: {
@@ -561,15 +577,16 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel text|regex|symbol|related|fuzzy|glob|git(ro). outputMode (not type): content|files_with_matches|count. path/cwd, expand=auto|symbol, enclosing. Skips lockfiles/*.min.*/*.map. Abs cwd; <=9600B.",
+        "Prefer over shell find/grep for discovery & symbol/caller tracing. Parallel text|regex|symbol|related|fuzzy|glob|git(ro); includes .github/.agents. outputMode (not type): content|files_with_matches|count. path/cwd, expand=auto|symbol, enclosing. Skips lockfiles/*.min.*/*.map. Abs cwd; <=9600B.",
       annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: "Abs workspace root." },
           queries: {
             type: "array",
+            description: "1-20 parallel queries.",
             minItems: 1,
             maxItems: 20,
             items: {
@@ -580,13 +597,14 @@ export function createAgyFastServer(
                   enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"],
                 },
                 pattern: { type: "string" },
-                path: { type: "string" },
+                path: { type: "string", description: "Subdir/file scope (overrides cwd)." },
                 cwd: { type: "string" },
                 glob: { type: "string" },
                 multiline: { type: "boolean" },
                 outputMode: {
                   type: "string",
                   enum: ["content", "files_with_matches", "count"],
+                  description: "Output mode (not type).",
                 },
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
@@ -634,14 +652,16 @@ export function createAgyFastServer(
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: "Abs workspace root." },
           symbols: {
             type: "array",
+            description: "'path::fn,Cls.m' or 'path#sym'.",
             maxItems: 30,
             items: { type: "string" },
           },
           outlines: {
             type: "array",
+            description: "File paths to outline.",
             maxItems: 40,
             items: { type: "string" },
           },
@@ -669,6 +689,7 @@ export function createAgyFastServer(
           },
           lineRanges: {
             type: "array",
+            description: "Range specs: 'path:s-e,s2-e2'.",
             maxItems: 30,
             items: { type: "string" },
           },
@@ -695,14 +716,19 @@ export function createAgyFastServer(
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: "Abs workspace root." },
           paths: {
             type: "array",
+            description: "1-40 file paths.",
             minItems: 1,
             maxItems: 40,
             items: { type: "string" },
           },
-          mode: { type: "string", enum: ["outline", "skeleton"] },
+          mode: {
+            type: "string",
+            enum: ["outline", "skeleton"],
+            description: "outline (default) or skeleton (signatures).",
+          },
           filter: { type: "string" },
           maxChars: { type: "integer", minimum: 1000, maximum: 9600 },
         },
@@ -727,9 +753,10 @@ export function createAgyFastServer(
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: "Abs workspace root." },
           commands: {
             type: "array",
+            description: "1-12 check commands.",
             minItems: 1,
             maxItems: 12,
             items: {
@@ -744,8 +771,17 @@ export function createAgyFastServer(
             },
           },
           concurrency: { type: "integer", minimum: 1, maximum: 8 },
-          timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
-          outputMode: { type: "string", enum: ["compact", "full"] },
+          timeoutSec: {
+            type: "integer",
+            description: "Per-cmd timeout (default 60s, max 150s).",
+            minimum: 1,
+            maximum: MCP_CALL_BUDGET_SEC,
+          },
+          outputMode: {
+            type: "string",
+            enum: ["compact", "full"],
+            description: "compact (default) or full (pass warnings).",
+          },
           failFast: { type: "boolean" },
           maxChars: { type: "integer", minimum: 500, maximum: 9600 },
         },

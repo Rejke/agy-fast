@@ -1196,7 +1196,7 @@ describe("read_slices", () => {
       cwd: tmpDir,
       lineRanges: ["C:\\nonexistent-agy-dir\\sample.ts:1-2"],
     });
-    assert.equal(driveRes.isError, false);
+    assert.equal(driveRes.isError, true);
     assert.match(driveRes.text, /ERROR:.*ENOENT|no such file/i);
     assert.doesNotMatch(driveRes.text, /path:start-end/);
 
@@ -1622,7 +1622,7 @@ describe("read_slices", () => {
         cwd: dir,
         symbols: ["auth.ts#noSuchFn"],
       });
-      assert.equal(missRes.isError, false);
+      assert.equal(missRes.isError, true);
       assert.match(missRes.text, /Symbol 'noSuchFn' NOT FOUND[\s\S]*Available symbols:[\s\S]*AuthService/);
 
       const filteredOutline = await runQuickOutline({
@@ -3274,7 +3274,7 @@ describe("read_slices", () => {
         cwd: symDir,
         symbols: ["C:\\nonexistent-agy-dir\\sample.py::foo"],
       });
-      assert.equal(winSym.isError, false);
+      assert.equal(winSym.isError, true);
       assert.match(winSym.text, /## Symbols:.*sample\.py\nERROR:/);
 
       // 8. Corrupted literals & malformed inputs preserve circuit breaker and example hint
@@ -4052,6 +4052,56 @@ describe("read_slices", () => {
       });
       assert.equal(outlineEmptyMode.isError, false, outlineEmptyMode.text);
       assert.match(outlineEmptyMode.text, /\[function\] alpha/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns isError=true when all requested sections fail and isError=false on partial success", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rs-allfail-"));
+    try {
+      await fs.writeFile(
+        path.join(dir, "ok.ts"),
+        "export function existingFn() {\n  return 42;\n}\n",
+        "utf8",
+      );
+
+      // All sections fail (normal and over-budget paths)
+      const allFail = await runReadSlices({
+        cwd: dir,
+        outlines: ["missing-a.ts", "missing-b.ts"],
+      });
+      assert.equal(allFail.isError, true);
+      assert.equal(allFail.allSectionsFailed, true);
+
+      const allFailOverBudget = await runReadSlices({
+        cwd: dir,
+        maxChars: 120,
+        outlines: [
+          "missing-very-long-filename-one-1234567890.ts",
+          "missing-very-long-filename-two-1234567890.ts",
+          "missing-very-long-filename-three-1234567890.ts",
+        ],
+      });
+      assert.equal(allFailOverBudget.isError, true);
+      assert.equal(allFailOverBudget.allSectionsFailed, true);
+
+      // Partial success stays isError=false
+      const partial = await runReadSlices({
+        cwd: dir,
+        outlines: ["ok.ts", "missing-a.ts"],
+      });
+      assert.equal(partial.isError, false);
+      assert.equal(partial.allSectionsFailed, false);
+      assert.match(partial.text, /\[function\] existingFn/);
+      assert.match(partial.text, /missing-a\.ts\nERROR:/);
+
+      // quick_outline inherits total-failure isError=true
+      const outlineFail = await runQuickOutline({
+        cwd: dir,
+        paths: ["nope.ts"],
+      });
+      assert.equal(outlineFail.isError, true);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

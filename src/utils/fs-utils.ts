@@ -35,6 +35,20 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   "vendor",
 ]);
 
+/**
+ * Standard repository workflow/CI dot-directories included directly beneath
+ * the search root even when hidden files/directories (e.g. `.env`, `.hidden/`,
+ * `.git/`, `.cache/`, or private agent config like `.claude/`/`.gemini/`)
+ * remain excluded unless explicitly targeted.
+ */
+export const DEFAULT_INCLUDED_DOT_DIRS = new Set([
+  ".github",
+  ".agents",
+  ".gitlab",
+  ".circleci",
+  ".buildkite",
+]);
+
 export const DEFAULT_IGNORE_FILE_NAMES = new Set([
   "package-lock.json",
   "pnpm-lock.yaml",
@@ -847,7 +861,7 @@ export async function walkFiles(
     for (const entry of entries) {
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
-        if (!(entry.isDirectory && name === ".agents")) {
+        if (!(relDir === "" && entry.isDirectory && DEFAULT_INCLUDED_DOT_DIRS.has(name))) {
           continue;
         }
       }

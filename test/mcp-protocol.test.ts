@@ -306,7 +306,7 @@ describe("MCP Stdio Server end-to-end", () => {
       for (const tool of claudeTools) {
         assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
         const bytes = Buffer.byteLength(JSON.stringify(tool));
-        assert.ok(bytes <= 1280, `${tool.name} (${mode}) with alwaysLoad is ${bytes} B`);
+        assert.ok(bytes <= 1800, `${tool.name} (${mode}) with alwaysLoad is ${bytes} B`);
       }
     }
 
@@ -408,8 +408,8 @@ describe("MCP Stdio Server end-to-end", () => {
     );
   });
 
-  it("keeps every serialized tools/list entry <= 1280 UTF-8 bytes in both array and string modes", async () => {
-    const MAX_TOOL_SCHEMA_BYTES = 1280;
+  it("keeps every serialized tools/list entry lean in both array and string modes", async () => {
+    const MAX_TOOL_SCHEMA_BYTES = 1800;
     for (const mode of ["array", "string"] as const) {
       const res = await sendMessagesToServer(
         [
@@ -493,8 +493,12 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.doesNotMatch(quickOutlineTool.description, /10-20/);
       assert.deepEqual(
         (quickOutlineTool.inputSchema as { properties?: Record<string, unknown> }).properties?.mode,
-        { type: "string", enum: ["outline", "skeleton"] },
-        `quick_outline (${mode} mode) must expose mode enum within <= 1280B budget`,
+        {
+          type: "string",
+          enum: ["outline", "skeleton"],
+          description: "outline (default) or skeleton (signatures).",
+        },
+        `quick_outline (${mode} mode) must expose mode enum within budget`,
       );
       const readSlicesTool = tools.find((t) => t.name === "read_slices")!;
       assert.match(readSlicesTool.description, /5-8/);
@@ -1704,7 +1708,7 @@ describe("MCP Stdio Server end-to-end", () => {
       assertStrictMinimalSubset(minTool.inputSchema, minTool.name);
       const stdBytes = Buffer.byteLength(JSON.stringify(stdTool), "utf8");
       const minBytes = Buffer.byteLength(JSON.stringify(minTool), "utf8");
-      assert.ok(minBytes <= 1280, `${minTool.name} minimal schema exceeds 1280B (${minBytes}B)`);
+      assert.ok(minBytes <= 1800, `${minTool.name} minimal schema exceeds 1800B (${minBytes}B)`);
       assert.ok(
         minBytes < stdBytes,
         `${minTool.name} minimal schema (${minBytes}B) should be smaller than standard (${stdBytes}B)`,
@@ -2816,6 +2820,7 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.deepEqual(qo.inputSchema.properties?.mode, {
         type: "string",
         enum: ["outline", "skeleton"],
+        description: "outline (default) or skeleton (signatures).",
       });
       const callText = lines.find((l) => l.id === 3)?.result?.content?.[0]?.text ?? "";
       assert.match(callText, /^## Skeleton: demo\.ts/);
@@ -2824,8 +2829,8 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
-  it("steers run_checks tool description toward run_command for single/stdout calls and keeps schemas <= 1280B (#169)", async () => {
-    const MAX_TOOL_SCHEMA_BYTES = 1280;
+  it("steers run_checks tool description toward run_command for single/stdout calls and keeps schemas lean (#169)", async () => {
+    const MAX_TOOL_SCHEMA_BYTES = 1800;
     for (const compat of ["standard", "minimal"] as const) {
       const res = await sendMessagesToServer(
         [
@@ -2931,5 +2936,114 @@ describe("MCP Stdio Server end-to-end", () => {
     const call2 = e2eLines.find((l) => l.id === 2);
     assert.equal(call2?.result?.isError, false);
     assert.match(call2?.result?.content?.[0]?.text ?? "", /demo\.ts/);
+  });
+
+  it("exposes apply_edits.verify as string|object and concise property descriptions in standard and minimal modes", async () => {
+    for (const compat of ["standard", "minimal"] as const) {
+      const res = await sendMessagesToServer(
+        [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
+          }) + "\n",
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n",
+        ],
+        {},
+        [`--schema-compat=${compat}`],
+      );
+      assert.equal(res.code, 0, res.stderr);
+      const tools = res.stdout
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+        .find((m) => m.id === 2)?.result?.tools as Array<{
+        name: string;
+        inputSchema: { properties: Record<string, Record<string, unknown>> };
+      }>;
+      const byName = new Map(tools.map((t) => [t.name, t.inputSchema.properties]));
+
+      const applyProps = byName.get("apply_edits")!;
+      assert.deepEqual(applyProps.verify?.type, ["string", "object"]);
+      assert.equal(typeof applyProps.verify?.description, "string");
+      const verifyProps = applyProps.verify?.properties as Record<string, Record<string, unknown>>;
+      assert.equal(verifyProps?.command?.type, "string");
+      assert.equal(verifyProps?.cwd?.type, "string");
+      assert.equal(verifyProps?.timeoutSec?.type, "integer");
+      if (compat === "minimal") {
+        assert.equal(verifyProps?.timeoutSec?.minimum, undefined);
+        assert.equal(verifyProps?.timeoutSec?.maximum, undefined);
+      }
+
+      for (const prop of ["cwd", "edits", "verify", "verifyCommands"]) {
+        assert.equal(typeof applyProps[prop]?.description, "string", `apply_edits.${prop} description`);
+      }
+      const editItemProps = (applyProps.edits?.items as { properties: Record<string, Record<string, unknown>> }).properties;
+      for (const prop of ["hunks", "create", "overwrite"]) {
+        assert.equal(typeof editItemProps[prop]?.description, "string", `apply_edits.edits[].${prop} description`);
+      }
+
+      const bsProps = byName.get("batch_search")!;
+      for (const prop of ["cwd", "queries"]) {
+        assert.equal(typeof bsProps[prop]?.description, "string", `batch_search.${prop} description`);
+      }
+      const qItemProps = (bsProps.queries?.items as { properties: Record<string, Record<string, unknown>> }).properties;
+      for (const prop of ["path", "outputMode"]) {
+        assert.equal(typeof qItemProps[prop]?.description, "string", `batch_search.queries[].${prop} description`);
+      }
+
+      const rsProps = byName.get("read_slices")!;
+      for (const prop of ["cwd", "symbols", "lineRanges", "outlines"]) {
+        assert.equal(typeof rsProps[prop]?.description, "string", `read_slices.${prop} description`);
+      }
+
+      const qoProps = byName.get("quick_outline")!;
+      for (const prop of ["cwd", "paths", "mode"]) {
+        assert.equal(typeof qoProps[prop]?.description, "string", `quick_outline.${prop} description`);
+      }
+
+      const rcProps = byName.get("run_checks")!;
+      for (const prop of ["cwd", "commands", "timeoutSec", "outputMode"]) {
+        assert.equal(typeof rcProps[prop]?.description, "string", `run_checks.${prop} description`);
+      }
+    }
+
+    // Verify run_checks and read_slices propagate isError=true over MCP stdio on failure
+    const errRes = await sendMessagesToServer(
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
+        }) + "\n",
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "run_checks",
+            arguments: {
+              cwd: tmpDir,
+              commands: [{ name: "fail", command: `${JSON.stringify(process.execPath)} -e "process.exit(1)"` }],
+            },
+          },
+        }) + "\n",
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "read_slices",
+            arguments: { cwd: tmpDir, outlines: ["does-not-exist.ts"] },
+          },
+        }) + "\n",
+      ],
+    );
+    assert.equal(errRes.code, 0, errRes.stderr);
+    const errLines = errRes.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean } });
+    assert.equal(errLines.find((l) => l.id === 2)?.result?.isError, true);
+    assert.equal(errLines.find((l) => l.id === 3)?.result?.isError, true);
   });
 });

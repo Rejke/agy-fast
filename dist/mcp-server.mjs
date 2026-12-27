@@ -702,6 +702,13 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".idea",
   "vendor"
 ]);
+var DEFAULT_INCLUDED_DOT_DIRS = /* @__PURE__ */ new Set([
+  ".github",
+  ".agents",
+  ".gitlab",
+  ".circleci",
+  ".buildkite"
+]);
 function expandHome(inputPath) {
   if (inputPath === "~") return os.homedir();
   if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
@@ -1255,7 +1262,7 @@ async function walkFiles(rootDir, options = {}) {
     for (const entry of entries) {
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
-        if (!(entry.isDirectory && name === ".agents")) {
+        if (!(relDir === "" && entry.isDirectory && DEFAULT_INCLUDED_DOT_DIRS.has(name))) {
           continue;
         }
       }
@@ -6759,7 +6766,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   if (!targetBase || targetBase === "." || targetBase === "..") {
     return [];
   }
-  const includeHidden = targetBase.startsWith(".") || relPosix.split("/").some((seg) => seg.startsWith(".") && seg !== ".agents");
+  const includeHidden = targetBase.startsWith(".") || relPosix.split("/").some((seg, idx) => seg.startsWith(".") && !(idx === 0 && DEFAULT_INCLUDED_DOT_DIRS.has(seg)));
   let realCwd;
   try {
     realCwd = await fs6.realpath(resolvedCwd);
@@ -6780,7 +6787,9 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
       const symlinkChecks = [];
       for (const ent of entries) {
         if (ent.name.toLowerCase() === ".git") continue;
-        if (!includeHidden && ent.name.startsWith(".") && ent.name !== ".agents") continue;
+        if (!includeHidden && ent.name.startsWith(".") && !(parentRel === "" && DEFAULT_INCLUDED_DOT_DIRS.has(ent.name))) {
+          continue;
+        }
         const relCand = parentRel ? `${parentRel}/${ent.name}` : ent.name;
         if (relCand === relPosix || isGitInternalRel(relCand)) continue;
         if (ent.isSymbolicLink()) {
@@ -8339,6 +8348,7 @@ ${hydrated}`;
     }
     return rendered.text;
   };
+  const hasFailure = outcomes.some((o) => !o.passed);
   const initial = renderOutput(maxChars, maxBytes);
   if (initial.truncated) {
     const spillContent = buildRunChecksSpillContent(summaryHeader, outcomes);
@@ -8360,12 +8370,12 @@ ${hydrated}`;
         const hydratedReduced = applyErrorHydration(reduced);
         const withFooter = `${hydratedReduced}${footer}`;
         if (withFooter.length <= maxChars && Buffer.byteLength(withFooter, "utf8") <= maxBytes) {
-          return { text: withFooter, isError: false };
+          return { text: withFooter, isError: hasFailure };
         }
       }
     }
   }
-  return { text: applyErrorHydration(initial), isError: false };
+  return { text: applyErrorHydration(initial), isError: hasFailure };
 }
 function buildRunChecksSpillContent(summaryHeader, outcomes) {
   const sections = [summaryHeader];
@@ -19588,6 +19598,69 @@ function classifyRgExit2Stderr(stderrText) {
   }
   return { kind: "recoverable", hasPermissionDenied, hasNotFound };
 }
+async function collectIncludedDotDirRgTargets(searchRoot, baseCwd, rgSearchTarget, isInsideBaseCwd, positiveGlob, budget) {
+  let entries;
+  const cached = budget.dirCache?.get(searchRoot);
+  if (cached !== void 0) {
+    entries = await cached;
+  } else {
+    try {
+      const dirents = await fs11.readdir(searchRoot, { withFileTypes: true });
+      entries = dirents.map((entry) => ({
+        name: entry.name,
+        isDirectory: entry.isDirectory(),
+        isFile: entry.isFile(),
+        isSymbolicLink: entry.isSymbolicLink()
+      }));
+      entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    } catch {
+      return [];
+    }
+  }
+  if (!entries || entries.length === 0) return [];
+  const candidateDirs = entries.filter(
+    (entry) => entry.isDirectory && !entry.isSymbolicLink && DEFAULT_INCLUDED_DOT_DIRS.has(entry.name) && !DEFAULT_IGNORE_DIRS.has(entry.name)
+  ).map((entry) => entry.name);
+  if (candidateDirs.length === 0) return [];
+  const ioOpts = {
+    ignoreCache: budget.ignoreCache,
+    deadline: budget.callDeadline
+  };
+  const ancestorCtx = await loadAncestorIgnoreContext(searchRoot, ioOpts, baseCwd);
+  const presentIgnoreFiles = /* @__PURE__ */ new Set();
+  let inGitRepo = ancestorCtx.inGitRepo;
+  for (const entry of entries) {
+    if (entry.name === ".git") inGitRepo = true;
+    if ((entry.isFile || entry.isSymbolicLink) && (entry.name === ".gitignore" || entry.name === ".ignore" || entry.name === ".rgignore")) {
+      presentIgnoreFiles.add(entry.name);
+    }
+  }
+  if (!inGitRepo) presentIgnoreFiles.delete(".gitignore");
+  let activeRules = ancestorCtx.rules;
+  if (presentIgnoreFiles.size > 0) {
+    const localRules = await loadDirIgnoreRules(
+      searchRoot,
+      ancestorCtx.rootPrefix,
+      presentIgnoreFiles,
+      ioOpts
+    );
+    if (localRules.length > 0) {
+      activeRules = [...ancestorCtx.rules, ...localRules];
+    }
+  }
+  const targets = [];
+  for (const dirName of candidateDirs) {
+    if (activeRules.length > 0 && isGitignored(dirName, true, activeRules, ancestorCtx.rootPrefix) && !(positiveGlob && globTargetsDir(positiveGlob, dirName))) {
+      continue;
+    }
+    if (isInsideBaseCwd) {
+      targets.push(rgSearchTarget === "." ? dirName : path12.join(rgSearchTarget, dirName));
+    } else {
+      targets.push(path12.join(searchRoot, dirName));
+    }
+  }
+  return targets;
+}
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternOverride) {
   const maxResults = clampInt2(query.maxResults, 1, 200, 40);
   const contextLines = clampInt2(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -19626,7 +19699,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   }
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
   const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
-  if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
+  if (includeHidden) {
     args.push("--hidden");
   }
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
@@ -19655,6 +19729,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     }
   }
   if (!isFileTarget) {
+    if (!includeHidden) {
+      args.push("--glob=!**/.*");
+    }
     const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
     if (noiseFlags.excludeLockfiles) {
       for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
@@ -19672,6 +19749,15 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       }
     }
   }
+  const extraDotDirTargets = !isFileTarget && !includeHidden ? await collectIncludedDotDirRgTargets(
+    searchRoot,
+    baseCwd,
+    rgSearchTarget,
+    isInsideBaseCwd,
+    positiveGlob,
+    budget
+  ) : [];
+  const rgSearchTargets = [rgSearchTarget, ...extraDotDirTargets];
   const rgBin = resolveRipgrepBinary() ?? "rg";
   let rgTimedOut = false;
   let rgPermissionDenied = false;
@@ -19722,11 +19808,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         ...query.outputMode === "count" ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"] : ["--files-with-matches", "--null"],
         "--",
         rgPattern,
-        rgSearchTarget
+        ...rgSearchTargets
       ],
       { allowPartialError: !isFileTarget }
     );
     const files2 = [];
+    const seenFiles = /* @__PURE__ */ new Set();
     const out = res.stdout;
     let pos = 0;
     while (pos < out.length) {
@@ -19744,7 +19831,10 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         pos = nul + 1;
       }
       if (!rawFile || !matchesType(rawFile)) continue;
-      files2.push({ file: relativeFile(baseCwd, rawFile), lines: [], count: Number.isFinite(count) ? count : 0 });
+      const relFile = relativeFile(baseCwd, rawFile);
+      if (seenFiles.has(relFile)) continue;
+      seenFiles.add(relFile);
+      files2.push({ file: relFile, lines: [], count: Number.isFinite(count) ? count : 0 });
     }
     files2.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
     return {
@@ -19872,7 +19962,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         ...contextLines > 0 ? ["-C", String(contextLines)] : [],
         "--",
         rgPattern,
-        rgSearchTarget
+        ...rgSearchTargets
       ],
       { allowPartialError: !isFileTarget }
     );
@@ -19934,18 +20024,22 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         "--null",
         "--",
         rgPattern,
-        rgSearchTarget
+        ...rgSearchTargets
       ],
       { allowPartialError: !isFileTarget }
     );
     const counted = [];
+    const seenCounted = /* @__PURE__ */ new Set();
     for (const record of counts.stdout.split("\n").slice(0, -1)) {
       const sep = record.lastIndexOf("\0");
       const count = Number(record.slice(sep + 1));
       if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
       const rawFile = record.slice(0, sep);
       if (!matchesType(rawFile)) continue;
-      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
+      const relFile = relativeFile(baseCwd, rawFile);
+      if (seenCounted.has(relFile)) continue;
+      seenCounted.add(relFile);
+      counted.push({ rawFile, relFile, count });
     }
     counted.sort((a, b) => a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0);
     chosen = [];
@@ -23207,7 +23301,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     );
     sectionEntries.push(...symbolResults);
   }
-  const allSectionsFailed = sectionEntries.every((entry) => entry.kind === "error");
+  const allSectionsFailed = sectionEntries.length > 0 && sectionEntries.every((entry) => entry.kind === "error");
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, sectionEntries.length - 1);
@@ -23221,7 +23315,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
   if (!isOverBudget) {
     return {
       text: sectionEntries.map((s) => s.fullText).join(separator),
-      isError: false,
+      isError: allSectionsFailed,
       allSectionsFailed
     };
   }
@@ -23289,9 +23383,9 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     }
   }
   if (actualFooter && body.length + actualFooter.length <= maxChars && Buffer.byteLength(body, "utf8") + Buffer.byteLength(actualFooter, "utf8") <= maxBytes) {
-    return { text: `${body}${actualFooter}`, isError: false, allSectionsFailed };
+    return { text: `${body}${actualFooter}`, isError: allSectionsFailed, allSectionsFailed };
   }
-  return { text: body, isError: false, allSectionsFailed };
+  return { text: body, isError: allSectionsFailed, allSectionsFailed };
 }
 async function runQuickOutline(input) {
   const rawInput = input;
@@ -26158,6 +26252,7 @@ function buildApplyEditsToolDefinition(compat) {
     description: 'JSON array string (1-50): [{"path","hunks"?:[{"target","replacement","startLine"?,"endLine"?,"replaceAll"?}],"create"?,"overwrite"?}]. hunks XOR create; overwrite replaces. Arrays work too.'
   } : {
     type: "array",
+    description: "1-50 file ops (one per file).",
     minItems: 1,
     maxItems: 50,
     items: {
@@ -26166,6 +26261,7 @@ function buildApplyEditsToolDefinition(compat) {
         path: { type: "string" },
         hunks: {
           type: "array",
+          description: "Target/replacement hunks (XOR create).",
           items: {
             type: "object",
             properties: {
@@ -26178,8 +26274,8 @@ function buildApplyEditsToolDefinition(compat) {
             required: ["target", "replacement"]
           }
         },
-        create: { type: "string" },
-        overwrite: { type: "boolean" }
+        create: { type: "string", description: "New file text (XOR hunks)." },
+        overwrite: { type: "boolean", description: "Overwrite existing file with create." }
       },
       required: ["path"]
     }
@@ -26192,17 +26288,31 @@ function buildApplyEditsToolDefinition(compat) {
     inputSchema: {
       type: "object",
       properties: {
-        cwd: { type: "string" },
+        cwd: { type: "string", description: "Abs workspace root." },
         edits: editsSchema,
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
         diff: { type: "boolean" },
-        verify: { type: "string" },
+        verify: {
+          type: ["string", "object"],
+          description: "Cmd string or {command,cwd?,timeoutSec?} (XOR verifyCommands).",
+          properties: {
+            command: { type: "string" },
+            cwd: { type: "string" },
+            timeoutSec: {
+              type: "integer",
+              minimum: 1,
+              maximum: MCP_CALL_BUDGET_SEC
+            }
+          },
+          required: ["command"]
+        },
         verifyCommands: preferStringEdits ? {
           type: "string",
           description: 'JSON array string of check specs: [{"name"?,"command","cwd"?,"timeoutSec"?}] (arrays work too).'
         } : {
           type: "array",
+          description: "Ordered checks (XOR verify).",
           items: {
             type: "object",
             properties: {
@@ -26368,15 +26478,16 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel text|regex|symbol|related|fuzzy|glob|git(ro). outputMode (not type): content|files_with_matches|count. path/cwd, expand=auto|symbol, enclosing. Skips lockfiles/*.min.*/*.map. Abs cwd; <=9600B.",
+        description: "Prefer over shell find/grep for discovery & symbol/caller tracing. Parallel text|regex|symbol|related|fuzzy|glob|git(ro); includes .github/.agents. outputMode (not type): content|files_with_matches|count. path/cwd, expand=auto|symbol, enclosing. Skips lockfiles/*.min.*/*.map. Abs cwd; <=9600B.",
         annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
         _meta: { ...ALWAYS_LOAD_TOOL_META },
         inputSchema: {
           type: "object",
           properties: {
-            cwd: { type: "string" },
+            cwd: { type: "string", description: "Abs workspace root." },
             queries: {
               type: "array",
+              description: "1-20 parallel queries.",
               minItems: 1,
               maxItems: 20,
               items: {
@@ -26387,13 +26498,14 @@ function createAgyFastServer(options = {}) {
                     enum: ["text", "regex", "glob", "fuzzy", "git", "symbol", "related"]
                   },
                   pattern: { type: "string" },
-                  path: { type: "string" },
+                  path: { type: "string", description: "Subdir/file scope (overrides cwd)." },
                   cwd: { type: "string" },
                   glob: { type: "string" },
                   multiline: { type: "boolean" },
                   outputMode: {
                     type: "string",
-                    enum: ["content", "files_with_matches", "count"]
+                    enum: ["content", "files_with_matches", "count"],
+                    description: "Output mode (not type)."
                   },
                   fileType: { type: "string" },
                   sortBy: { type: "string", enum: ["path", "mtime"] },
@@ -26438,14 +26550,16 @@ function createAgyFastServer(options = {}) {
         inputSchema: {
           type: "object",
           properties: {
-            cwd: { type: "string" },
+            cwd: { type: "string", description: "Abs workspace root." },
             symbols: {
               type: "array",
+              description: "'path::fn,Cls.m' or 'path#sym'.",
               maxItems: 30,
               items: { type: "string" }
             },
             outlines: {
               type: "array",
+              description: "File paths to outline.",
               maxItems: 40,
               items: { type: "string" }
             },
@@ -26473,6 +26587,7 @@ function createAgyFastServer(options = {}) {
             },
             lineRanges: {
               type: "array",
+              description: "Range specs: 'path:s-e,s2-e2'.",
               maxItems: 30,
               items: { type: "string" }
             },
@@ -26497,14 +26612,19 @@ function createAgyFastServer(options = {}) {
         inputSchema: {
           type: "object",
           properties: {
-            cwd: { type: "string" },
+            cwd: { type: "string", description: "Abs workspace root." },
             paths: {
               type: "array",
+              description: "1-40 file paths.",
               minItems: 1,
               maxItems: 40,
               items: { type: "string" }
             },
-            mode: { type: "string", enum: ["outline", "skeleton"] },
+            mode: {
+              type: "string",
+              enum: ["outline", "skeleton"],
+              description: "outline (default) or skeleton (signatures)."
+            },
             filter: { type: "string" },
             maxChars: { type: "integer", minimum: 1e3, maximum: 9600 }
           },
@@ -26527,9 +26647,10 @@ function createAgyFastServer(options = {}) {
         inputSchema: {
           type: "object",
           properties: {
-            cwd: { type: "string" },
+            cwd: { type: "string", description: "Abs workspace root." },
             commands: {
               type: "array",
+              description: "1-12 check commands.",
               minItems: 1,
               maxItems: 12,
               items: {
@@ -26544,8 +26665,17 @@ function createAgyFastServer(options = {}) {
               }
             },
             concurrency: { type: "integer", minimum: 1, maximum: 8 },
-            timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
-            outputMode: { type: "string", enum: ["compact", "full"] },
+            timeoutSec: {
+              type: "integer",
+              description: "Per-cmd timeout (default 60s, max 150s).",
+              minimum: 1,
+              maximum: MCP_CALL_BUDGET_SEC
+            },
+            outputMode: {
+              type: "string",
+              enum: ["compact", "full"],
+              description: "compact (default) or full (pass warnings)."
+            },
             failFast: { type: "boolean" },
             maxChars: { type: "integer", minimum: 500, maximum: 9600 }
           },
