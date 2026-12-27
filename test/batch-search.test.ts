@@ -4244,6 +4244,66 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("ignores Unity and monorepo/worktree build dirs by default while allowing explicit targeting", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-unity-ignore-"));
+    try {
+      await fs.mkdir(path.join(dir, "Assets", "Scripts"), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, "Assets", "Scripts", "Player.cs"),
+        "public class Player { public int UNITY_MARKER = 1; }\n",
+        "utf8",
+      );
+      const ignoredDirs = [
+        "Library/Artifacts",
+        "Temp/Staging",
+        "Obj/Debug",
+        "Logs/Editor",
+        "UserSettings/Layouts",
+        ".repos/mirror",
+        ".rejke/cache",
+        ".worktrees/wt1",
+      ];
+      for (const relDir of ignoredDirs) {
+        await fs.mkdir(path.join(dir, relDir), { recursive: true });
+        await fs.writeFile(
+          path.join(dir, relDir, "Noise.cs"),
+          "public class Noise { public int UNITY_MARKER = 1; }\n",
+          "utf8",
+        );
+      }
+
+      const defaultRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "glob", pattern: "**/*.cs" },
+          { type: "fuzzy", pattern: "Noise.cs" },
+          { type: "text", pattern: "UNITY_MARKER" },
+        ],
+      });
+      assert.equal(defaultRes.isError, false, defaultRes.text);
+      assert.match(defaultRes.text, /Assets\/Scripts\/Player\.cs/);
+      for (const top of ["Library/", "Temp/", "Obj/", "Logs/", "UserSettings/", ".repos/", ".rejke/", ".worktrees/"]) {
+        assert.equal(
+          defaultRes.text.includes(top),
+          false,
+          `Default search must ignore ${top}, got:\n${defaultRes.text}`,
+        );
+      }
+
+      const explicitRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "glob", pattern: "Library/**/*.cs" },
+          { type: "text", pattern: "UNITY_MARKER", path: "Library" },
+        ],
+      });
+      assert.equal(explicitRes.isError, false, explicitRes.text);
+      assert.match(explicitRes.text, /Library\/Artifacts\/Noise\.cs/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("createSymbolClassifier C preprocessor lines", () => {

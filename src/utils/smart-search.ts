@@ -886,8 +886,8 @@ async function findGitCoChanges(relTarget: string, cwd: string, remainingMs: num
   const targetIgnoredDirs = new Set(
     targetSegs
       .slice(0, -1)
-      .map((s) => s.toLowerCase())
-      .filter((s) => DEFAULT_IGNORE_DIRS.has(s)),
+      .filter((s) => DEFAULT_IGNORE_DIRS.has(s) || DEFAULT_IGNORE_DIRS.has(s.toLowerCase()))
+      .map((s) => s.toLowerCase()),
   );
   const counts = new Map<string, number>();
   for (const chunk of chunks) {

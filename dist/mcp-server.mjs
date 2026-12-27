@@ -700,7 +700,15 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".ruff_cache",
   ".gradle",
   ".idea",
-  "vendor"
+  "vendor",
+  "Library",
+  "Temp",
+  "Obj",
+  "Logs",
+  "UserSettings",
+  ".repos",
+  ".rejke",
+  ".worktrees"
 ]);
 function expandHome(inputPath) {
   if (inputPath === "~") return os.homedir();
@@ -10276,6 +10284,20 @@ async function runApplyEdits(input) {
       isError: true
     };
   }
+  let validatedVerifyConcurrency;
+  const rawVerifyConcurrency = input.verifyConcurrency === null ? void 0 : input.verifyConcurrency;
+  if (rawVerifyConcurrency !== void 0) {
+    if (typeof rawVerifyConcurrency !== "number" || !Number.isInteger(rawVerifyConcurrency) || rawVerifyConcurrency < 1 || rawVerifyConcurrency > 8) {
+      return {
+        text: withValidationExample(
+          "Validation failed (0 files modified):\n- 'verifyConcurrency' must be an integer between 1 and 8.",
+          TOOL_VALIDATION_EXAMPLES.apply_edits
+        ),
+        isError: true
+      };
+    }
+    validatedVerifyConcurrency = rawVerifyConcurrency;
+  }
   let validatedVerifyCommands = null;
   const rawVerifyCommands = input.verifyCommands === null ? void 0 : input.verifyCommands;
   if (rawVerifyCommands !== void 0) {
@@ -10978,9 +11000,7 @@ ${packedDiff}`;
       cwd: baseCwd,
       commands: validatedVerifyCommands,
       failFast: useFailFast,
-      // When failFast is active, execute sequentially so a later check never runs
-      // with side effects if an earlier check fails.
-      ...useFailFast ? { concurrency: 1 } : {},
+      ...validatedVerifyConcurrency !== void 0 ? { concurrency: validatedVerifyConcurrency } : {},
       outputMode: "compact",
       ...rawTimeoutSec !== void 0 ? { timeoutSec: rawTimeoutSec } : {},
       maxChars: checkBudget
@@ -11833,7 +11853,7 @@ async function findGitCoChanges(relTarget, cwd, remainingMs) {
   const targetSegs = relTarget.split("/");
   const targetIsLockfile = COCHANGE_LOCKFILES.has((targetSegs[targetSegs.length - 1] ?? "").toLowerCase());
   const targetIgnoredDirs = new Set(
-    targetSegs.slice(0, -1).map((s) => s.toLowerCase()).filter((s) => DEFAULT_IGNORE_DIRS.has(s))
+    targetSegs.slice(0, -1).filter((s) => DEFAULT_IGNORE_DIRS.has(s) || DEFAULT_IGNORE_DIRS.has(s.toLowerCase())).map((s) => s.toLowerCase())
   );
   const counts = /* @__PURE__ */ new Map();
   for (const chunk of chunks) {
@@ -20512,9 +20532,20 @@ ${rel}` : fallback2.emptyMessage;
   }
   const scanLimit = Math.max(maxResults + 1, 2e3);
   const unignoreGitignoreDir = !pattern.startsWith("!") ? (dirName) => globTargetsDir(pattern, dirName) : void 0;
+  let ignoreDirs;
+  if (!pattern.startsWith("!")) {
+    const targeted = [...DEFAULT_IGNORE_DIRS].filter(
+      (dir) => globTargetsDir(pattern, dir)
+    );
+    if (targeted.length > 0) {
+      ignoreDirs = new Set(DEFAULT_IGNORE_DIRS);
+      for (const dir of targeted) ignoreDirs.delete(dir);
+    }
+  }
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
+    ignoreDirs,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
@@ -20549,6 +20580,7 @@ ${rel}` : fallback2.emptyMessage;
     const fallbackWalked = await walkFiles(searchRoot, {
       maxFiles: scanLimit,
       includeHidden,
+      ignoreDirs,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
@@ -20604,9 +20636,20 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   }
   const indexGen = getWorkspaceFileIndexGeneration();
   const unignoreGitignoreDir = rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : void 0;
+  let ignoreDirs;
+  if (rawGlob && !globNegated) {
+    const targeted = [...DEFAULT_IGNORE_DIRS].filter(
+      (dir) => globTargetsDir(rawGlob, dir)
+    );
+    if (targeted.length > 0) {
+      ignoreDirs = new Set(DEFAULT_IGNORE_DIRS);
+      for (const dir of targeted) ignoreDirs.delete(dir);
+    }
+  }
   const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
     maxFiles: 8e3,
     includeHidden,
+    ignoreDirs,
     fileFilter: matchesCandidate,
     fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
     timeoutMs: walkRemainingMs,
@@ -26184,7 +26227,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Edit+verify/verifyCommands (CI=1). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort), dryRun, diff. <=9600B. Abs cwd.`;
+  const baseDesc = `Edit+verify/verifyCommands (CI=1). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort). <=9600B. Abs cwd.`;
   return {
     name: "apply_edits",
     description: baseDesc,
@@ -26215,11 +26258,8 @@ function buildApplyEditsToolDefinition(compat) {
           }
         },
         verifyFailFast: { type: "boolean" },
-        verifyTimeoutSec: {
-          type: "integer",
-          minimum: 1,
-          maximum: MCP_CALL_BUDGET_SEC
-        },
+        verifyConcurrency: { type: "integer" },
+        verifyTimeoutSec: { type: "integer" },
         maxVerifyChars: { type: "integer" }
       },
       required: ["edits"]

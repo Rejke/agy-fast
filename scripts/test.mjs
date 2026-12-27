@@ -46,20 +46,20 @@ try {
   await fs.rm(tmpOutDir, { recursive: true, force: true });
   await fs.mkdir(tmpOutDir, { recursive: true });
 
-  const outFiles = [];
-  for (const file of entries) {
-    const outFile = path.join(tmpOutDir, file.replace(/\.ts$/, ".mjs"));
-    await build({
-      entryPoints: [path.join(testDir, file)],
-      outfile: outFile,
-      bundle: true,
-      platform: "node",
-      target: "node20",
-      format: "esm",
-      sourcemap: "inline",
-    });
-    outFiles.push(outFile);
-  }
+  await build({
+    entryPoints: entries.map((file) => path.join(testDir, file)),
+    outdir: tmpOutDir,
+    outbase: testDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    target: "node20",
+    format: "esm",
+    sourcemap: "inline",
+  });
+  const outFiles = entries.map((file) =>
+    path.join(tmpOutDir, file.replace(/\.ts$/, ".mjs")),
+  );
 
   const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
   const supportsTestConcurrency = nodeMajor > 20 || (nodeMajor === 20 && nodeMinor >= 10);

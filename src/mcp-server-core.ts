@@ -346,7 +346,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Edit+verify/verifyCommands (CI=1). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort), dryRun, diff. <=9600B. Abs cwd.`;
+  const baseDesc = `Edit+verify/verifyCommands (CI=1). One edits entry per file. Omit line bounds for a unique target. Atomic default (opt-in bestEffort). <=9600B. Abs cwd.`;
 
   return {
     name: "apply_edits",
@@ -381,11 +381,8 @@ function buildApplyEditsToolDefinition(
               },
             },
         verifyFailFast: { type: "boolean" },
-        verifyTimeoutSec: {
-          type: "integer",
-          minimum: 1,
-          maximum: MCP_CALL_BUDGET_SEC,
-        },
+        verifyConcurrency: { type: "integer" },
+        verifyTimeoutSec: { type: "integer" },
         maxVerifyChars: { type: "integer" },
       },
       required: ["edits"],

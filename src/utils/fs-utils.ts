@@ -33,6 +33,14 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   ".gradle",
   ".idea",
   "vendor",
+  "Library",
+  "Temp",
+  "Obj",
+  "Logs",
+  "UserSettings",
+  ".repos",
+  ".rejke",
+  ".worktrees",
 ]);
 
 export const DEFAULT_IGNORE_FILE_NAMES = new Set([
