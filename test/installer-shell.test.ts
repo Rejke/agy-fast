@@ -403,21 +403,6 @@ test("install.ps1 keeps value-flag parity with install.sh and detects subcommand
   // 2. Runtime check across installed PowerShell binaries (pwsh + powershell.exe on Windows)
   const psCandidates = process.platform === "win32" ? ["pwsh", "powershell.exe"] : ["pwsh"];
   const availableBins: string[] = [];
-  for (const bin of psCandidates) {
-    const probe = spawnSync(bin, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], {
-      encoding: "utf8",
-    });
-    if (!(probe.error as NodeJS.ErrnoException | undefined)?.code && probe.status === 0) {
-      availableBins.push(bin);
-    }
-  }
-  if (process.platform === "win32") {
-    assert.ok(
-      availableBins.includes("powershell.exe"),
-      "Expected powershell.exe on Windows",
-    );
-  }
-  if (availableBins.length === 0) return;
 
   await withFixture(async ({ tmp, project, repo, env }) => {
     await fs.copyFile(INSTALL_PS1, path.join(repo, "install.ps1"));
@@ -464,54 +449,123 @@ test("install.ps1 keeps value-flag parity with install.sh and detects subcommand
     }
 
     const localPs1 = path.join(repo, "install.ps1");
-    for (const bin of availableBins) {
+    const cases: Array<{ name: string; args: string[]; expected: string[] }> = [
+      { name: "quiet-doctor", args: ["--quiet", "doctor"], expected: ["--quiet", "doctor"] },
+      { name: "profile-readonly-doctor", args: ["--profile", "readonly", "doctor"], expected: ["--profile", "readonly", "doctor"] },
+      { name: "profile-eq-config", args: ["--profile=readonly", "config"], expected: ["--profile=readonly", "config"] },
+      { name: "spill-off-config", args: ["--spill", "off", "config"], expected: ["--spill", "off", "config"] },
+      { name: "quiet-help", args: ["--quiet", "--help"], expected: ["--quiet", "--help"] },
+      { name: "project-doctor", args: ["--project", "doctor"], expected: ["install", "--project", "doctor"] },
+      { name: "profile-doctor", args: ["--profile", "doctor"], expected: ["install", "--profile", "doctor"] },
+      { name: "profile-readonly", args: ["--profile", "readonly"], expected: ["install", "--profile", "readonly"] },
+    ];
+
+    const configPath = path.join(tmp, "ps-flag-batch-config.json");
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        localPs1,
+        installPs1: INSTALL_PS1,
+        cases: cases.map((tc) => ({ name: tc.name, args: tc.args })),
+      }),
+      "utf8",
+    );
+
+    // Windows PowerShell 5.1 + pwsh 7 compatible batch harness: runs all 8 flag cases +
+    // the non-local shortcut case inside isolated child scopes in a single PS startup.
+    // Passed via -EncodedCommand (UTF-16LE base64) to avoid Windows powershell.exe -Command quote stripping.
+    const batchScript = [
+      "$ErrorActionPreference = 'Continue'",
+      "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+      "$cfg = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $env:AGY_TEST_BATCH_CONFIG -Raw -Encoding UTF8)",
+      "$results = New-Object 'System.Collections.Generic.List[object]'",
+      "foreach ($tc in @($cfg.cases)) {",
+      "  $global:LASTEXITCODE = 0",
+      "  $argList = New-Object 'System.Collections.Generic.List[string]'",
+      "  if ($null -ne $tc.args) {",
+      "    foreach ($a in @($tc.args)) { $argList.Add([string]$a) }",
+      "  }",
+      "  [string[]]$callArgs = $argList.ToArray()",
+      "  $raw = & {",
+      "    param($scriptPath, [string[]]$scriptArgs)",
+      "    if ($scriptArgs.Count -gt 0) { & $scriptPath @scriptArgs } else { & $scriptPath }",
+      "  } ([string]$cfg.localPs1) $callArgs *>&1",
+      "  $code = if ($null -eq $global:LASTEXITCODE) { 0 } else { [int]$global:LASTEXITCODE }",
+      "  $lines = New-Object 'System.Collections.Generic.List[string]'",
+      "  foreach ($item in @($raw)) { if ($null -ne $item) { $lines.Add($item.ToString()) } }",
+      "  $results.Add(@{ name = [string]$tc.name; code = $code; output = [string]::Join([string][char]10, $lines.ToArray()) })",
+      "}",
+      "$global:LASTEXITCODE = 0",
+      "$shortcutRaw = & {",
+      "  param($srcPath)",
+      "  $src = Get-Content -LiteralPath $srcPath -Raw -Encoding UTF8",
+      "  & ([scriptblock]::Create($src)) --quiet doctor",
+      "} ([string]$cfg.installPs1) *>&1",
+      "$shortcutCode = if ($null -eq $global:LASTEXITCODE) { 0 } else { [int]$global:LASTEXITCODE }",
+      "$shortcutLines = New-Object 'System.Collections.Generic.List[string]'",
+      "foreach ($item in @($shortcutRaw)) { if ($null -ne $item) { $shortcutLines.Add($item.ToString()) } }",
+      "$results.Add(@{ name = 'shortcut'; code = $shortcutCode; output = [string]::Join([string][char]10, $shortcutLines.ToArray()) })",
+      "$json = ConvertTo-Json -InputObject @($results.ToArray()) -Compress -Depth 5",
+      "[System.IO.File]::WriteAllText($env:AGY_TEST_BATCH_RESULTS, $json, $utf8NoBom)",
+      "exit 0",
+    ].join("\n");
+    const encodedBatchCommand = Buffer.from(batchScript, "utf16le").toString("base64");
+
+    interface BatchCaseResult {
+      name: string;
+      code: number;
+      output: string;
+    }
+
+    for (const bin of psCandidates) {
       const baseFlags =
         process.platform === "win32"
           ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
           : ["-NoProfile", "-NonInteractive"];
+      const resultsPath = path.join(tmp, `ps-flag-batch-results-${bin.replace(/[^a-z0-9]/gi, "_")}.json`);
+      await fs.rm(resultsPath, { force: true });
 
-      const cases: Array<{ args: string[]; expected: string[] }> = [
-        { args: ["--quiet", "doctor"], expected: ["--quiet", "doctor"] },
-        { args: ["--profile", "readonly", "doctor"], expected: ["--profile", "readonly", "doctor"] },
-        { args: ["--profile=readonly", "config"], expected: ["--profile=readonly", "config"] },
-        { args: ["--spill", "off", "config"], expected: ["--spill", "off", "config"] },
-        { args: ["--quiet", "--help"], expected: ["--quiet", "--help"] },
-        { args: ["--project", "doctor"], expected: ["install", "--project", "doctor"] },
-        { args: ["--profile", "doctor"], expected: ["install", "--profile", "doctor"] },
-        { args: ["--profile", "readonly"], expected: ["install", "--profile", "readonly"] },
-      ];
+      const res = spawnSync(bin, [...baseFlags, "-EncodedCommand", encodedBatchCommand], {
+        cwd: project,
+        env: buildPsEnv({
+          AGY_TEST_BATCH_CONFIG: configPath,
+          AGY_TEST_BATCH_RESULTS: resultsPath,
+        }),
+        encoding: "utf8",
+      });
+      if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+      assert.equal(res.error, undefined, `${bin} spawn failed: ${String(res.error)}`);
+      assert.equal(res.status, 0, `${bin} batch failed (exit ${res.status}): ${res.stderr}\n${res.stdout}`);
+      availableBins.push(bin);
+
+      const parsed = JSON.parse(await fs.readFile(resultsPath, "utf8")) as BatchCaseResult[];
+      assert.ok(Array.isArray(parsed), `${bin}: expected JSON array from batch runner`);
+      const byName = new Map<string, BatchCaseResult>(parsed.map((item) => [item.name, item]));
 
       for (const tc of cases) {
-        const res = spawnSync(bin, [...baseFlags, "-File", localPs1, ...tc.args], {
-          cwd: project,
-          env: buildPsEnv(),
-          encoding: "utf8",
-        });
-        assert.equal(res.status, 0, `${bin} ${tc.args.join(" ")} failed: ${res.stderr}`);
+        const entry = byName.get(tc.name);
+        assert.ok(entry, `${bin}: missing batch result for ${tc.name}`);
+        assert.equal(entry.code, 0, `${bin} ${tc.args.join(" ")} failed: ${entry.output}`);
         assert.deepEqual(
-          JSON.parse(res.stdout),
+          JSON.parse(entry.output),
           tc.expected,
           `${bin}: mismatch for [${tc.args.join(", ")}]`,
         );
       }
 
       // Non-local execution with leading flags still routes to installed installer instead of cloning
-      const shortcutRes = spawnSync(
-        bin,
-        [
-          ...baseFlags,
-          "-Command",
-          "$src = Get-Content -LiteralPath $env:AGY_TEST_PS1_PATH -Raw; & ([scriptblock]::Create($src)) --quiet doctor",
-        ],
-        {
-          cwd: project,
-          env: buildPsEnv({ AGY_TEST_PS1_PATH: INSTALL_PS1 }),
-          encoding: "utf8",
-        },
-      );
-      assert.equal(shortcutRes.status, 0, `${bin} shortcut failed: ${shortcutRes.stderr}`);
-      assert.match(shortcutRes.stdout, /INSTALLED_SHORTCUT \["--quiet","doctor"\]/);
-      assert.doesNotMatch(`${shortcutRes.stdout}\n${shortcutRes.stderr}`, /REMOTE_CLONE_ATTEMPT/);
+      const shortcut = byName.get("shortcut");
+      assert.ok(shortcut, `${bin}: missing batch result for shortcut`);
+      assert.equal(shortcut.code, 0, `${bin} shortcut failed: ${shortcut.output}`);
+      assert.match(shortcut.output, /INSTALLED_SHORTCUT \["--quiet","doctor"\]/);
+      assert.doesNotMatch(shortcut.output, /REMOTE_CLONE_ATTEMPT/);
     }
   });
+
+  if (process.platform === "win32") {
+    assert.ok(
+      availableBins.includes("powershell.exe"),
+      "Expected powershell.exe on Windows",
+    );
+  }
 });

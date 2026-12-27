@@ -273,34 +273,10 @@ describe("installer", () => {
     assert.match(ps1, /& git clone --depth 1 -- \$repoUrl \$tmpClone/);
 
     // Validate AST syntax AND real behavioral execution across every installed PowerShell engine
-    // (on Windows CI, both pwsh 7 AND Windows PowerShell 5.1 are exercised — no early `break`).
+    // in a single batched invocation per engine (on Windows CI, both pwsh 7 AND Windows PowerShell
+    // 5.1 are exercised — no early `break`).
     const psCandidates = process.platform === "win32" ? ["pwsh", "powershell.exe"] : ["pwsh"];
     const availableBins: string[] = [];
-    for (const bin of psCandidates) {
-      const parseRes = spawnSync(
-        bin,
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "$t = $null; $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:AGY_TEST_PS1_PATH, [ref]$t, [ref]$e); if ($e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
-        ],
-        { env: { ...process.env, AGY_TEST_PS1_PATH: INSTALL_PS1 }, encoding: "utf8" },
-      );
-      if ((parseRes.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
-      assert.equal(parseRes.error, undefined, `${bin} spawn failed: ${String(parseRes.error)}`);
-      assert.equal(parseRes.status, 0, `${bin} failed to parse install.ps1: ${parseRes.stderr}`);
-      availableBins.push(bin);
-    }
-
-    if (process.platform === "win32") {
-      assert.ok(
-        availableBins.includes("powershell.exe"),
-        "Expected Windows PowerShell 5.1 (powershell.exe) to be exercised on Windows",
-      );
-    }
-
-    if (availableBins.length === 0) return;
 
     const psSandbox = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ps1-safety-"));
     try {
@@ -362,91 +338,179 @@ describe("installer", () => {
         "utf8",
       );
 
-      for (const bin of availableBins) {
+      const invalidManifests = [
+        JSON.stringify({ name: "other" }),
+        JSON.stringify({ name: ["agy-fast", "evil"] }),
+        JSON.stringify([{ name: "agy-fast" }]),
+        JSON.stringify({ name: "AGY-FAST" }),
+        JSON.stringify({ Name: "agy-fast" }),
+      ];
+
+      const localCases = [
+        {
+          name: "local-doctor",
+          manifest: JSON.stringify({ name: "agy-fast" }),
+          args: ["doctor"],
+          repoEnv: "",
+        },
+        ...invalidManifests.map((badJson, idx) => ({
+          name: `invalid-${idx}`,
+          manifest: badJson,
+          args: [] as string[],
+          repoEnv: "",
+        })),
+        {
+          name: "dash-repo",
+          manifest: JSON.stringify({ Name: "agy-fast" }),
+          args: [] as string[],
+          repoEnv: "--upload-pack=evil",
+        },
+      ];
+
+      const configPath = path.join(psSandbox, "ps-safety-batch-config.json");
+      await fs.writeFile(
+        configPath,
+        JSON.stringify({
+          installPs1: INSTALL_PS1,
+          localPs1: path.join(localRepo, "install.ps1"),
+          manifestPath: path.join(localRepo, "plugin.json"),
+          localCases,
+        }),
+        "utf8",
+      );
+
+      // Windows PowerShell 5.1 + pwsh 7 compatible batch harness: AST parse + piped iex +
+      // local doctor + 5 invalid manifests + dash-prefixed AGY_FAST_REPO in one PS startup.
+      // Passed via -EncodedCommand (UTF-16LE base64) to avoid Windows powershell.exe -Command quote stripping.
+      const batchScript = [
+        "$ErrorActionPreference = 'Continue'",
+        "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+        "$cfg = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $env:AGY_TEST_BATCH_CONFIG -Raw -Encoding UTF8)",
+        "$t = $null; $e = $null",
+        "[void][System.Management.Automation.Language.Parser]::ParseFile([string]$cfg.installPs1, [ref]$t, [ref]$e)",
+        "if ($e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
+        "$results = New-Object 'System.Collections.Generic.List[object]'",
+        "function Invoke-PipedInstall {",
+        "  $src = Get-Content -LiteralPath ([string]$cfg.installPs1) -Raw -Encoding UTF8",
+        "  Invoke-Expression $src",
+        "}",
+        "$global:LASTEXITCODE = 0",
+        "Remove-Item Env:AGY_FAST_REPO -ErrorAction SilentlyContinue",
+        "$pipedRaw = Invoke-PipedInstall *>&1",
+        "$pipedCode = if ($null -eq $global:LASTEXITCODE) { 0 } else { [int]$global:LASTEXITCODE }",
+        "$pipedLines = New-Object 'System.Collections.Generic.List[string]'",
+        "foreach ($item in @($pipedRaw)) { if ($null -ne $item) { $pipedLines.Add($item.ToString()) } }",
+        "$results.Add(@{ name = 'piped-iex'; code = $pipedCode; output = [string]::Join([string][char]10, $pipedLines.ToArray()) })",
+        "foreach ($tc in @($cfg.localCases)) {",
+        "  [System.IO.File]::WriteAllText([string]$cfg.manifestPath, [string]$tc.manifest, $utf8NoBom)",
+        "  $global:LASTEXITCODE = 0",
+        "  $argList = New-Object 'System.Collections.Generic.List[string]'",
+        "  if ($null -ne $tc.args) {",
+        "    foreach ($a in @($tc.args)) { $argList.Add([string]$a) }",
+        "  }",
+        "  [string[]]$callArgs = $argList.ToArray()",
+        "  try {",
+        "    if (-not [string]::IsNullOrEmpty([string]$tc.repoEnv)) {",
+        "      $env:AGY_FAST_REPO = [string]$tc.repoEnv",
+        "    } else {",
+        "      Remove-Item Env:AGY_FAST_REPO -ErrorAction SilentlyContinue",
+        "    }",
+        "    $raw = & {",
+        "      param($scriptPath, [string[]]$scriptArgs)",
+        "      if ($scriptArgs.Count -gt 0) { & $scriptPath @scriptArgs } else { & $scriptPath }",
+        "    } ([string]$cfg.localPs1) $callArgs *>&1",
+        "    $code = if ($null -eq $global:LASTEXITCODE) { 0 } else { [int]$global:LASTEXITCODE }",
+        "  } finally {",
+        "    Remove-Item Env:AGY_FAST_REPO -ErrorAction SilentlyContinue",
+        "  }",
+        "  $lines = New-Object 'System.Collections.Generic.List[string]'",
+        "  foreach ($item in @($raw)) { if ($null -ne $item) { $lines.Add($item.ToString()) } }",
+        "  $results.Add(@{ name = [string]$tc.name; code = $code; output = [string]::Join([string][char]10, $lines.ToArray()) })",
+        "}",
+        "$json = ConvertTo-Json -InputObject @($results.ToArray()) -Compress -Depth 5",
+        "[System.IO.File]::WriteAllText($env:AGY_TEST_BATCH_RESULTS, $json, $utf8NoBom)",
+        "exit 0",
+      ].join("\n");
+      const encodedBatchCommand = Buffer.from(batchScript, "utf16le").toString("base64");
+
+      interface BatchCaseResult {
+        name: string;
+        code: number;
+        output: string;
+      }
+
+      for (const bin of psCandidates) {
         const baseFlags =
           process.platform === "win32"
             ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
             : ["-NoProfile", "-NonInteractive"];
+        const resultsPath = path.join(psSandbox, `ps-safety-batch-results-${bin.replace(/[^a-z0-9]/gi, "_")}.json`);
+        await fs.rm(resultsPath, { force: true });
+
+        const batchRes = spawnSync(bin, [...baseFlags, "-EncodedCommand", encodedBatchCommand], {
+          cwd: project,
+          env: buildPsEnv({
+            AGY_TEST_BATCH_CONFIG: configPath,
+            AGY_TEST_BATCH_RESULTS: resultsPath,
+          }),
+          encoding: "utf8",
+        });
+        if ((batchRes.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+        assert.equal(batchRes.error, undefined, `${bin} spawn failed: ${String(batchRes.error)}`);
+        assert.equal(
+          batchRes.status,
+          0,
+          `${bin} failed to parse or execute install.ps1 safety batch: ${batchRes.stderr}\n${batchRes.stdout}`,
+        );
+        availableBins.push(bin);
+
+        const parsed = JSON.parse(await fs.readFile(resultsPath, "utf8")) as BatchCaseResult[];
+        assert.ok(Array.isArray(parsed), `${bin}: expected JSON array from safety batch runner`);
+        const byName = new Map<string, BatchCaseResult>(parsed.map((item) => [item.name, item]));
 
         // 1. Piped `irm | iex` inside decoy CWD must NEVER execute decoy scripts/install.mjs
-        const pipedRes = spawnSync(
-          bin,
-          [
-            ...baseFlags,
-            "-Command",
-            "$src = Get-Content -LiteralPath $env:AGY_TEST_PS1_PATH -Raw; Invoke-Expression $src",
-          ],
-          {
-            cwd: project,
-            env: buildPsEnv({ AGY_TEST_PS1_PATH: INSTALL_PS1 }),
-            encoding: "utf8",
-          },
-        );
-        const pipedCombined = `${pipedRes.stdout}\n${pipedRes.stderr}`;
-        assert.doesNotMatch(pipedCombined, /DECOY_EXECUTED/, `${bin}: piped iex executed CWD decoy`);
-        assert.match(pipedCombined, /REMOTE_CLONE_ATTEMPT/, `${bin}: piped iex did not reach remote clone`);
+        const piped = byName.get("piped-iex");
+        assert.ok(piped, `${bin}: missing batch result for piped-iex`);
+        assert.doesNotMatch(piped.output, /DECOY_EXECUTED/, `${bin}: piped iex executed CWD decoy`);
+        assert.match(piped.output, /REMOTE_CLONE_ATTEMPT/, `${bin}: piped iex did not reach remote clone`);
 
         // 2. Explicit local file invocation from another CWD executes sibling scripts/install.mjs
-        await fs.writeFile(
-          path.join(localRepo, "plugin.json"),
-          JSON.stringify({ name: "agy-fast" }),
-          "utf8",
-        );
-        const localRes = spawnSync(
-          bin,
-          [...baseFlags, "-File", path.join(localRepo, "install.ps1"), "doctor"],
-          {
-            cwd: project,
-            env: buildPsEnv(),
-            encoding: "utf8",
-          },
-        );
-        assert.equal(localRes.status, 0, `${bin}: local install.ps1 failed: ${localRes.stderr}`);
-        assert.match(localRes.stdout, /LOCAL_INSTALLER doctor/);
-        assert.doesNotMatch(`${localRes.stdout}\n${localRes.stderr}`, /REMOTE_CLONE_ATTEMPT/);
+        const local = byName.get("local-doctor");
+        assert.ok(local, `${bin}: missing batch result for local-doctor`);
+        assert.equal(local.code, 0, `${bin}: local install.ps1 failed: ${local.output}`);
+        assert.match(local.output, /LOCAL_INSTALLER doctor/);
+        assert.doesNotMatch(local.output, /REMOTE_CLONE_ATTEMPT/);
 
         // 3. Foreign / array-coercion / single-element-array / key-or-value case-mismatch manifests reject local execution
-        const invalidManifests = [
-          JSON.stringify({ name: "other" }),
-          JSON.stringify({ name: ["agy-fast", "evil"] }),
-          JSON.stringify([{ name: "agy-fast" }]),
-          JSON.stringify({ name: "AGY-FAST" }),
-          JSON.stringify({ Name: "agy-fast" }),
-        ];
-        for (const badJson of invalidManifests) {
-          await fs.writeFile(path.join(localRepo, "plugin.json"), badJson, "utf8");
-          const badRes = spawnSync(
-            bin,
-            [...baseFlags, "-File", path.join(localRepo, "install.ps1")],
-            {
-              cwd: project,
-              env: buildPsEnv(),
-              encoding: "utf8",
-            },
+        for (let idx = 0; idx < invalidManifests.length; idx++) {
+          const badJson = invalidManifests[idx]!;
+          const bad = byName.get(`invalid-${idx}`);
+          assert.ok(bad, `${bin}: missing batch result for invalid-${idx}`);
+          assert.equal(
+            bad.code,
+            19,
+            `${bin}: expected stub git exit 19 for ${badJson}, got ${bad.code}: ${bad.output}`,
           );
-          const badCombined = `${badRes.stdout}\n${badRes.stderr}`;
-          assert.equal(badRes.status, 19, `${bin}: expected stub git exit 19 for ${badJson}, got ${badRes.status}: ${badCombined}`);
-          assert.match(badCombined, /REMOTE_CLONE_ATTEMPT/, `${bin}: expected remote clone for ${badJson}`);
-          assert.doesNotMatch(badCombined, /LOCAL_INSTALLER/, `${bin}: executed local installer for ${badJson}`);
+          assert.match(bad.output, /REMOTE_CLONE_ATTEMPT/, `${bin}: expected remote clone for ${badJson}`);
+          assert.doesNotMatch(bad.output, /LOCAL_INSTALLER/, `${bin}: executed local installer for ${badJson}`);
         }
 
         // 4. Rejects dash-prefixed AGY_FAST_REPO before invoking git
-        const dashRepoRes = spawnSync(
-          bin,
-          [...baseFlags, "-File", path.join(localRepo, "install.ps1")],
-          {
-            cwd: project,
-            env: buildPsEnv({ AGY_FAST_REPO: "--upload-pack=evil" }),
-            encoding: "utf8",
-          },
-        );
-        const dashCombined = `${dashRepoRes.stdout}\n${dashRepoRes.stderr}`;
-        assert.equal(dashRepoRes.status, 1, `${bin}: expected exit 1 for dash-prefixed repo`);
-        assert.match(dashCombined, /must not start with '-'/);
-        assert.doesNotMatch(dashCombined, /REMOTE_CLONE_ATTEMPT/);
+        const dash = byName.get("dash-repo");
+        assert.ok(dash, `${bin}: missing batch result for dash-repo`);
+        assert.equal(dash.code, 1, `${bin}: expected exit 1 for dash-prefixed repo`);
+        assert.match(dash.output, /must not start with '-'/);
+        assert.doesNotMatch(dash.output, /REMOTE_CLONE_ATTEMPT/);
       }
     } finally {
       await fs.rm(psSandbox, { recursive: true, force: true });
+    }
+
+    if (process.platform === "win32") {
+      assert.ok(
+        availableBins.includes("powershell.exe"),
+        "Expected Windows PowerShell 5.1 (powershell.exe) to be exercised on Windows",
+      );
     }
   });
 
