@@ -1242,7 +1242,15 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".ruff_cache",
   ".gradle",
   ".idea",
-  "vendor"
+  "vendor",
+  "Library",
+  "Temp",
+  "Obj",
+  "Logs",
+  "UserSettings",
+  ".repos",
+  ".rejke",
+  ".worktrees"
 ]);
 function detectUtf16Bom(buf) {
   if (buf.length < 2) return null;

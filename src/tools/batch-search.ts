@@ -2263,9 +2263,20 @@ async function runGlobQuery(
   const unignoreGitignoreDir = !pattern.startsWith("!")
     ? (dirName: string) => globTargetsDir(pattern, dirName)
     : undefined;
+  let ignoreDirs: Set<string> | undefined;
+  if (!pattern.startsWith("!")) {
+    const targeted = [...DEFAULT_IGNORE_DIRS].filter((dir) =>
+      globTargetsDir(pattern, dir),
+    );
+    if (targeted.length > 0) {
+      ignoreDirs = new Set(DEFAULT_IGNORE_DIRS);
+      for (const dir of targeted) ignoreDirs.delete(dir);
+    }
+  }
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
+    ignoreDirs,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
@@ -2303,6 +2314,7 @@ async function runGlobQuery(
     const fallbackWalked = await walkFiles(searchRoot, {
       maxFiles: scanLimit,
       includeHidden,
+      ignoreDirs,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
@@ -2372,11 +2384,22 @@ async function runFuzzyQuery(
     rawGlob && !globNegated
       ? (dirName: string) => globTargetsDir(rawGlob, dirName)
       : undefined;
+  let ignoreDirs: Set<string> | undefined;
+  if (rawGlob && !globNegated) {
+    const targeted = [...DEFAULT_IGNORE_DIRS].filter((dir) =>
+      globTargetsDir(rawGlob, dir),
+    );
+    if (targeted.length > 0) {
+      ignoreDirs = new Set(DEFAULT_IGNORE_DIRS);
+      for (const dir of targeted) ignoreDirs.delete(dir);
+    }
+  }
   const walked = isFileTarget
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
     : await walkFiles(searchRoot, {
         maxFiles: 8000,
         includeHidden,
+        ignoreDirs,
         fileFilter: matchesCandidate,
         fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
         timeoutMs: walkRemainingMs,

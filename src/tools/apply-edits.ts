@@ -74,6 +74,7 @@ export interface ApplyEditsInput {
   verify?: string | VerifySpec;
   verifyCommands?: Array<string | CheckCommandSpec>;
   verifyFailFast?: boolean;
+  verifyConcurrency?: number;
   verifyTimeoutSec?: number;
   maxVerifyChars?: number;
 }
@@ -2514,6 +2515,27 @@ export async function runApplyEdits(
     };
   }
 
+  let validatedVerifyConcurrency: number | undefined;
+  const rawVerifyConcurrency =
+    (input.verifyConcurrency as unknown) === null ? undefined : input.verifyConcurrency;
+  if (rawVerifyConcurrency !== undefined) {
+    if (
+      typeof rawVerifyConcurrency !== "number" ||
+      !Number.isInteger(rawVerifyConcurrency) ||
+      rawVerifyConcurrency < 1 ||
+      rawVerifyConcurrency > 8
+    ) {
+      return {
+        text: withValidationExample(
+          "Validation failed (0 files modified):\n- 'verifyConcurrency' must be an integer between 1 and 8.",
+          TOOL_VALIDATION_EXAMPLES.apply_edits,
+        ),
+        isError: true,
+      };
+    }
+    validatedVerifyConcurrency = rawVerifyConcurrency;
+  }
+
   let validatedVerifyCommands: CheckCommandSpec[] | null = null;
   const rawVerifyCommands =
     (input.verifyCommands as unknown) === null ? undefined : input.verifyCommands;
@@ -3366,9 +3388,9 @@ export async function runApplyEdits(
       cwd: baseCwd,
       commands: validatedVerifyCommands,
       failFast: useFailFast,
-      // When failFast is active, execute sequentially so a later check never runs
-      // with side effects if an earlier check fails.
-      ...(useFailFast ? { concurrency: 1 } : {}),
+      ...(validatedVerifyConcurrency !== undefined
+        ? { concurrency: validatedVerifyConcurrency }
+        : {}),
       outputMode: "compact",
       ...(rawTimeoutSec !== undefined ? { timeoutSec: rawTimeoutSec } : {}),
       maxChars: checkBudget,

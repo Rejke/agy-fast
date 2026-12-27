@@ -3692,7 +3692,7 @@ describe("apply_edits", () => {
     const elapsedMs = Date.now() - t0;
     assert.equal(failRes.isError, true);
     assert.match(failRes.text, /VC_BOOM/);
-    assert.match(failRes.text, /\[SKIPPED\] slow.*skipped \(failFast\)/);
+    assert.match(failRes.text, /\[(?:CANCELLED \d+ms|SKIPPED)\] slow.*(?:cancelled|skipped) \(failFast\)/);
     assert.doesNotMatch(failRes.text, /^SLOW_DONE$/m);
     assert.ok(elapsedMs < 1500, `Expected failFast abort <1500ms, took ${elapsedMs}ms`);
 
@@ -3722,11 +3722,12 @@ describe("apply_edits", () => {
     assert.equal(oneSidedRes.isError, true);
     assert.match(await fs.readFile(path.join(subDir, "admin.ts"), "utf8"), /ADMIN_SETTING = 0;/);
 
-    // 6. Regression (C3): verifyCommands with default verifyFailFast runs sequentially (check-2 never runs!)
+    // 6. Explicit verifyConcurrency: 1 with verifyFailFast runs strictly sequentially (check-2 never runs!)
     const markerFile = path.join(subDir, "seq-marker.txt");
     const seqFailRes = await runApplyEdits({
       cwd: subDir,
       edits: [{ path: "created.mjs", create: "export const tag = 'v3';\n", overwrite: true }],
+      verifyConcurrency: 1,
       verifyCommands: [
         { name: "first", command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => process.exit(1), 100)"` },
         { name: "second", command: `${JSON.stringify(process.execPath)} -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"` },
@@ -3735,6 +3736,34 @@ describe("apply_edits", () => {
     assert.equal(seqFailRes.isError, true);
     assert.match(seqFailRes.text, /\[SKIPPED\] second.*skipped \(failFast\)/);
     await assert.rejects(fs.access(markerFile));
+
+    // 6b. Default verifyCommands under default verifyFailFast runs in parallel (3x500ms << 1500ms)
+    const sleep500 = `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('PAR_OK'), 500)"`;
+    const tPar = Date.now();
+    const parRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [{ path: "created.mjs", create: "export const tag = 'v4';\n", overwrite: true }],
+      verifyCommands: [
+        { name: "p1", command: sleep500 },
+        { name: "p2", command: sleep500 },
+        { name: "p3", command: sleep500 },
+      ],
+    });
+    const parElapsedMs = Date.now() - tPar;
+    assert.equal(parRes.isError, false, parRes.text);
+    assert.match(parRes.text, /Checks: 3\/3 passed/);
+    assert.ok(parElapsedMs < 1350, `Expected parallel 3x500ms verifyCommands <1350ms, took ${parElapsedMs}ms`);
+
+    // 6c. Validation rejects invalid verifyConcurrency without modifying files
+    const badConcRes = await runApplyEdits({
+      cwd: subDir,
+      edits: [{ path: "created.mjs", create: "export const tag = 'bad';\n", overwrite: true }],
+      verifyConcurrency: 0,
+      verifyCommands: [{ command: "echo ok" }],
+    });
+    assert.equal(badConcRes.isError, true);
+    assert.match(badConcRes.text, /'verifyConcurrency' must be an integer between 1 and 8/);
+    assert.match(await fs.readFile(path.join(subDir, "created.mjs"), "utf8"), /v4/);
 
     // 7. Regression (MED): overlap snippet centers on actual overlap line (L190) even for L1-200 vs L190-220
     const bigOv = Array.from({ length: 240 }, (_, i) => `const ov_${i + 1} = ${i + 1};`);
