@@ -6119,6 +6119,460 @@ function detectWatchModeHint(command) {
   }
   return null;
 }
+var POLLING_SLEEP_THRESHOLD_SEC = 15;
+var SHELL_PREFIX_KEYWORDS = /* @__PURE__ */ new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "do",
+  "fi",
+  "!",
+  "{"
+]);
+var SUBSHELL_COMMAND_RUNNERS = /* @__PURE__ */ new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "ash",
+  "fish"
+]);
+var POWERSHELL_RUNNERS = /* @__PURE__ */ new Set(["pwsh", "powershell"]);
+var GNU_TIMEOUT_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-k",
+  "--kill-after",
+  "-s",
+  "--signal"
+]);
+var NICE_VALUE_FLAGS = /* @__PURE__ */ new Set(["-n", "--adjustment"]);
+var STDBUF_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-i",
+  "--input",
+  "-o",
+  "--output",
+  "-e",
+  "--error"
+]);
+var SUDO_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-u",
+  "--user",
+  "-g",
+  "--group",
+  "-h",
+  "--host",
+  "-p",
+  "--prompt",
+  "-C",
+  "--close-from",
+  "-D",
+  "--chdir",
+  "-R",
+  "--chroot",
+  "-T",
+  "--command-timeout"
+]);
+function parseSleepDurationSec(raw) {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === "inf" || trimmed === "infinity") {
+    return Number.POSITIVE_INFINITY;
+  }
+  const m = /^(\d+(?:\.\d+)?|\.\d+)(s|m|h|d)?$/.exec(trimmed);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 0) return null;
+  const unit = m[2] ?? "s";
+  switch (unit) {
+    case "m":
+      return n * 60;
+    case "h":
+      return n * 3600;
+    case "d":
+      return n * 86400;
+    default:
+      return n;
+  }
+}
+function parseSleepArgsSec(head, args) {
+  for (const tok of args) {
+    if (!tok.wasFullyQuoted) {
+      const lower = tok.value.toLowerCase();
+      if (lower === "--help" || tok.value === "-h" || lower === "--version") {
+        return { isHelp: true, seconds: null };
+      }
+    }
+  }
+  if (head === "usleep") {
+    for (const tok of args) {
+      if (tok.value === "--") continue;
+      const n = Number(tok.value);
+      if (Number.isFinite(n) && n >= 0) return { isHelp: false, seconds: n / 1e6 };
+    }
+    return { isHelp: false, seconds: null };
+  }
+  if (head === "start-sleep") {
+    let seenAny2 = false;
+    let total2 = 0;
+    for (let i = 0; i < args.length; i++) {
+      const val = args[i].value;
+      const lower = val.toLowerCase();
+      if (lower === "-seconds" || lower === "-s") {
+        const next = args[i + 1]?.value;
+        if (next !== void 0) {
+          const sec2 = parseSleepDurationSec(next);
+          if (sec2 !== null) {
+            total2 += sec2;
+            seenAny2 = true;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (lower === "-milliseconds" || lower === "-m") {
+        const next = args[i + 1]?.value;
+        if (next !== void 0) {
+          const n = Number(next);
+          if (Number.isFinite(n) && n >= 0) {
+            total2 += n / 1e3;
+            seenAny2 = true;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (lower.startsWith("-")) continue;
+      const sec = parseSleepDurationSec(val);
+      if (sec !== null) {
+        total2 += sec;
+        seenAny2 = true;
+      }
+    }
+    return { isHelp: false, seconds: seenAny2 ? total2 : null };
+  }
+  let seenAny = false;
+  let total = 0;
+  let pastDoubleDash = false;
+  for (const tok of args) {
+    const val = tok.value;
+    if (!pastDoubleDash && val === "--" && !tok.wasFullyQuoted) {
+      pastDoubleDash = true;
+      continue;
+    }
+    if (!pastDoubleDash && val.startsWith("-") && val !== "-") continue;
+    const sec = parseSleepDurationSec(val);
+    if (sec !== null) {
+      total += sec;
+      seenAny = true;
+    }
+  }
+  return { isHelp: false, seconds: seenAny ? total : null };
+}
+function stripOuterBracesFromTokens(tokens) {
+  const out = [];
+  for (const tok of tokens) {
+    if (tok.wasFullyQuoted) {
+      out.push(tok);
+      continue;
+    }
+    let val = tok.value;
+    while (val.length > 1 && val.startsWith("{")) {
+      out.push({ value: "{", wasFullyQuoted: false });
+      val = val.slice(1);
+    }
+    let trailingClose = 0;
+    while (val.length > 1 && val.endsWith("}")) {
+      trailingClose++;
+      val = val.slice(0, -1);
+    }
+    if (val) out.push({ value: val, wasFullyQuoted: false });
+    for (let k = 0; k < trailingClose; k++) {
+      out.push({ value: "}", wasFullyQuoted: false });
+    }
+  }
+  return out;
+}
+function unwrapPollingCommand(tokens) {
+  let current = tokens;
+  for (let depth = 0; depth < 8 && current.length > 0; depth++) {
+    const base = unwrapSegmentCommand(current);
+    if (!base) return null;
+    const { head, args } = base;
+    if (head === "command" || head === "builtin" || head === "exec" || head === "nohup") {
+      const nextIdx = skipRunnerFlags(args, 0, /* @__PURE__ */ new Set());
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    if (head === "nice") {
+      const nextIdx = skipRunnerFlags(args, 0, NICE_VALUE_FLAGS);
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    if (head === "stdbuf") {
+      const nextIdx = skipRunnerFlags(args, 0, STDBUF_VALUE_FLAGS);
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    if (head === "sudo") {
+      const nextIdx = skipRunnerFlags(args, 0, SUDO_VALUE_FLAGS);
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    return base;
+  }
+  return unwrapSegmentCommand(current);
+}
+function extractSubshellInlineScript(args) {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (tok.wasFullyQuoted) return null;
+    const val = tok.value;
+    if (val === "--") return null;
+    if (val === "-o" || val === "+o") {
+      i++;
+      continue;
+    }
+    if (val === "-c" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(val)) {
+      const scriptTok = args[i + 1];
+      return scriptTok ? scriptTok.value : null;
+    }
+    if (!val.startsWith("-") && !val.startsWith("+")) {
+      return null;
+    }
+  }
+  return null;
+}
+function extractPowerShellInlineScript(args) {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (tok.wasFullyQuoted) continue;
+    const lower = tok.value.toLowerCase();
+    if (lower === "-command" || lower === "-c" || lower === "/c") {
+      if (i + 1 >= args.length) return null;
+      return args.slice(i + 1).map((t) => t.value).join(" ");
+    }
+  }
+  return null;
+}
+function inspectCommandForPolling(command, depth, inTimeoutSec, outerLoopDepth) {
+  if (depth > 4) return null;
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const unwrapped = unwrapTrivialWindowsPowerShellCommand(trimmed);
+  const effective = unwrapped !== trimmed ? unwrapped : extractExplicitWindowsPowerShellInvocation(trimmed)?.script ?? trimmed;
+  if (effective !== trimmed) {
+    return inspectCommandForPolling(effective, depth + 1, inTimeoutSec, outerLoopDepth);
+  }
+  const segments = splitShellSegments(effective);
+  let loopDepth = outerLoopDepth;
+  let inUntilLoop = false;
+  let standaloneSleepSec = 0;
+  const inspectInvocation = (tokens, curLoopDepth, curTimeoutSec) => {
+    const unwrappedCmd = unwrapPollingCommand(tokens);
+    if (!unwrappedCmd) return null;
+    const { head, args } = unwrappedCmd;
+    if (head === "timeout") {
+      for (let i = 0; i < args.length; i++) {
+        const val = args[i].value;
+        const inlineT = /^\/t[:=](\d+(?:\.\d+)?)$/i.exec(val);
+        if (inlineT) {
+          const sec = Number(inlineT[1]);
+          if (curLoopDepth > 0) {
+            return { kind: "polling_loop", reason: "shell loop with timeout /t wait" };
+          }
+          if (Number.isFinite(sec)) {
+            standaloneSleepSec += sec;
+            if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+              return {
+                kind: "long_sleep",
+                reason: `standalone timeout /t (${Math.round(standaloneSleepSec)}s >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`
+              };
+            }
+          }
+          return null;
+        }
+        if (/^\/t$/i.test(val) && i + 1 < args.length) {
+          const sec = parseSleepDurationSec(args[i + 1].value);
+          if (curLoopDepth > 0) {
+            return { kind: "polling_loop", reason: "shell loop with timeout /t wait" };
+          }
+          if (sec !== null) {
+            standaloneSleepSec += sec;
+            if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+              return {
+                kind: "long_sleep",
+                reason: `standalone timeout /t (${Math.round(standaloneSleepSec)}s >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`
+              };
+            }
+          }
+          return null;
+        }
+      }
+      const durIdx = skipRunnerFlags(args, 0, GNU_TIMEOUT_VALUE_FLAGS);
+      if (durIdx < args.length) {
+        const durSec = parseSleepDurationSec(args[durIdx].value);
+        const rest = args.slice(durIdx + 1);
+        if (rest.length === 0) {
+          if (durSec !== null) {
+            if (curLoopDepth > 0) {
+              return { kind: "polling_loop", reason: "shell loop with timeout wait" };
+            }
+            standaloneSleepSec += durSec;
+            if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+              return {
+                kind: "long_sleep",
+                reason: `standalone timeout (${Math.round(standaloneSleepSec)}s >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`
+              };
+            }
+          }
+          return null;
+        }
+        const nextTimeout = durSec !== null ? Math.max(curTimeoutSec ?? 0, durSec) : curTimeoutSec;
+        return inspectInvocation(rest, curLoopDepth, nextTimeout);
+      }
+      return null;
+    }
+    if (SUBSHELL_COMMAND_RUNNERS.has(head)) {
+      const script = extractSubshellInlineScript(args);
+      if (script) {
+        return inspectCommandForPolling(script, depth + 1, curTimeoutSec, curLoopDepth);
+      }
+      return null;
+    }
+    if (POWERSHELL_RUNNERS.has(head)) {
+      const script = extractPowerShellInlineScript(args);
+      if (script) {
+        return inspectCommandForPolling(script, depth + 1, curTimeoutSec, curLoopDepth);
+      }
+      return null;
+    }
+    if (head === "sleep" || head === "start-sleep" || head === "usleep") {
+      const parsed = parseSleepArgsSec(head, args);
+      if (parsed.isHelp) return null;
+      if (curLoopDepth > 0) {
+        return {
+          kind: "polling_loop",
+          reason: `shell loop containing ${head}`
+        };
+      }
+      if (parsed.seconds !== null) {
+        standaloneSleepSec += parsed.seconds;
+        if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+          const shown = Number.isFinite(standaloneSleepSec) ? `${Math.round(standaloneSleepSec)}s` : "infinity";
+          return {
+            kind: "long_sleep",
+            reason: `standalone ${head} (${shown} >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`
+          };
+        }
+      }
+      return null;
+    }
+    return null;
+  };
+  for (const rawSegment of segments) {
+    const segment = stripOuterBracesFromTokens(rawSegment);
+    let idx = 0;
+    let skipRestOfSegment = false;
+    while (idx < segment.length) {
+      const tok = segment[idx];
+      if (tok.wasFullyQuoted) break;
+      const lower = tok.value.toLowerCase();
+      if (lower === "for") {
+        loopDepth++;
+        skipRestOfSegment = true;
+        break;
+      }
+      if (lower === "while") {
+        loopDepth++;
+        idx++;
+        continue;
+      }
+      if (lower === "until") {
+        loopDepth++;
+        inUntilLoop = true;
+        idx++;
+        continue;
+      }
+      if (lower === "done" || lower === "}") {
+        if (inUntilLoop && inTimeoutSec !== null && inTimeoutSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+          return {
+            kind: "polling_loop",
+            reason: "timeout + until polling loop"
+          };
+        }
+        loopDepth = Math.max(outerLoopDepth, loopDepth - 1);
+        if (loopDepth === outerLoopDepth) {
+          inUntilLoop = false;
+        }
+        idx++;
+        continue;
+      }
+      if (lower === "time") {
+        idx++;
+        if (idx < segment.length && !segment[idx].wasFullyQuoted && segment[idx].value === "-p") {
+          idx++;
+        }
+        continue;
+      }
+      if (SHELL_PREFIX_KEYWORDS.has(lower)) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+    if (skipRestOfSegment || idx >= segment.length) continue;
+    let endIdx = segment.length;
+    let trailingCloses = 0;
+    while (endIdx > idx) {
+      const tail = segment[endIdx - 1];
+      if (!tail.wasFullyQuoted && (tail.value === "}" || tail.value.toLowerCase() === "done")) {
+        trailingCloses++;
+        endIdx--;
+      } else {
+        break;
+      }
+    }
+    if (endIdx > idx) {
+      const hit = inspectInvocation(segment.slice(idx, endIdx), loopDepth, inTimeoutSec);
+      if (hit) return hit;
+    }
+    if (trailingCloses > 0) {
+      if (inUntilLoop && inTimeoutSec !== null && inTimeoutSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+        return {
+          kind: "polling_loop",
+          reason: "timeout + until polling loop"
+        };
+      }
+      loopDepth = Math.max(outerLoopDepth, loopDepth - trailingCloses);
+      if (loopDepth === outerLoopDepth) {
+        inUntilLoop = false;
+      }
+    }
+  }
+  if (inUntilLoop && inTimeoutSec !== null && inTimeoutSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+    return {
+      kind: "polling_loop",
+      reason: "timeout + until polling loop"
+    };
+  }
+  return null;
+}
+function detectPollingLoopCommand(command) {
+  return inspectCommandForPolling(command, 0, null, 0);
+}
 function buildNonInteractiveCheckEnv(baseEnv, platform = process.platform) {
   const effectiveBase = baseEnv === void 0 || baseEnv === process.env ? buildSpawnEnv(process.env, platform) : baseEnv;
   const result = { ...effectiveBase };
@@ -7551,6 +8005,13 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     };
   }
   const failFast = input.failFast === true;
+  if (input.allowPolling !== void 0 && input.allowPolling !== null && typeof input.allowPolling !== "boolean") {
+    return {
+      text: "Error: 'allowPolling' must be a boolean.",
+      isError: true
+    };
+  }
+  const allowPolling = input.allowPolling === true;
   const rawOutputMode = input.outputMode === null || input.outputMode === "" ? void 0 : input.outputMode;
   if (rawOutputMode !== void 0 && rawOutputMode !== "compact" && rawOutputMode !== "full") {
     return {
@@ -7616,6 +8077,25 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1e3
     });
+  }
+  if (!allowPolling) {
+    const blocked = [];
+    for (const spec of normalized) {
+      const detected = detectPollingLoopCommand(spec.command);
+      if (detected) {
+        blocked.push(`- commands[${spec.index}] (${spec.name}): ${detected.reason}`);
+      }
+    }
+    if (blocked.length > 0) {
+      return {
+        text: [
+          `Refusing to run a shell sleep/polling loop inside run_checks (wastes up to ${MCP_CALL_BUDGET_SEC}s of MCP call budget):`,
+          ...blocked,
+          "Use event-driven waits or a background run_command with completion notifications/timers instead. Pass allowPolling: true only if a short bounded wait is unavoidable."
+        ].join("\n"),
+        isError: true
+      };
+    }
   }
   const safeBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? Math.max(100, Math.trunc(budgetMs)) : MCP_CALL_BUDGET_SEC * 1e3;
   const wallStart = performance.now();
@@ -26547,6 +27027,7 @@ function createAgyFastServer(options = {}) {
             timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
             outputMode: { type: "string", enum: ["compact", "full"] },
             failFast: { type: "boolean" },
+            allowPolling: { type: "boolean" },
             maxChars: { type: "integer", minimum: 500, maximum: 9600 }
           },
           required: ["commands"]

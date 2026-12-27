@@ -747,6 +747,7 @@ export function createAgyFastServer(
           timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
           outputMode: { type: "string", enum: ["compact", "full"] },
           failFast: { type: "boolean" },
+          allowPolling: { type: "boolean" },
           maxChars: { type: "integer", minimum: 500, maximum: 9600 },
         },
         required: ["commands"],

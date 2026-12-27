@@ -12,6 +12,7 @@ import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import {
   MCP_CALL_BUDGET_SEC,
   buildNonInteractiveCheckEnv,
+  detectPollingLoopCommand,
   detectWatchModeHint,
   detectWindowsCmdSingleQuoteHint,
   runShellCommandAsync,
@@ -52,6 +53,7 @@ export interface RunChecksInput {
   outputMode?: "compact" | "full";
   maxChars?: number;
   failFast?: boolean;
+  allowPolling?: boolean;
 }
 
 interface NormalizedCommand {
@@ -376,6 +378,18 @@ export async function runChecks(
   }
   const failFast = input.failFast === true;
 
+  if (
+    input.allowPolling !== undefined &&
+    (input.allowPolling as unknown) !== null &&
+    typeof input.allowPolling !== "boolean"
+  ) {
+    return {
+      text: "Error: 'allowPolling' must be a boolean.",
+      isError: true,
+    };
+  }
+  const allowPolling = input.allowPolling === true;
+
   const rawOutputMode = (input.outputMode as unknown) === null || (input.outputMode as unknown) === ""
     ? undefined
     : input.outputMode;
@@ -446,6 +460,26 @@ export async function runChecks(
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1000,
     });
+  }
+
+  if (!allowPolling) {
+    const blocked: string[] = [];
+    for (const spec of normalized) {
+      const detected = detectPollingLoopCommand(spec.command);
+      if (detected) {
+        blocked.push(`- commands[${spec.index}] (${spec.name}): ${detected.reason}`);
+      }
+    }
+    if (blocked.length > 0) {
+      return {
+        text: [
+          `Refusing to run a shell sleep/polling loop inside run_checks (wastes up to ${MCP_CALL_BUDGET_SEC}s of MCP call budget):`,
+          ...blocked,
+          "Use event-driven waits or a background run_command with completion notifications/timers instead. Pass allowPolling: true only if a short bounded wait is unavoidable.",
+        ].join("\n"),
+        isError: true,
+      };
+    }
   }
 
   const safeBudgetMs =

@@ -4043,6 +4043,551 @@ export function detectWatchModeHint(command: string): string | null {
   return null;
 }
 
+export const POLLING_SLEEP_THRESHOLD_SEC = 15;
+
+export interface PollingLoopDetection {
+  kind: "polling_loop" | "long_sleep";
+  reason: string;
+}
+
+const SHELL_PREFIX_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "do",
+  "fi",
+  "!",
+  "{",
+]);
+
+const SUBSHELL_COMMAND_RUNNERS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "ash",
+  "fish",
+]);
+
+const POWERSHELL_RUNNERS = new Set(["pwsh", "powershell"]);
+
+const GNU_TIMEOUT_VALUE_FLAGS = new Set([
+  "-k",
+  "--kill-after",
+  "-s",
+  "--signal",
+]);
+
+const NICE_VALUE_FLAGS = new Set(["-n", "--adjustment"]);
+
+const STDBUF_VALUE_FLAGS = new Set([
+  "-i",
+  "--input",
+  "-o",
+  "--output",
+  "-e",
+  "--error",
+]);
+
+const SUDO_VALUE_FLAGS = new Set([
+  "-u",
+  "--user",
+  "-g",
+  "--group",
+  "-h",
+  "--host",
+  "-p",
+  "--prompt",
+  "-C",
+  "--close-from",
+  "-D",
+  "--chdir",
+  "-R",
+  "--chroot",
+  "-T",
+  "--command-timeout",
+]);
+
+function parseSleepDurationSec(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === "inf" || trimmed === "infinity") {
+    return Number.POSITIVE_INFINITY;
+  }
+  const m = /^(\d+(?:\.\d+)?|\.\d+)(s|m|h|d)?$/.exec(trimmed);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 0) return null;
+  const unit = m[2] ?? "s";
+  switch (unit) {
+    case "m":
+      return n * 60;
+    case "h":
+      return n * 3600;
+    case "d":
+      return n * 86400;
+    default:
+      return n;
+  }
+}
+
+function parseSleepArgsSec(head: string, args: ShellToken[]): { isHelp: boolean; seconds: number | null } {
+  for (const tok of args) {
+    if (!tok.wasFullyQuoted) {
+      const lower = tok.value.toLowerCase();
+      if (lower === "--help" || tok.value === "-h" || lower === "--version") {
+        return { isHelp: true, seconds: null };
+      }
+    }
+  }
+
+  if (head === "usleep") {
+    for (const tok of args) {
+      if (tok.value === "--") continue;
+      const n = Number(tok.value);
+      if (Number.isFinite(n) && n >= 0) return { isHelp: false, seconds: n / 1_000_000 };
+    }
+    return { isHelp: false, seconds: null };
+  }
+
+  if (head === "start-sleep") {
+    let seenAny = false;
+    let total = 0;
+    for (let i = 0; i < args.length; i++) {
+      const val = args[i]!.value;
+      const lower = val.toLowerCase();
+      if (lower === "-seconds" || lower === "-s") {
+        const next = args[i + 1]?.value;
+        if (next !== undefined) {
+          const sec = parseSleepDurationSec(next);
+          if (sec !== null) {
+            total += sec;
+            seenAny = true;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (lower === "-milliseconds" || lower === "-m") {
+        const next = args[i + 1]?.value;
+        if (next !== undefined) {
+          const n = Number(next);
+          if (Number.isFinite(n) && n >= 0) {
+            total += n / 1000;
+            seenAny = true;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (lower.startsWith("-")) continue;
+      const sec = parseSleepDurationSec(val);
+      if (sec !== null) {
+        total += sec;
+        seenAny = true;
+      }
+    }
+    return { isHelp: false, seconds: seenAny ? total : null };
+  }
+
+  // POSIX / GNU `sleep DURATION...`
+  let seenAny = false;
+  let total = 0;
+  let pastDoubleDash = false;
+  for (const tok of args) {
+    const val = tok.value;
+    if (!pastDoubleDash && val === "--" && !tok.wasFullyQuoted) {
+      pastDoubleDash = true;
+      continue;
+    }
+    if (!pastDoubleDash && val.startsWith("-") && val !== "-") continue;
+    const sec = parseSleepDurationSec(val);
+    if (sec !== null) {
+      total += sec;
+      seenAny = true;
+    }
+  }
+  return { isHelp: false, seconds: seenAny ? total : null };
+}
+
+function stripOuterBracesFromTokens(tokens: ShellToken[]): ShellToken[] {
+  const out: ShellToken[] = [];
+  for (const tok of tokens) {
+    if (tok.wasFullyQuoted) {
+      out.push(tok);
+      continue;
+    }
+    let val = tok.value;
+    while (val.length > 1 && val.startsWith("{")) {
+      out.push({ value: "{", wasFullyQuoted: false });
+      val = val.slice(1);
+    }
+    let trailingClose = 0;
+    while (val.length > 1 && val.endsWith("}")) {
+      trailingClose++;
+      val = val.slice(0, -1);
+    }
+    if (val) out.push({ value: val, wasFullyQuoted: false });
+    for (let k = 0; k < trailingClose; k++) {
+      out.push({ value: "}", wasFullyQuoted: false });
+    }
+  }
+  return out;
+}
+
+function unwrapPollingCommand(
+  tokens: ShellToken[],
+): { head: string; args: ShellToken[] } | null {
+  let current = tokens;
+  for (let depth = 0; depth < 8 && current.length > 0; depth++) {
+    const base = unwrapSegmentCommand(current);
+    if (!base) return null;
+    const { head, args } = base;
+    if (head === "command" || head === "builtin" || head === "exec" || head === "nohup") {
+      const nextIdx = skipRunnerFlags(args, 0, new Set());
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    if (head === "nice") {
+      const nextIdx = skipRunnerFlags(args, 0, NICE_VALUE_FLAGS);
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    if (head === "stdbuf") {
+      const nextIdx = skipRunnerFlags(args, 0, STDBUF_VALUE_FLAGS);
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    if (head === "sudo") {
+      const nextIdx = skipRunnerFlags(args, 0, SUDO_VALUE_FLAGS);
+      if (nextIdx < args.length) {
+        current = args.slice(nextIdx);
+        continue;
+      }
+      return base;
+    }
+    return base;
+  }
+  return unwrapSegmentCommand(current);
+}
+
+function extractSubshellInlineScript(args: ShellToken[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (tok.wasFullyQuoted) return null;
+    const val = tok.value;
+    if (val === "--") return null;
+    if (val === "-o" || val === "+o") {
+      i++;
+      continue;
+    }
+    if (val === "-c" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(val)) {
+      const scriptTok = args[i + 1];
+      return scriptTok ? scriptTok.value : null;
+    }
+    if (!val.startsWith("-") && !val.startsWith("+")) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractPowerShellInlineScript(args: ShellToken[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (tok.wasFullyQuoted) continue;
+    const lower = tok.value.toLowerCase();
+    if (lower === "-command" || lower === "-c" || lower === "/c") {
+      if (i + 1 >= args.length) return null;
+      return args
+        .slice(i + 1)
+        .map((t) => t.value)
+        .join(" ");
+    }
+  }
+  return null;
+}
+
+function inspectCommandForPolling(
+  command: string,
+  depth: number,
+  inTimeoutSec: number | null,
+  outerLoopDepth: number,
+): PollingLoopDetection | null {
+  if (depth > 4) return null;
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+
+  const unwrapped = unwrapTrivialWindowsPowerShellCommand(trimmed);
+  const effective =
+    unwrapped !== trimmed
+      ? unwrapped
+      : (extractExplicitWindowsPowerShellInvocation(trimmed)?.script ?? trimmed);
+  if (effective !== trimmed) {
+    return inspectCommandForPolling(effective, depth + 1, inTimeoutSec, outerLoopDepth);
+  }
+
+  const segments = splitShellSegments(effective);
+  let loopDepth = outerLoopDepth;
+  let inUntilLoop = false;
+  let standaloneSleepSec = 0;
+
+  const inspectInvocation = (
+    tokens: ShellToken[],
+    curLoopDepth: number,
+    curTimeoutSec: number | null,
+  ): PollingLoopDetection | null => {
+    const unwrappedCmd = unwrapPollingCommand(tokens);
+    if (!unwrappedCmd) return null;
+    const { head, args } = unwrappedCmd;
+
+    if (head === "timeout") {
+      // Windows `timeout /t <seconds>`
+      for (let i = 0; i < args.length; i++) {
+        const val = args[i]!.value;
+        const inlineT = /^\/t[:=](\d+(?:\.\d+)?)$/i.exec(val);
+        if (inlineT) {
+          const sec = Number(inlineT[1]);
+          if (curLoopDepth > 0) {
+            return { kind: "polling_loop", reason: "shell loop with timeout /t wait" };
+          }
+          if (Number.isFinite(sec)) {
+            standaloneSleepSec += sec;
+            if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+              return {
+                kind: "long_sleep",
+                reason: `standalone timeout /t (${Math.round(standaloneSleepSec)}s >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`,
+              };
+            }
+          }
+          return null;
+        }
+        if (/^\/t$/i.test(val) && i + 1 < args.length) {
+          const sec = parseSleepDurationSec(args[i + 1]!.value);
+          if (curLoopDepth > 0) {
+            return { kind: "polling_loop", reason: "shell loop with timeout /t wait" };
+          }
+          if (sec !== null) {
+            standaloneSleepSec += sec;
+            if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+              return {
+                kind: "long_sleep",
+                reason: `standalone timeout /t (${Math.round(standaloneSleepSec)}s >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`,
+              };
+            }
+          }
+          return null;
+        }
+      }
+
+      // GNU `timeout [flags] DURATION COMMAND [ARGS...]`
+      const durIdx = skipRunnerFlags(args, 0, GNU_TIMEOUT_VALUE_FLAGS);
+      if (durIdx < args.length) {
+        const durSec = parseSleepDurationSec(args[durIdx]!.value);
+        const rest = args.slice(durIdx + 1);
+        if (rest.length === 0) {
+          if (durSec !== null) {
+            if (curLoopDepth > 0) {
+              return { kind: "polling_loop", reason: "shell loop with timeout wait" };
+            }
+            standaloneSleepSec += durSec;
+            if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+              return {
+                kind: "long_sleep",
+                reason: `standalone timeout (${Math.round(standaloneSleepSec)}s >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`,
+              };
+            }
+          }
+          return null;
+        }
+        const nextTimeout =
+          durSec !== null
+            ? Math.max(curTimeoutSec ?? 0, durSec)
+            : curTimeoutSec;
+        return inspectInvocation(rest, curLoopDepth, nextTimeout);
+      }
+      return null;
+    }
+
+    if (SUBSHELL_COMMAND_RUNNERS.has(head)) {
+      const script = extractSubshellInlineScript(args);
+      if (script) {
+        return inspectCommandForPolling(script, depth + 1, curTimeoutSec, curLoopDepth);
+      }
+      return null;
+    }
+
+    if (POWERSHELL_RUNNERS.has(head)) {
+      const script = extractPowerShellInlineScript(args);
+      if (script) {
+        return inspectCommandForPolling(script, depth + 1, curTimeoutSec, curLoopDepth);
+      }
+      return null;
+    }
+
+    if (head === "sleep" || head === "start-sleep" || head === "usleep") {
+      const parsed = parseSleepArgsSec(head, args);
+      if (parsed.isHelp) return null;
+      if (curLoopDepth > 0) {
+        return {
+          kind: "polling_loop",
+          reason: `shell loop containing ${head}`,
+        };
+      }
+      if (parsed.seconds !== null) {
+        standaloneSleepSec += parsed.seconds;
+        if (standaloneSleepSec >= POLLING_SLEEP_THRESHOLD_SEC) {
+          const shown = Number.isFinite(standaloneSleepSec)
+            ? `${Math.round(standaloneSleepSec)}s`
+            : "infinity";
+          return {
+            kind: "long_sleep",
+            reason: `standalone ${head} (${shown} >= ${POLLING_SLEEP_THRESHOLD_SEC}s)`,
+          };
+        }
+      }
+      return null;
+    }
+
+    return null;
+  };
+
+  for (const rawSegment of segments) {
+    const segment = stripOuterBracesFromTokens(rawSegment);
+    let idx = 0;
+    let skipRestOfSegment = false;
+
+    while (idx < segment.length) {
+      const tok = segment[idx]!;
+      if (tok.wasFullyQuoted) break;
+      const lower = tok.value.toLowerCase();
+
+      if (lower === "for") {
+        loopDepth++;
+        // `for var in ...` header is not an executable command segment
+        skipRestOfSegment = true;
+        break;
+      }
+      if (lower === "while") {
+        loopDepth++;
+        idx++;
+        continue;
+      }
+      if (lower === "until") {
+        loopDepth++;
+        inUntilLoop = true;
+        idx++;
+        continue;
+      }
+      if (lower === "done" || lower === "}") {
+        if (
+          inUntilLoop &&
+          inTimeoutSec !== null &&
+          inTimeoutSec >= POLLING_SLEEP_THRESHOLD_SEC
+        ) {
+          return {
+            kind: "polling_loop",
+            reason: "timeout + until polling loop",
+          };
+        }
+        loopDepth = Math.max(outerLoopDepth, loopDepth - 1);
+        if (loopDepth === outerLoopDepth) {
+          inUntilLoop = false;
+        }
+        idx++;
+        continue;
+      }
+      if (lower === "time") {
+        idx++;
+        if (
+          idx < segment.length &&
+          !segment[idx]!.wasFullyQuoted &&
+          segment[idx]!.value === "-p"
+        ) {
+          idx++;
+        }
+        continue;
+      }
+      if (SHELL_PREFIX_KEYWORDS.has(lower)) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+
+    if (skipRestOfSegment || idx >= segment.length) continue;
+
+    // Trim trailing unquoted `done` / `}` from the segment tail (e.g. PowerShell `{ Start-Sleep 2 }`)
+    let endIdx = segment.length;
+    let trailingCloses = 0;
+    while (endIdx > idx) {
+      const tail = segment[endIdx - 1]!;
+      if (!tail.wasFullyQuoted && (tail.value === "}" || tail.value.toLowerCase() === "done")) {
+        trailingCloses++;
+        endIdx--;
+      } else {
+        break;
+      }
+    }
+
+    if (endIdx > idx) {
+      const hit = inspectInvocation(segment.slice(idx, endIdx), loopDepth, inTimeoutSec);
+      if (hit) return hit;
+    }
+
+    if (trailingCloses > 0) {
+      if (
+        inUntilLoop &&
+        inTimeoutSec !== null &&
+        inTimeoutSec >= POLLING_SLEEP_THRESHOLD_SEC
+      ) {
+        return {
+          kind: "polling_loop",
+          reason: "timeout + until polling loop",
+        };
+      }
+      loopDepth = Math.max(outerLoopDepth, loopDepth - trailingCloses);
+      if (loopDepth === outerLoopDepth) {
+        inUntilLoop = false;
+      }
+    }
+  }
+
+  if (
+    inUntilLoop &&
+    inTimeoutSec !== null &&
+    inTimeoutSec >= POLLING_SLEEP_THRESHOLD_SEC
+  ) {
+    return {
+      kind: "polling_loop",
+      reason: "timeout + until polling loop",
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Pre-exec guard detecting shell polling/sleep loops (`while`/`until`/`for` + `sleep`,
+ * `timeout ... until`, or standalone `sleep >= 15s`) so `run_checks` fails fast instead
+ * of burning up to 150s of MCP call budget. Token-aware so test runners mentioning
+ * "sleep" in test names or arguments are not false-positived.
+ */
+export function detectPollingLoopCommand(command: string): PollingLoopDetection | null {
+  return inspectCommandForPolling(command, 0, null, 0);
+}
+
 /**
  * Defaults `CI=1` when unset so non-interactive test runners (vitest, jest,
  * react-scripts, next lint, etc.) exit instead of entering watch/prompt mode,

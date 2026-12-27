@@ -15,6 +15,7 @@ import {
   buildSpawnEnv,
   buildWindowsCmdBatchScript,
   decodeProcessOutput,
+  detectPollingLoopCommand,
   detectWatchModeHint,
   detectWindowsCmdSingleQuoteHint,
   encodePowerShellCommand,
@@ -5101,6 +5102,97 @@ describe("run_checks", () => {
     } finally {
       if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
       else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
+
+  it("blocks shell polling/sleep loops pre-exec in runChecks while allowing non-polling test commands and allowPolling opt-out", async () => {
+    const pollingCommands = [
+      'for i in $(seq 1 135); do if grep -q "VERIFICATION FINISHED" /tmp/out.log; then break; fi; sleep 1; done',
+      'timeout 140 bash -c \'until grep -q "ALL DONE" /tmp/out.log; do sleep 5; done\'',
+      'for i in $(seq 1 70); do kill -0 "$PID" || break; sleep 2; done',
+      "while kill -0 $PID; do sleep 1; done",
+      "while true; do curl -sf http://localhost:3000/health && break; sleep 1; done",
+      "until grep -q READY /tmp/status.log; do sleep 2; done",
+      "timeout 60 bash -c 'until grep -q READY /tmp/status.log; do :; done'",
+      "sleep 30 && curl -sf http://localhost:3000/health",
+      "sleep 2m",
+      "sleep 10 && echo waiting && sleep 10",
+      'pwsh -Command "while ($true) { Start-Sleep -Seconds 2 }"',
+      "timeout /t 30",
+      "env FOO=1 bash -lc 'for ((i=0; i<60; i++)); do sleep 1; done'",
+    ];
+
+    for (const cmd of pollingCommands) {
+      const hit = detectPollingLoopCommand(cmd);
+      assert.ok(hit !== null, `Expected polling guard to block: ${cmd}`);
+    }
+
+    const legitimateCommands = [
+      'pytest tests/test_sleep.py -k "while_sleep or until_sleep"',
+      'vitest run test/sleep-loop.test.ts -t "for sleep"',
+      "cargo test sleep_polling_guard",
+      'npm test -- --grep "while true; do sleep 1; done"',
+      'echo "while true; do sleep 1; done"',
+      'rg "while.*sleep" src/',
+      'git log --grep="until sleep"',
+      'for f in a.ts b.ts; do tsc --noEmit "$f"; done',
+      'for f in a.ts b.ts; do echo "$f"; done && sleep 1',
+      "sleep 0.5 && echo SURVIVED",
+      "timeout 60 npm test",
+      "timeout 30 bash -c 'npm run build && npm test'",
+      "sleep --help",
+      'while read -r line; do echo "$line"; done < input.txt',
+    ];
+
+    for (const cmd of legitimateCommands) {
+      const hit = detectPollingLoopCommand(cmd);
+      assert.equal(hit, null, `Unexpected false positive for: ${cmd} (${JSON.stringify(hit)})`);
+    }
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-poll-guard-"));
+    try {
+      const marker = path.join(dir, "should-not-run.txt");
+      const t0 = performance.now();
+      const blockedRes = await runChecks({
+        cwd: dir,
+        commands: [
+          {
+            name: "poll-loop",
+            command: 'for i in $(seq 1 135); do grep -q DONE /tmp/nope && break; sleep 1; done',
+          },
+          {
+            name: "sibling",
+            command: `${JSON.stringify(process.execPath)} -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')"`,
+          },
+        ],
+      });
+      const fastFailMs = performance.now() - t0;
+      assert.equal(blockedRes.isError, true);
+      assert.ok(fastFailMs < 250, `Expected pre-exec fast-fail <250ms, took ${fastFailMs}ms`);
+      assert.match(blockedRes.text, /Refusing to run a shell sleep\/polling loop inside run_checks/);
+      assert.match(blockedRes.text, /commands\[0\] \(poll-loop\)/);
+      assert.match(blockedRes.text, /allowPolling: true/);
+      await assert.rejects(fs.access(marker), "No command should spawn when pre-exec guard blocks");
+
+      const badFlagRes = await runChecks({
+        cwd: dir,
+        allowPolling: "yes" as unknown as boolean,
+        commands: [{ command: "echo ok" }],
+      });
+      assert.equal(badFlagRes.isError, true);
+      assert.match(badFlagRes.text, /'allowPolling' must be a boolean/);
+
+      if (process.platform !== "win32") {
+        const optOutRes = await runChecks({
+          cwd: dir,
+          allowPolling: true,
+          commands: [{ name: "short-opt-out", command: "for i in 1; do sleep 0.05; echo OPT_OUT_OK; done" }],
+        });
+        assert.equal(optOutRes.isError, false, optOutRes.text);
+        assert.match(optOutRes.text, /Checks: 1\/1 passed/);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });
