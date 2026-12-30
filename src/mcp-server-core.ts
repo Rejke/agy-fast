@@ -26,7 +26,7 @@ import {
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { detectPluginInstallDir } from "./utils/session-workspace.js";
 
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.4.1";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -628,7 +628,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "read_slices",
       description:
-        "Direct symbol bodies ('path::fn,Cls.m'/'path#sym'), filterable outlines (prefer 5-8), & <=120L slices. >150 known lines -> parallel read_file (46KB/call, 0 check). Abs cwd if no roots. lineRanges: 'path:s-e,s2-e2'. maxChars=9400 (9600B max).",
+        "Direct symbol bodies ('path::fn,Cls.m'/'path#sym'), filterable outlines (prefer 5-8), & <=120L slices. >150 known lines -> parallel read_file. Abs cwd if no roots. lineRanges: 'path:s-e,s2-e2'. <=9600B.",
       annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {
@@ -689,7 +689,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "quick_outline",
       description:
-        "Symbol outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GD/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 files, or filter/skeleton up to 40) before ranged read_file or read_slices(symbols). Abs cwd if no roots/list. maxChars=9400 (9600B max).",
+        "Symbol outlines or signatures-only skeleton (mode='skeleton') for large files (25+ langs; prefer 5-8 files, up to 40) before ranged read_file or read_slices(symbols). Abs cwd if no roots. <=9600B.",
       annotations: { ...READ_ONLY_TOOL_ANNOTATIONS },
       _meta: { ...ALWAYS_LOAD_TOOL_META },
       inputSchema: {

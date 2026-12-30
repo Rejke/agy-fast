@@ -70,15 +70,15 @@ describe("run_checks", () => {
       commands: [
         {
           name: "c1",
-          command: `${nodeBin} -e "setTimeout(() => console.log('line1\\nline2\\nAll 10 tests passed'), 180)"`,
+          command: `${nodeBin} -e "setTimeout(() => console.log('line1\\nline2\\nAll 10 tests passed'), 400)"`,
         },
         {
           name: "c2",
-          command: `${nodeBin} -e "setTimeout(() => console.log('Build done in 0.2s'), 180)"`,
+          command: `${nodeBin} -e "setTimeout(() => console.log('Build done in 0.2s'), 400)"`,
         },
         {
           name: "c3",
-          command: `${nodeBin} -e "setTimeout(() => console.log('0 errors'), 180)"`,
+          command: `${nodeBin} -e "setTimeout(() => console.log('0 errors'), 400)"`,
         },
       ],
     });
@@ -88,8 +88,8 @@ describe("run_checks", () => {
     assert.match(res.text, /Checks: 3\/3 passed/);
     assert.match(res.text, /\[PASS \d+ms\] c1/);
     assert.match(res.text, /All 10 tests passed/);
-    // Should clearly execute concurrently rather than 3 * 180ms = 540ms+ serially
-    assert.ok(elapsed < 480, `Expected concurrent execution <480ms, got ${elapsed}ms`);
+    // Should clearly execute concurrently rather than 3 * 400ms = 1200ms+ serially
+    assert.ok(elapsed < 1100, `Expected concurrent execution <1100ms, got ${elapsed}ms`);
   });
 
   it("extracts error lines on failure and strips ANSI escape codes", async () => {

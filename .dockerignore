@@ -1,7 +1,7 @@
 .git
 .github
 node_modules
-tests
+test
 scripts
 assets
 docs

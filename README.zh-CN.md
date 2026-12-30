@@ -165,6 +165,10 @@ node scripts/install.mjs install --project /path/to/your-repo
 | **会话冷启动探索耗时** | 前 3 轮平均花费 **49.2 秒**检查目录结构、git 状态与脚本 | `SessionStart` 钩子仅在启动时运行一次（`~35–50 ms`），注入 `≤1.5 KB` 精简工作区快照 |
 | **上下文膨胀与缓存失效** | `read_file` 占工具返回体积的 **81.9%**；`>60 秒` 间隔使缓存失效率从 `1.4%` 飙升至 `15.9%–93.8%` | 先提取符号大纲再并行精确读取、全工具死守 `≤8.8 KB` UTF-8 内联上限（杜绝 `output.txt` 溢盘）并隔离多模态截图 |
 
+<p align="center">
+  <img src="assets/bottleneck-overview-zh.svg" alt="为什么 Antigravity 运行这么慢，以及 agy-fast 对应的批量提速思路总览图" width="100%" />
+</p>
+
 ### 混合执行架构
 
 `agy-fast` 不会取代原本就极快的内置读取，而是将“批量合并型操作”交给本地 MCP，同时把小文件与已知行段直接路由给本地白名单内置 `read_file`（`~7 ms`、单次 `46 KB` 内联、零远端校验）：
@@ -183,8 +187,8 @@ node scripts/install.mjs install --project /path/to/your-repo
 | :--- | :--- | :--- |
 | **原生插件清单** | [`plugin.json`](plugin.json) | 符合官方规范的元数据，通过 `agy plugin validate --strict` 零警告校验 |
 | **本地常驻 MCP 服务** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 常驻本地进程，在 `agy-fast_fast` 下以急加载（`"eager": true`）暴露 5 个强类型合并工具 |
-| **会话启动快照与 Swarm 钩子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 仅在 `SessionStart` 运行一次（`~35–50 ms`，内置 `250 ms` 扫描熔断与系统/用户目录黑名单），注入 `≤1.5 KB` 项目/Git/目录快照，并支持可选的 **Beta** Swarm Worker CLI 工作区 `GEMINI.md` 自动注入（`--swarm-rules on`） |
-| **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 约 `6.3 KB` 精简路由规则，内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
+| **会话启动快照与 Swarm 钩子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 仅在 `SessionStart` 运行一次（`~35–50 ms`，内置 `250 ms` 扫描熔断与系统/用户目录黑名单），注入 `≤1.5 KB` 项目/Git/目录快照，并默认向工作区 `GEMINI.md` 注入 Git 零污染的 Swarm Worker CLI 规则（可用 `--swarm-rules off` 关闭） |
+| **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 路由与卫生规则（默认 `~8.3 KB`；`--rules-profile compact` 约 `2.5 KB`），内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
 | **后台更新检查器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小时分离式后台检查（**默认仅 `notify` 提醒**，按需显式开启 `auto` 并先执行暂存 MCP 冒烟校验再原子替换） |
 | **离线基准测试工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本地解析 `transcript.jsonl` 并输出单次指标或前后 A/B 对比 |
 
@@ -213,7 +217,7 @@ node scripts/install.mjs install --project /path/to/your-repo
 
 - **逻辑操作归一化**：1 次含 5 个查询的 `batch_search` 计 5 个操作，1 次含 6 处 hunk + `verify` 的 `apply_edits` 计 7 个操作，内置 `read_file`/`edit_file`/`run_command` 计 1 个操作，确保按“同等实际工作量”公平对比。
 - **多权重敏感性校验**：标准权重（未缓存输入 `1.0` : 缓存读 `0.1` : 输出 `5.0`）下主会话省 **31.5%**（`≥150k` 长上下文省 **36.5%**）；换用保守缓存折扣（`1 : 0.25 : 4` → **-25.8%**）或高输出权重（`1 : 0.1 : 8` → **-29.4%**）结论一致。
-- **固定 Prompt 开销**：`rules/AGENTS.md`（`~6.3 KB`）+ 5 个急加载工具 Schema（`~5.2 KB`）+ `SessionStart` 快照（`≤1.5 KB`）每会话合计增加 **~3k tokens**（第 2 轮起命中缓存，每轮约 `300` eq tokens）；只要省掉 **1 次多余轮次**（`~44k` eq tokens）或 1 次大文件盲读即可回本 **10 倍以上**。
+- **固定 Prompt 开销**：`rules/AGENTS.md`（默认 `~8.3 KB`，可用 `--rules-profile compact` 压缩至 `~2.5 KB`）+ 5 个急加载工具 Schema（`~5.6 KB`）+ `SessionStart` 快照（`≤1.5 KB`）每会话合计增加 **~3.5k tokens**（第 2 轮起命中缓存，每轮约 `350` eq tokens）；只要省掉 **1 次多余轮次**（`~44k` eq tokens）或 1 次大文件盲读即可回本 **10 倍以上**。
 
 </details>
 
@@ -258,20 +262,22 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 | 任务场景 | 推荐工具 | 核心原因 |
 | :--- | :--- | :--- |
-| 执行 ≥2 条文本、正则、Glob、模糊路径或只读 Git 查询 | **`batch_search`** | 1 次调用并发跑最多 20 条查询（本地 `<70 ms`） |
+| 执行 ≥2 条文本、正则、符号、关联、Glob、模糊路径或只读 Git 查询 | **`batch_search`** | 1 次调用并发跑最多 20 条查询（本地 `<70 ms`） |
 | 摸清未知大文件结构（单文件 `>800` 行，或 `≥3` 个 `>300` 行文件） | **`quick_outline`** *（或 **`read_slices`**）* | 扁平 `paths` 参数一次提取最多 40 个文件符号大纲，避免盲读整文件 |
 | 读取 `1–2` 个文件（`<=800` 行）或已知行号区间 | 内置 `read_file` | 本地白名单直放（`~7 ms`、单次 `46 KB / 800 行`、零安全校验） |
-| 同轮多处/跨文件编辑，或“编辑 + 校验” | **`apply_edits`** | 原子或 `bestEffort` 落盘 + 可选内联 `verify` |
+| 同轮跨文件（`≥2` 文件）编辑，或任意“编辑 + 内联 `verify`” *（无 `verify` 的单文件编辑留在内置 `edit_file`）* | **`apply_edits`** | 原子或 `bestEffort` 落盘 + 可选内联 `verify` |
 | 执行 ≥2 条独立构建、检查、测试或诊断命令 | **`run_checks`** | 受控并发执行，头尾折叠提取核心报错与测试汇总 |
 
 > [!NOTE]
-> **Antigravity 急加载：** Antigravity 是一等插件目标——`agy-fast` 为其提供 `hooks.json` 钩子、`rules/AGENTS.md` 规则、安装脚本与零延迟自动更新器。急加载模式下，宿主会为每次 `mcp_agy-fast_fast_*` 调用注入必填参数 `toolSummary`（详见 [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)）；该注入是 Antigravity 急加载行为——懒加载 `call_mcp_tool` 调用与独立 MCP 宿主不受影响。请附带该参数（一段简短的调用目的说明），否则首轮调用会直接报 `missing property 'toolSummary'`。
+> **Antigravity 急加载：** Antigravity 是一等插件目标——`agy-fast` 为其提供 `hooks.json` 钩子、`rules/AGENTS.md` 规则、安装脚本与零延迟自动更新器。急加载模式下，宿主会为每次 `mcp_agy-fast_fast_*` 调用注入必填参数 `toolSummary`（详见 [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)）；该注入是 Antigravity 急加载行为——懒加载 `call_mcp_tool` 调用与独立 MCP 宿主不受影响。请附带该参数（一段简短的调用目的说明），否则首轮调用会直接报 `missing property 'toolSummary'`。*（在 Antigravity ACP / T3 Code `1.5.25+` 上，隔离的 ACP 配置——如 T3 Code ACP 与含 `antigravity-acp/` 的独立 `$GEMINI_HOME`——在 macOS、Linux 与 Windows 全平台均会自动拷贝为 `lazy` 模式，同时主目录 Desktop 2.0 / IDE 保持 `eager`；仅共享主目录或 `--link` ACP 场景需手动执行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy`。）*
 >
 > **标准 MCP 宿主（Codex、Claude Code 等）：** 通过 `npx -y agy-fast mcp`（或 `node <插件目录>/scripts/install.mjs mcp`）自助挂载同一服务，并通过 `npx -y agy-fast mcp-config --rules` 输出宿主无关的路由规则（或参见「快速开始」中的独立 MCP 小节）——无需手动接线 `dist/mcp-server.mjs`——并可选传 `--tools`（工具子集）与/或 `--schema-compat=minimal`（适配严格 JSON Schema 子集宿主；运行时校验不受影响）。
+>
+> **Claude Code：** 使用 `claude mcp add agy-fast -- npx -y agy-fast mcp` 注册服务。由于 Claude Code 会将 MCP 工具延迟藏在 tool search 后导致模型很少主动调用，`agy-fast` 会在检测到 `clientInfo.name = "claude-code"` 时自动为工具标记 `_meta["anthropic/alwaysLoad"]` 使其直接暴露（启动时最多等待 5 秒建立连接）。如需关闭可设 `AGY_FAST_ALWAYS_LOAD=0`（设 `1` 对任意客户端强制启用）；旧版忽略 `_meta` 的 Claude Code 可在 `.mcp.json`（或 `~/.claude.json`）的 `mcpServers.agy-fast` 下添加 `"alwaysLoad": true`。
 
 ### 1. `batch_search` — 并发代码检索、模糊路径与只读 Git 查询
-- **单次最多 20 条混合查询**：支持 `text`、`regex`、`glob`、`fuzzy` 与只读 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`），并支持按条传入 `path` 跨目录/跨仓库查询。
-- **精细控制**：支持 `fileType`（如 `typescript`、`python`、`gdscript`）与 `glob` 过滤、`outputMode`（`content` | `files_with_matches` | `count`）、跨行匹配 `multiline: true`（此时 `count` 统计逐文件匹配次数）、`type: "fuzzy"` 忽略大小写模糊路径查找以及 `glob` 的 `sortBy: "mtime"` 最新修改优先排序。
+- **单次最多 20 条混合查询**：支持 `text`、`regex`、`symbol`（定义优先）、`related`（导入/测试/共变文件）、`glob`、`fuzzy` 与只读 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`），并支持按条传入 `path` 跨目录/跨仓库查询。
+- **精细控制**：支持 `fileType`（如 `typescript`、`python`、`gdscript`、`objc`、`lua`、`makefile`）与 `glob` 过滤、`outputMode`（`content` | `files_with_matches` | `count`）、`enclosing: true` 展开外层函数/类上下文、跨行匹配 `multiline: true`（此时 `count` 统计逐文件匹配次数）、`type: "fuzzy"` 忽略大小写模糊路径查找以及 `glob` 的 `sortBy: "mtime"` 最新修改优先排序。
 - **高容错与内联防溢盘**：优先调用 `rg`（缺失自动回退 Node.js），对常见 `glob` 误传（正则 `|` 与裸关键词）自动容错恢复，默认死守 `≤8.8 KB` UTF-8 内联上限。
 
 ### 2. `apply_edits` — 原子多处/跨文件编辑 + 内联校验
@@ -280,10 +286,10 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **可选内联 `verify`**：落盘后直接执行构建/类型检查/测试命令，自动过滤 Pino/Bunyan info JSON 与 Maven 尾注噪声，保留核心报错根因。
 
 ### 3. `quick_outline` — 极简多语言符号大纲提取
-- **扁平参数，单次最多 40 个文件** *（中大文件推荐 5–8 个/批；小文件或 `mode: "skeleton"` 可适当放大）*：仅需传入扁平 `paths: string[]`（可选 `mode: "outline" | "skeleton"` 仅提取签名骨架）即可提取起止行号，覆盖 **TypeScript / JavaScript** *（含 Fastify/Express 路由与测试块）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 与 **JSON / YAML**，配合并行内置 `read_file` 极简顺手。*（零依赖正则/词法启发式索引，非完整 AST/LSP；遇到复杂宏或动态语法可能漏符号，定位为快速导航索引，修改关键耦合代码请配合 `read_file` 完整阅读上下文。）*
+- **扁平参数，单次最多 40 个文件** *（中大文件推荐 5–8 个/批；小文件或 `mode: "skeleton"` 可适当放大）*：仅需传入扁平 `paths: string[]`（可选 `mode: "outline" | "skeleton"` 仅提取签名骨架）即可提取起止行号，覆盖 **TypeScript / JavaScript** *（含 Fastify/Express 路由与测试块）*、**HTML / Vue / Svelte / Astro**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**C / C++ / Objective-C（`.m`/`.mm`/`.h`）/ C# / Java / Kotlin / Swift**、**Lua**、**Shell**、**Makefile（`Makefile`/`*.mk`）**、**Dockerfile**、**SQL**、**Protobuf**、**GraphQL**、**Terraform/HCL**、**Markdown** 与 **JSON / YAML**，配合并行内置 `read_file` 极简顺手。*（零依赖正则/词法启发式索引，非完整 AST/LSP；遇到复杂宏或动态语法可能漏符号，定位为快速导航索引，修改关键耦合代码请配合 `read_file` 完整阅读上下文。）*
 
 ### 4. `read_slices` — 符号大纲 + 精确行段切片
-- **大纲与小切片合一**：支持同等 15 种格式符号大纲（支持单文件广度优先水填充分配），并可在同一次请求中顺带读取少量小行段（总输出死守 `≤8.8 KB` UTF-8 上限）；大段正文读取自动引导至并行内置 `read_file`。
+- **大纲、符号正文与小切片合一**：支持同等全语言符号大纲（支持单文件广度优先水填充分配）、按名直取符号正文（`symbols: ["path::Sym,Cls.method"]`），并可在同一次请求中顺带读取少量小行段（总输出死守 `≤8.8 KB` UTF-8 上限）；大段正文读取自动引导至并行内置 `read_file`。
 
 ### 5. `run_checks` — 并发构建、规范检查、测试与诊断执行器
 - **单次最多 12 条命令**：在受控并发池（`concurrency: 1..8`）中并行执行独立非交互命令，支持单条超时强杀（`1..150 s`，单次调用共享 `150 s` 预算以适配 Antigravity `180 s` MCP 上限）、ANSI 转义符清理，并在 Windows 下自动透明解包针对白名单 CLI（`git`/`npm`/`node`/`rg`/`pytest`/`cargo` 等）的冗余 `powershell -Command "..."` 包装，免去 PowerShell 冷启动开销（PowerShell cmdlet、别名与管道完全原样保留）。
@@ -318,26 +324,24 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 </details>
 
-## Swarm Worker CLI 自动加速（Beta）
+## Swarm Worker CLI 自动加速（Beta，默认开启）
 
-> **Beta 功能（`v0.4.0+`）**：当前通过 `--swarm-rules on` 手动开启体验（后续版本计划转正为默认开启），欢迎在 Issues 中反馈多仓库与多端实测体验。
+Antigravity 拉起 `/swarm` Worker 时会剥离所有**插件组件**（插件规则 `plugins/*/rules/`、MCP 服务、Hook 与插件 Skill），但会正常加载**工作区 `GEMINI.md`** 到每个 Worker 的 `<user_rules>`。如果不向工作区注入 CLI 路由，Swarm Worker 即使在已装 `agy-fast` 的机器上也会回退成低效的串行 `rg`/`grep`/`edit_file`。
 
-Antigravity 拉起 `/swarm` Worker 时会剥离所有**插件组件**（插件规则 `plugins/*/rules/`、MCP 服务、Hook 与插件 Skill），但会正常加载**工作区 `GEMINI.md`** 到每个 Worker 的 `<user_rules>`。如果不向工作区注入 CLI 路由，Swarm Worker 即使在已装 `agy-fast` 的机器上也会回退成串行 `rg`/`grep`/`edit_file`。
+为此，`agy-fast` **默认开启工作区 Swarm 规则自动注入（`--swarm-rules on`）**，无需额外配置即可让 Swarm Worker 自动享受到批量加速：
 
-`agy-fast` 通过 **直调 `--cli` 模式** + **`SessionStart` 自动注入工作区 `GEMINI.md`** 打通 Swarm 加速闭环：
-
-- **`SessionStart` 自动注入**：开启 `--swarm-rules on` 后，每次新开主会话时，`dist/session-start.mjs` 自动向工作区根目录的 `GEMINI.md` 写入一段紧凑（~926 B）的 `<!-- agy-fast:swarm-cli:start -->` 标记块。随后该工作区下拉起的每个 Swarm Worker 都会自动继承 `agy-fast-mcp --cli`（安装 `--bin-shim` 时）或自动回退为 `node "<plugin>/dist/mcp-server.mjs" --cli`。
+- **开箱即用（`SessionStart` 自动注入）**：主会话启动时，`dist/session-start.mjs` 自动向当前工作区根目录的 `GEMINI.md` 写入一段紧凑（~926 B）的 `<!-- agy-fast:swarm-cli:start -->` 标记块。随后该工作区下拉起的每个 Swarm Worker 都会自动继承 `agy-fast-mcp --cli`（安装 `--bin-shim` 时）或自动回退为 `node "<plugin>/dist/mcp-server.mjs" --cli`。
 - **Git 零污染防护**：
-  - 在没有 `GEMINI.md` 的 Git 仓库中，会先向 `<gitCommonDir>/info/exclude` 写入受管块 `/GEMINI.md` 再创建文件——`git status` 保持干净，`git add -A` 绝不会误提交；
+  - 在没有 `GEMINI.md` 的 Git 仓库中，会先向 `<gitCommonDir>/info/exclude` 写入受管块 `/GEMINI.md` 再创建文件——`git status` 保持 100% 干净，`git add -A` 绝不会误提交；
   - 若工作区 `GEMINI.md` **已被 Git 跟踪**，自动跳过绝不弄脏工作树；
   - 自动跳过 `$HOME`、文件系统根目录、插件安装目录、`~/.gemini`、符号链接、二进制/UTF-16 文件，以及会超过 Antigravity 24,000 B 规则上限的文件。
-- **随时关闭并自动清理**：执行 `config --swarm-rules off`、`config --reset` 或 `uninstall` 时，会自动从全部已登记工作区剥离标记块（仅当文件由 `agy-fast` 创建且无用户补充内容时才删除 `GEMINI.md`，有用户内容时完整保留）并清理 `.git/info/exclude` 受管条目。
+- **随时关闭并自动清理**：执行 `config --swarm-rules off`（或设 `AGY_FAST_SWARM_RULES=off`）或 `uninstall` 时，会自动从全部已登记工作区剥离标记块（仅当文件由 `agy-fast` 创建且无用户补充内容时才删除 `GEMINI.md`，有用户内容时完整保留）并清理 `.git/info/exclude` 受管条目。
 
 ```bash
-# 开启 Swarm Worker CLI 自动注入（Beta），并在 PATH 暴露短命令 agy-fast-mcp
-node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim --swarm-rules on
+# 可选：在 PATH 中暴露短命令 agy-fast-mcp，让 Swarm CLI 调用更简洁
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim
 
-# 随时关闭并自动清理已注入的工作区 GEMINI.md 块
+# 如需关闭并自动清理已注入的工作区 GEMINI.md 块
 node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off
 ```
 
@@ -354,8 +358,8 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 | **立即更新并自检** *（先暂存冒烟校验再替换）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
 | **交互式更新 / 跳过指定版本** *（`[y]es/[n]o/[s]kip`，传 `none` 清除）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（或 `update --skip-version <ver\|none>`）* |
 | **开启 / 配置自动更新** *（`auto` \| `notify` [默认] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（或 `--auto-update notify --interval 24`）* |
-| **切换加载模式 / 编辑格式 / 精简规则** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`、`--rules-profile default\|compact`，自动更新保留）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *（或 `--tool-loading lazy` / `--edits-format array`）* |
-| **自动向工作区 `GEMINI.md` 注入 Swarm CLI 规则（Beta）** *（当前需手动开启，主会话 `SessionStart` 注入；Git 仓库经 `.git/info/exclude` 零污染，跳过已跟踪 `GEMINI.md`，关闭/卸载自动清理）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *（建议配合 `install --bin-shim` 将 `agy-fast-mcp` 加入 `PATH`）* |
+| **切换工具子集 / 加载模式 / 编辑格式 / 精简规则** *（`--profile full\|readonly\|minimal`、`--tools <列表>`、`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`、`--rules-profile default\|compact`，自动更新保留）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *（或 `--tools batch_search,quick_outline,read_slices,run_checks` / `--tool-loading lazy`）* |
+| **开关工作区 `GEMINI.md` Swarm CLI 自动注入** *（**默认开启**，主会话 `SessionStart` 注入；Git 仓库经 `.git/info/exclude` 零污染，跳过已跟踪 `GEMINI.md`，关闭/卸载自动清理）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off` *（建议配合 `install --bin-shim` 将 `agy-fast-mcp` 加入 `PATH`）* |
 | **CLI 直调模式** *（供 Swarm Worker 及无 MCP 环境通过 `run_command` 调用）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **独立 MCP Stdio 服务** *（供标准 MCP 客户端挂载；透传 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **生成 MCP 配置 / 通用规则** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
@@ -383,13 +387,15 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 | `AGY_FAST_TOOL_LOADING` | `eager` *（默认）* \| `lazy` | 覆盖安装/更新时写入 `mcp_config.json` 的 MCP 工具加载模式（亦支持 `config --tool-loading`） |
 | `AGY_FAST_CACHE_DIR` | 目录路径 *（默认 `~/.gemini/cache/agy-fast`）* | 覆盖本地缓存目录（存放 `config.json`、更新状态、锁文件与超限 `spills/` 溢写文件） |
 | `AGY_FAST_SPILL` | `1` *（默认）* \| `0` \| `off` | 开启/关闭超限结果自动溢写到 `<cache>/spills/`（针对截断的 `run_checks` / `apply_edits(verify)` / `batch_search` 保存完整输出；单文件上限 2 MiB、最多保留 20 份 FIFO 轮转） |
-| `AGY_FAST_RULES_PROFILE` | `default` *（默认）* \| `compact` | 覆盖 `rules/AGENTS.md` 常驻规则预设（`compact` 约 2.5 KB，较默认 8.1 KB 省 ~68% token；亦支持 `config --rules-profile`） |
-| `AGY_FAST_SWARM_RULES` | `off` *（默认）* \| `on` | 开启/关闭主会话 `SessionStart` 自动向工作区 `GEMINI.md` 注入 Swarm Worker CLI 规则（Git 仓库通过 `.git/info/exclude` 零污染、跳过已跟踪 `GEMINI.md`；亦支持 `config --swarm-rules on\|off`） |
+| `AGY_FAST_RULES_PROFILE` | `default` *（默认）* \| `compact` | 覆盖 `rules/AGENTS.md` 常驻规则预设（`compact` 约 2.5 KB，较默认 8.3 KB 省 ~69% token；亦支持 `config --rules-profile`） |
+| `AGY_FAST_PROFILE` | `full` *（默认）* \| `readonly` \| `minimal` | 覆盖启用的 MCP 工具预设（`readonly` 仅暴露 `batch_search,quick_outline,read_slices`；亦支持 `config --profile`） |
+| `AGY_FAST_NODE_PATH` | `auto` *（默认）* \| `node` \| `<路径>` | 锁定写入拷贝版 `mcp_config.json` 与 `hooks.json` 的 Node.js 可执行路径（亦支持 `config --node-path`） |
+| `AGY_FAST_SWARM_RULES` | `on` *（默认）* \| `off` | 控制主会话 `SessionStart` 是否自动向工作区 `GEMINI.md` 注入 Swarm Worker CLI 规则（Git 仓库通过 `.git/info/exclude` 零污染、跳过已跟踪 `GEMINI.md`；亦支持 `config --swarm-rules on\|off`） |
 | `AGY_FAST_ALWAYS_LOAD` | 自动 *（Claude Code 为 `1`）* \| `0` \| `1` | 控制 `tools/list` 中的 `_meta["anthropic/alwaysLoad"]`（`0` 关闭，`1` 对任意客户端强制启用） |
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *（默认）* \| `1` | 默认禁止 `apply_edits` 向工作区 `cwd` 之外写入文件或指定 `verify.cwd`（含软链接逃逸）；仅在确需跨工作区写入时显式设为 `1` |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *（默认）* \| `array` \| `string` | 控制 `apply_edits.edits` 参数格式策略（`auto` 在支持 `"eager": true` 的 CLI ≥1.5.8、桌面端 2.0、IDE 与第三方客户端统一走省 token 的强类型原生数组，在旧版懒加载 CLI 1.5.0–1.5.7 自动切换为 JSON 数组字符串以防 `[]` 丢参；服务端始终同时兼容两种格式） |
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手动覆盖自动探测到的 Antigravity 宿主端类型与版本 |
-| `AGY_FAST_TOOLS` | 逗号分隔工具名 *（默认全部 5 个）* | 仅暴露指定的 MCP 工具子集（亦支持 `--tools <列表>`；如 `batch_search,quick_outline,read_slices` 纯只读模式） |
+| `AGY_FAST_TOOLS` | 逗号分隔工具名 *（默认全部 5 个）* | 仅暴露指定的 MCP 工具子集（亦支持持久化 `config --tools <列表>` / `install --tools <列表>`；如 `batch_search,quick_outline,read_slices` 纯只读模式） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（默认）* \| `minimal` | 从 `tools/list` 剥离数值/数组范围约束关键字（`minimum`/`maximum`/`minItems`/`maxItems`），适配严格 JSON Schema 子集宿主（亦支持 `--schema-compat=minimal`，运行时校验不受影响） |
 | `AGY_FAST_SEARCH_ENGINE` | `auto` *（默认）* \| `rg` \| `node` | 指定 `batch_search` 内容检索引擎（`node` 强制走纯 Node 引擎；`auto` 与 `rg` 优先使用 `ripgrep`，不可用时自动回退到 Node） |
 
@@ -402,7 +408,7 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 - **严格遵守官方接口**：仅使用 Antigravity 官方文档定义的插件扩展机制（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`）。
 - **工作区写边界、`.git` 防护与安全原子写盘**：`apply_edits` 默认将写入路径与 `verify.cwd` 严格限制在当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接/目录软链接逃逸与 `.git` 内部元数据；跨工作区写入需显式设置 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`），进程内提交严格串行化并在写盘前拒绝外部并发修改或软链接掉包，同时在 `rules/AGENTS.md` 中明示只读 Plan Mode 禁止调用写工具。
 - **防 Tag 劫持、`SHA256SUMS.txt` 校验与 SLSA 构建溯源（`v0.3.4+`）**：后台更新检查默认 **`notify` 仅提醒**（`auto` 需显式开启，`off` 可完全关闭联网检查）并展示目标 commit SHA 与 GitHub compare diff 链接；更新器剥离 annotated tag（`^{}`）并持久化 `knownTagCommits` 硬拦截同版本 tag 劫持/force re-tag（含 `--force`），克隆后 fail-closed 核验 `HEAD` 并使用恒定时间 `timingSafeEqual` 校验 Release `SHA256SUMS.txt` 摘要（跨平台强制 LF 检出，支持 `AGY_FAST_REQUIRE_CHECKSUMS=1` 强制模式）；CI/Release 工作流将全部 Action 锁定为 40 位 commit SHA 并自动发布 SLSA 构建溯源证明（`actions/attest-build-provenance`）。
-- **最小权限纯只读与项目级隔离**：随时可通过 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）将 MCP 服务收敛为纯只读工具集，或用 `--project` 仅在指定仓库启用。
+- **最小权限纯只读与项目级隔离**：随时可通过 `config --profile readonly` 或 `config --tools batch_search,quick_outline,read_slices`（自动更新持久化保留；或 `AGY_FAST_TOOLS`）将 MCP 服务收敛为纯只读工具集，或用 `--project` 仅在指定仓库启用。
 - **不篡改安全与程序文件**：不修改客户端程序文件，不绕过、不禁用任何内置安全评估机制或认证流程。
 - **零每步阻塞钩子与失败放行启动**：不注册 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 钩子；`SessionStart` 遇到不可读目录或异常输入时返回 `{}` 并正常退出，绝不阻断会话启动。
 - **本地优先、零运行期依赖与 2 分钟独立自查**：全部 MCP 工具与基准测试均在本地离线执行，零代码或日志上传且零运行期 `dependencies`；预构建 `dist/*.mjs` 不混淆且可由 `src/` 逐字节复现。完整 2 分钟独立审计指南见 [`SECURITY.md`](SECURITY.md)（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt` 与 `gh attestation verify`）。
@@ -410,13 +416,16 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 ## 常见问题
 
 ### 安装 `agy-fast` 会影响 Antigravity 的原生界面、Diff 窗口、文件修改列表或检查点吗？
-- **原生界面、Git Diff 与文件修改列表**：`agy-fast` 不修改客户端程序，落盘改动会被 Antigravity 基于 Git / 文件系统的**文件修改列表**和 **Git Diff 对比视图**正常感知。
-- **原生 `edit_file` 单步 Diff 与工具级检查点（重要权衡）**：由于 `apply_edits` 在外部标准 MCP Node 进程中直接通过 `fs.writeFile` + 原子 `fs.rename` 写盘，**不会**与内置 `edit_file` 同等粒度地挂接每一步的 inline diff 卡片、逐 hunk 接受/拒绝界面或工具步级检查点。若你更看重原生逐处审阅或只需要纯只读加速，可通过 `--tools batch_search,quick_outline,read_slices`（或加上 `run_checks`）排除 `apply_edits`，让全部写操作留在原生 `edit_file`。
+- **IDE Git Source Control 侧边栏与 Git Diff 视图**：`agy-fast` 不修改客户端程序，落盘改动会被基于文件系统与 Git 的 **IDE Git Source Control 侧边栏**和 **Git Diff 对比视图**完整感知。
+- **Desktop 2.0 会话级「改动文件审查（Review Changes）」抽屉、单步 Diff 与检查点（重要权衡，Worktree 场景尤需留意）**：由于 `apply_edits` 在外部标准 MCP Node 进程中直接通过 `fs.writeFile` + 原子 `fs.rename` 写盘，**不会**挂接内置 `edit_file` / `write_file` 的每步 inline diff 卡片、逐 hunk 接受/拒绝界面、工具步级检查点，也不会被 **Desktop 2.0 会话级 Review Changes 抽屉**记录（该抽屉仅追踪通过内置 `write_file` / `edit_file` 产生的改动）。当同一会话混用内置写工具与 `apply_edits` 时，Review Changes 抽屉会出现**非空但残缺**的列表——只显示原生工具改过的文件而静默漏掉 `apply_edits` 改动的文件，在重度依赖会话审查的 **Worktree** 模式下尤其容易遗漏。
+- **排查与关闭方式**：
+  - **排查完整改动**：以工作区（或对应 Worktree 目录）内的 `git status` / `git diff` 或 **IDE Git Source Control 侧边栏**为准，避免仅依赖 Desktop 2.0 会话级 Review Changes 抽屉。
+  - **让全部写操作留在原生 `edit_file` / `write_file`**：可通过 `config --profile readonly` 切换纯只读预设（`batch_search,quick_outline,read_slices`），或运行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tools batch_search,quick_outline,read_slices,run_checks` 持久化仅排除 `apply_edits` 同时保留 `run_checks`（自动更新同样保留，亦支持 `install --tools ...`、`mcp-config --tools ...` 或 `AGY_FAST_TOOLS`）；也可以在 `<插件目录>/rules/AGENTS.local.md`（自动更新时永久保留）写入个人覆写规则，要求编辑一律使用原生 `edit_file`/`write_file`。
 
 ### 已知权衡与安全边界：哪些场景适合装、哪些建议定制？
 `agy-fast` 面向**中大型多文件编码会话**设计，安装前建议了解以下明确权衡：
-- **全局常驻上下文税（`~11.5 KB` / 约 3k tokens）**：`rules/AGENTS.md`（`~6.3 KB`）+ 5 个急加载工具 Schema（`~5.2 KB`）会常驻系统提示词。若你的 Antigravity 日常包含大量纯写作/闲聊等非编码对话，建议改用 **`--project /path/to/repo` 按项目安装**而非全局安装，或配合 `--tool-loading lazy` / `--tools` 按需裁剪。
-- **最小权限纯只读模式**：如果不希望 MCP 进程拥有写文件或执行 Shell 命令权限，可用 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）仅暴露只读工具。
+- **全局常驻上下文税（默认 `~13.9 KB`，精简规则约 `~8.1 KB`）**：`rules/AGENTS.md`（`~8.3 KB`，可用 `config --rules-profile compact` 压至 `~2.5 KB` 省 ~69%）+ 5 个急加载工具 Schema（`~5.6 KB`）会常驻系统提示词。若你的 Antigravity 日常包含大量纯写作/闲聊等非编码对话，建议改用 **`--project /path/to/repo` 按项目安装**而非全局安装，或配合 `--rules-profile compact` / `--tool-loading lazy` / `--tools` 按需裁剪。
+- **最小权限纯只读模式**：如果不希望 MCP 进程拥有写文件或执行 Shell 命令权限，可用 `config --profile readonly` 或 `config --tools batch_search,quick_outline,read_slices` 持久化开启纯只读工具集（亦支持 `AGY_FAST_TOOLS` 或 `mcp-config --tools`）。
 - **启发式大纲定位与日志防丢失**：`quick_outline` 为零依赖正则/词法快速索引（非完整 AST/LSP，复杂宏或动态语法可能漏符号，关键修改请配合 `read_file` 看上下文）；`run_checks` / `verify` / `batch_search` 超过 `8.8 KB` 内联上限时会自动将完整原文溢写到 `<cache>/spills/`（末尾附 `Full output saved:` 路径），不会因为中段折叠丢失关键排错线索。
 - **默认无静默更新**：后台检查默认仅 `notify` 提醒，不会静默拉取远端代码覆盖本机文件，除非手动执行 `update` 或主动运行 `config --auto-update auto`。
 
@@ -424,12 +433,12 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 可以。在连续 10 天脱敏真实编码日志实测中，单次 MCP 调用平均打包约 4.9 个操作，使每 10 次操作的模型轮次降低 **33.7%**、综合折算 Token 额度降低 **31.5%**（`≥150k` 长上下文省 **36.5%**，子代理省 **54.0%**）、工具回传上传字节降低 **39.7%**，且 `>60s` 卡顿轮次从 **31.2% 降至 7.4%**。
 
 ### `agy-fast` 会替代 Antigravity 内置的 `read_file` 或 `edit_file` 吗？
-不会，两者是互补的混合协作模式。Antigravity 内置 `read_file` 属于本地白名单放行（`~7 ms`、单次 `46 KB / 800 行`、零远端/安全校验），因此单文件 `<=800` 行与已知行段仍直接并行使用内置 `read_file`；而批量搜索、超大/多文件大纲提取、跨文件/多处原子编辑（含 `verify`）以及并发检查则交由 `agy-fast` 合并执行。
+不会，两者是互补的混合协作模式。Antigravity 内置 `read_file` 属于本地白名单放行（`~7 ms`、单次 `46 KB / 800 行`、零远端/安全校验），因此单文件 `<=800` 行与已知行段仍直接并行使用内置 `read_file`，不带 `verify` 的单文件修改（含 `edit_file(Edits)` 多处编辑）也留在原生 `edit_file`；而批量搜索、超大/多文件大纲提取、跨文件原子编辑 / 编辑+内联 `verify` 以及并发检查则交由 `agy-fast` 合并执行。
 
 ### `agy-fast` 会触发自定义 Agent 4x 扣额或增加后台安全复审开销吗？为什么极小任务没调用 MCP 工具？
 - **不触发 4x 自定义 Agent 扣额**：`agy-fast` **不含任何自定义 Agent**（`agents 0`），仅提供 5 个 MCP 工具、零审查的 `SessionStart` 钩子与路由规则。
 - **把串行安全审查压成 `1/N`（适用 Antigravity Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity 采用三级串联安全审核（第一层本地白名单 `agy_tool_safety` `~15 µs` → 第二层云端轻量 LLM `sir_flash_lite` `~1.1–1.5 s` → 高风险升级第三层 `severe_internal_risks_agy` `~5–6 s`）。内置 `read_file` 命中第一层本地白名单（0 次云端审核），而**官方内置写/代理工具（`edit_file` / `write_file` / `webview_browser` / `invoke_subagent`）与 MCP 工具一样**均在第一层记为 `unsupported_tool` 并由第二层 `sir_flash_lite` 完整解析入参语义后放行。`agy-fast` 将 N 次编辑/检查合并为 1 次 `apply_edits` 或 `run_checks`，同步把延迟、云端审查次数及升级第三层暴露面压成 `1/N`。完整脱敏实测见 [`docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md`](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md)。
-- **小任务 vs 多文件任务**：在仅 1–2 个文件、5–6 次工具调用的极小任务里，规则会主动保留在免审 `read_file` 与原生单条工具上，主要靠 `SessionStart` 快照与并行读取提速；多文件、多查询或跨处修改会话才会自动激活 MCP 批处理。
+- **小任务 vs 多文件任务**：在仅 1–2 个文件、5–6 次工具调用的极小任务里，规则会主动保留在免审 `read_file` 与原生单条工具（含无 `verify` 的单文件 `edit_file(Edits)`）上，主要靠 `SessionStart` 快照与并行读取提速；多文件、多查询或编辑+校验会话才会自动激活 MCP 批处理。
 
 ### 前端 / UI 开发者须知：`agy-fast` 会禁止主代理直接看截图或设计稿吗？
 不会——Rule 3 采用的是**按上下文长度与场景分级**策略，而不是一刀切禁图：
@@ -445,7 +454,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 ```
 
 ### 支持哪些 Antigravity 客户端与操作系统？
-同时支持 **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0** 与 **Antigravity IDE**，兼容 **macOS、Linux 与 Windows**。仅需 **Node.js >= 20** 且零运行期依赖（可选安装 `ripgrep`/`rg`，缺失时自动回退纯 Node.js）。
+同时支持 **Antigravity CLI（`agy`）**、**Antigravity ACP** *（T3 Code；全平台隔离 ACP 配置自动默认 `lazy` 而 Desktop/IDE 保持 `eager`，仅共享或 `--link` ACP `1.5.25+` 需手动 `--tool-loading lazy`）*、**Antigravity Desktop 2.0** 与 **Antigravity IDE**，兼容 **macOS、Linux 与 Windows**。仅需 **Node.js >= 20** 且零运行期依赖（可选安装 `ripgrep`/`rg`，缺失时自动回退纯 Node.js）。
 
 ### `agy-fast` 会向外部上传代码或会话日志吗？
 不会。全部 5 个 MCP 工具、`SessionStart` 快照以及离线基准测试均 100% 在本机运行。唯一的可选外网动作是默认仅提醒（`notify`）的后台更新检查，每 4 小时检查一次 GitHub 公开 Release 标签（除非手动运行 `update` 或显式开启 `config --auto-update auto`，绝不改动本地文件），也可随时通过 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全关闭。

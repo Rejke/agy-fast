@@ -43,6 +43,7 @@ export const UPDATER_OPTIONAL_FILES = [
   "assets/architecture-dark.svg",
   "assets/architecture-zh-light.svg",
   "assets/architecture-zh-dark.svg",
+  "assets/bottleneck-overview-zh.svg",
   "assets/sponsor-qoder-light.svg",
   "assets/sponsor-qoder-dark.svg",
   "README.md",
@@ -71,9 +72,11 @@ export const EAGER_MCP_TOOLS = [
   "run_checks",
 ] as const;
 
+export type McpToolName = (typeof EAGER_MCP_TOOLS)[number];
+
 export const TOOL_PROFILES: Record<
   ToolProfile,
-  readonly (typeof EAGER_MCP_TOOLS)[number][]
+  readonly McpToolName[]
 > = {
   full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
   readonly: ["batch_search", "quick_outline", "read_slices"],
@@ -88,6 +91,7 @@ export interface UpdaterConfig {
   editsFormat?: "auto" | "array" | "string";
   toolLoading?: ToolLoadingMode;
   toolProfile?: ToolProfile;
+  tools?: readonly string[] | string;
   rulesProfile?: RulesProfile;
   nodePath?: string;
 }
@@ -99,7 +103,9 @@ export interface ResolvedUpdaterSettings {
   channel: UpdateChannel;
   repoUrl: string;
   toolLoading: ToolLoadingMode;
+  hasExplicitToolLoading?: boolean;
   toolProfile: ToolProfile;
+  tools: McpToolName[] | null;
   rulesProfile: RulesProfile;
   nodePath: string;
 }
@@ -824,11 +830,43 @@ export function parseToolProfile(raw: unknown): ToolProfile | null {
   return null;
 }
 
+const VALID_MCP_TOOL_SET = new Set<string>(EAGER_MCP_TOOLS);
+
+export function parseConfiguredTools(raw: unknown): McpToolName[] | null {
+  let parts: string[];
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !VALID_MCP_TOOL_SET.has(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !VALID_MCP_TOOL_SET.has(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)] as McpToolName[];
+  return unique.length > 0 ? unique : null;
+}
+
+function isFullToolSet(tools: readonly string[]): boolean {
+  if (tools.length !== EAGER_MCP_TOOLS.length) return false;
+  const seen = new Set(tools);
+  return EAGER_MCP_TOOLS.every((t) => seen.has(t));
+}
+
 export async function applyToolLoadingToMcpConfig(
   pluginDir: string,
   mode: ToolLoadingMode,
   profile: ToolProfile = "full",
   nodeCommand?: string,
+  customTools?: readonly string[] | null,
 ): Promise<boolean> {
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile<Record<string, unknown>>(mcpPath);
@@ -842,7 +880,8 @@ export async function applyToolLoadingToMcpConfig(
     return false;
   }
   const fastObj = fast as Record<string, unknown>;
-  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+  const parsedCustomTools = parseConfiguredTools(customTools);
+  const enabledTools = parsedCustomTools ?? TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
 
   if (typeof nodeCommand === "string" && nodeCommand.trim()) {
     fastObj.command = nodeCommand.trim();
@@ -861,7 +900,7 @@ export async function applyToolLoadingToMcpConfig(
       }
       cleanedArgs.push(arg);
     }
-    if (profile !== "full") {
+    if (!isFullToolSet(enabledTools)) {
       cleanedArgs.push("--tools", enabledTools.join(","));
     }
     fastObj.args = cleanedArgs;
@@ -938,11 +977,24 @@ export async function resolveUpdaterSettings(
 
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
+  const hasExplicitToolLoading = Boolean(envToolLoading ?? cfgToolLoading);
   const toolLoading: ToolLoadingMode = envToolLoading ?? cfgToolLoading ?? "eager";
 
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
-  const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+  const tools: McpToolName[] | null = envToolProfile ? null : cfgTools;
+  const inferredPresetProfile: ToolProfile | null = (() => {
+    if (!tools) return null;
+    const key = [...new Set(tools)].sort().join(",");
+    for (const [presetName, presetTools] of Object.entries(TOOL_PROFILES)) {
+      if ([...presetTools].sort().join(",") === key) {
+        return presetName as ToolProfile;
+      }
+    }
+    return null;
+  })();
+  const toolProfile: ToolProfile = envToolProfile ?? inferredPresetProfile ?? cfgToolProfile ?? "full";
 
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
   const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
@@ -962,10 +1014,48 @@ export async function resolveUpdaterSettings(
     channel,
     repoUrl,
     toolLoading,
+    hasExplicitToolLoading,
     toolProfile,
+    tools,
     rulesProfile,
     nodePath,
   };
+}
+
+export async function isIsolatedAcpPluginDir(
+  pluginDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const resolved = path.resolve(pluginDir);
+  if (
+    /[/\\]\.t3[/\\]userdata[/\\]providers[/\\]antigravity[/\\][^/\\]+[/\\]config[/\\]plugins[/\\]agy-fast$/i.test(
+      resolved,
+    )
+  ) {
+    return true;
+  }
+  const pluginsParent = path.dirname(resolved);
+  const configParent = path.dirname(pluginsParent);
+  if (
+    path.basename(resolved).toLowerCase() !== "agy-fast" ||
+    path.basename(pluginsParent).toLowerCase() !== "plugins" ||
+    path.basename(configParent).toLowerCase() !== "config"
+  ) {
+    return false;
+  }
+  const profileRoot = path.dirname(configParent);
+  const defaultGeminiRoot = path.join(getHomeDir(env), ".gemini");
+  if (
+    canonicalizePathForStateKey(profileRoot) ===
+    canonicalizePathForStateKey(defaultGeminiRoot)
+  ) {
+    return false;
+  }
+  try {
+    return (await fs.stat(path.join(profileRoot, "antigravity-acp"))).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export async function readInstalledVersion(pluginDir: string): Promise<string> {
@@ -1525,11 +1615,77 @@ export async function verifyStagedPlugin(stagingDir: string): Promise<{
   return { ok: true, version: manifest.version };
 }
 
+async function assertManagedCopiedPluginDir(pluginDir: string): Promise<void> {
+  const resolved = path.resolve(pluginDir);
+  let dirStat;
+  try {
+    dirStat = await fs.lstat(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': ${code === "ENOENT" ? "directory does not exist" : String(err)}`,
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to update '${resolved}': target is not a regular plugin directory.`);
+  }
+  const manifestPath = path.join(resolved, "plugin.json");
+  let manifestStat;
+  try {
+    manifestStat = await fs.lstat(manifestPath);
+  } catch {
+    throw new Error(`Refusing to update unmanaged directory '${resolved}': missing plugin.json.`);
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new Error(`Refusing to update '${resolved}': plugin.json is not a regular file.`);
+  }
+  const manifest = await readJsonFile<{ name?: unknown }>(manifestPath);
+  if (manifest?.name !== "agy-fast") {
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': plugin.json does not belong to agy-fast.`,
+    );
+  }
+}
+
+async function assertNoSymlinkUnderRoot(rootDir: string, targetPath: string): Promise<void> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  try {
+    const rootStat = await fs.lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${resolvedRoot}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside target directory '${resolvedRoot}': ${resolvedTarget}`);
+  }
+  let cur = resolvedRoot;
+  for (const seg of rel.split(path.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path.join(cur, seg);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
 export async function syncRuntimeFilesAtomically(
   srcRoot: string,
   dstRoot: string,
 ): Promise<void> {
-  await fs.mkdir(dstRoot, { recursive: true });
   // Sync plugin.json LAST so a partial failure never advances the installed version marker
   // while dist/*.mjs remain on the previous version.
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
@@ -1540,6 +1696,12 @@ export async function syncRuntimeFilesAtomically(
     }
   }
   toCopy.push("plugin.json");
+
+  for (const rel of toCopy) {
+    await assertNoSymlinkUnderRoot(srcRoot, path.join(srcRoot, rel));
+    await assertNoSymlinkUnderRoot(dstRoot, path.join(dstRoot, rel));
+  }
+  await fs.mkdir(dstRoot, { recursive: true });
 
   let seq = 0;
   for (const rel of toCopy) {
@@ -1557,6 +1719,7 @@ export async function syncRuntimeFilesAtomically(
       await fs.rename(tmp, dst);
     } catch {
       try {
+        await assertNoSymlinkUnderRoot(dstRoot, dst);
         // Fallback on Windows if target file is briefly open
         await fs.copyFile(tmp, dst);
       } finally {
@@ -1661,6 +1824,20 @@ export async function runPluginUpdate(
       installKind,
       message: "Auto-update is disabled.",
     };
+  }
+
+  if (installKind === "copied") {
+    try {
+      await assertManagedCopiedPluginDir(pluginDir);
+    } catch (err) {
+      return {
+        status: "error",
+        currentVersion,
+        latestVersion: null,
+        installKind,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   const lockToken = await acquireUpdateLock(paths.lockFile);
@@ -1820,6 +1997,10 @@ export async function runPluginUpdate(
       };
     }
 
+    if (installKind === "copied") {
+      await assertManagedCopiedPluginDir(pluginDir);
+    }
+
     // Apply update: stage into temp dir and validate before touching live plugin files
     stagingDir = path.join(
       paths.cacheDir,
@@ -1838,6 +2019,8 @@ export async function runPluginUpdate(
             "core.autocrlf=false",
             "-c",
             "core.eol=lf",
+            "-c",
+            "core.symlinks=false",
             "clone",
             "--depth",
             "1",
@@ -1850,6 +2033,8 @@ export async function runPluginUpdate(
             "core.autocrlf=false",
             "-c",
             "core.eol=lf",
+            "-c",
+            "core.symlinks=false",
             "clone",
             "--depth",
             "1",
@@ -2042,11 +2227,17 @@ export async function runPluginUpdate(
         env,
         existingCommand,
       });
+      const effectivePluginToolLoading: ToolLoadingMode =
+        !settings.hasExplicitToolLoading &&
+        (await isIsolatedAcpPluginDir(pluginDir, env))
+          ? "lazy"
+          : settings.toolLoading;
       await applyToolLoadingToMcpConfig(
         stagingDir,
-        settings.toolLoading,
+        effectivePluginToolLoading,
         settings.toolProfile,
         resolvedNode.command,
+        settings.tools,
       );
       await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
       let defaultRulesBackup: string | null = null;
@@ -2062,9 +2253,11 @@ export async function runPluginUpdate(
         }
         await writeTextAtomically(stagedRulesPath, renderCompactPluginRules());
       }
-      await syncRuntimeFilesAtomically(stagingDir, pluginDir);
       const backupPath = path.join(pluginDir, "scripts", ".rules-default.md");
+      await assertNoSymlinkUnderRoot(pluginDir, backupPath);
+      await syncRuntimeFilesAtomically(stagingDir, pluginDir);
       if (settings.rulesProfile === "compact" && defaultRulesBackup !== null) {
+        await assertNoSymlinkUnderRoot(pluginDir, backupPath);
         await writeTextAtomically(backupPath, defaultRulesBackup);
       } else if (settings.rulesProfile === "default") {
         await fs.rm(backupPath, { force: true }).catch(() => {});

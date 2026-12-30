@@ -5,6 +5,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.1] - 2026-12-26
+
+### Added
+
+- **Swarm Worker CLI workspace `GEMINI.md` injection enabled by default (Beta) (`src/utils/swarm-rules.ts`, `scripts/install.mjs`, `README*.md`, #247)**
+  - Flipped `--swarm-rules` default from `off` to `on` so Antigravity `/swarm` workers automatically inherit `agy-fast-mcp --cli` (or plugin absolute path) without manual setup; disable anytime with `config --swarm-rules off` or `AGY_FAST_SWARM_RULES=off`.
+  - Hardened workspace injection: skips Antigravity plugin repository roots (`plugin.json`, `.antigravity-plugin/plugin.json`, `.gemini-plugin/plugin.json`), passes hardened git flags (`core.fsmonitor=false`, `diff.external=`, `gpg.*.program=false`), resolves symlinked workspaces via `fs.realpath` before checking `git ls-files`, aborts cleanly if `.git/info/exclude` cannot be written, escapes gitignore glob metacharacters in nested paths, preserves active workspace `GEMINI.md` on `config --reset` when `swarmRules` stays `on`, honors `~/.gemini/cache/agy-fast/config.json` fallback under `GEMINI_HOME`, and cleans isolated ACP cache state on `--swarm-rules off` / `uninstall`.
+- **Cross-platform automatic `lazy` isolation for Antigravity ACP profiles (`scripts/install.mjs`, `src/utils/updater-core.ts`, #252 thanks `@tuandinh0801`; #257 thanks `@1-pluto1`, Closes #185)**
+  - Copied isolated T3 Code ACP and `$GEMINI_HOME/antigravity-acp` profiles now default to `lazy` across macOS, Linux, WSL2, and Windows while primary Desktop 2.0 / IDE stays `eager` (non-ACP POSIX `GEMINI_HOME` profiles and `--link` dev installs remain symlinks).
+  - Migrates legacy POSIX symlinked ACP profiles to `lazy` copies on `install`, `config`, and `update`; preserves `lazy` in direct `--target <acpPluginDir>` commands and background auto-updates (`isIsolatedAcpPluginDir`); and computes per-profile `acpEagerRisk` in `doctor` without false-positive warnings on primary Desktop installs.
+- **Persistent custom `--tools` selection across `install`, `config`, and `update` (`scripts/install.mjs`, `src/utils/updater-core.ts`, #254 thanks `@Lin830326`, Closes #250)**
+  - Persists explicit `--tools <list>` subsets (e.g. `config --tools batch_search,quick_outline,read_slices,run_checks` to keep all file edits on native `edit_file`/`write_file` for Desktop 2.0's Review Changes drawer while retaining `run_checks`) in `config.json`, enforces mutual exclusion with `--profile`, preserves custom subsets during auto-updates and isolated ACP syncs, and surfaces invalid `AGY_FAST_TOOLS` warnings in `doctor` and `config`.
+- **Objective-C, Lua, and Makefile outliners + `batch_search` `fileType` support (`src/tools/outliners/objc-lua-make.ts`, `src/tools/outliners/index.ts`, `src/tools/read-slices.ts`, `src/tools/batch-search.ts`, `src/utils/symbol-shorthand.ts`, #249 thanks `@At1xa`; #258 thanks `@1-pluto1`)**
+  - Added outline support for Objective-C (`.m`/`.mm` and ObjC `.h` headers, including lightweight generic categories, `@implementation`/`@protocol` container lookups in `read_slices`, and `#-[...]` anonymous-colon shorthand), Lua (`.lua` with per-frame `awaitDo` and capped long-bracket scanning), and Makefiles (`Makefile`, `GNUmakefile`, `*.mk`, `*.mak`, including `::` rules, `::=`/`:::=` assignments, and backslash-continued recipes), plus `objc`/`objcpp`/`lua`/`make`/`makefile` `fileType` filters in `batch_search`.
+
+### Changed
+
+- **Single-file multi-hunk edit routing & documentation parity (`rules/AGENTS.md`, `src/utils/rules-profile.ts`, `scripts/install.mjs`, `src/benchmark-core.ts`, `README*.md`, `SECURITY.md`, #253 & #255 thanks `@Lin830326`; #242 thanks `@yyyqqqgedfuyeg`)**
+  - Routed single-file edits without inline `verify` (including multi-hunk `edit_file(Edits)`) to built-in `edit_file` across default/compact rules, `mcp-config --rules` templates, and `benchmark` accounting, keeping `apply_edits` focused on `>=2`-file batches and edit + inline `verify`.
+  - Clarified Desktop 2.0's session-level Review Changes drawer vs. IDE Git Source Control sidebar across all 4 READMEs, added the Chinese bottleneck overview SVG (`assets/bottleneck-overview-zh.svg`, now also synced by installer & updater), synced Claude Code & auto-lazy ACP docs across all 4 locales, updated outliner language lists in `read_slices`/`quick_outline` descriptions, and normalized `package-lock.json` registry URLs to `registry.npmjs.org`.
+
+### Fixed
+
+- **C/C++, Objective-C, and Makefile outliner edge cases (`src/tools/outliners/c-like.ts`, `src/tools/outliners/objc-lua-make.ts`, `src/utils/symbol-shorthand.ts`, #248 thanks `@At1xa`; #258 thanks `@1-pluto1`)**
+  - Added support for multi-line C/C++ return-type headers (`static void\nfoo(...)`), C++ class/struct template specializations (`struct Serializer<std::vector<T>>`), C++20 `requires` clauses, and multi-argument template return types (`std::pair<int, int>`), while guarding C `struct`/`union` variable declarations.
+  - Prevented unterminated `-`/`+` lines inside ObjC `@implementation` from swallowing sibling methods or overshooting `@end`, handled inline `/* ... */ @end` closures, clamped Makefile EOF backslash spans, kept scanning after unclosed `define`, ignored `vpath`/`include` directives, and fixed leading-colon `Foo.m#-[::]` shorthand splitting.
+- **Updater unmanaged-dir/symlink guards, Windows `.ps1` shims & `path-suggest` casing (`src/utils/updater-core.ts`, `scripts/install.mjs`, `src/utils/path-suggest.ts`, `src/tools/apply-edits.ts`, #243, #244, #245 thanks `@UnnamedPeople-Chin`)**
+  - Refused updating unmanaged directories and symlinked targets early (including on `--check` and higher-version foreign `plugin.json`), passed `-c core.symlinks=false` on updater `git clone`, and matched symlink guards in `scripts/install.mjs`.
+  - Hardened Windows `.ps1` shims (`-PathType Leaf` and non-zero exit when `node` is missing), failed closed on non-`ENOENT` ancestor errors and deduplicated case-variant suggestions in `path-suggest`, blocked case-only duplicate `create` paths on APFS/NTFS in `apply_edits`, and stripped `AGY_FAST_TOOLS` case-insensitively on Windows in `verifyMcpServerLive`.
+- **CJK locale snapshot sorting & Windows CI test stability (`src/utils/snapshot.ts`, `scripts/test.mjs`, `test/run-checks.test.ts`, #251)**
+  - Replaced all `.localeCompare()` sorts in `src/utils/snapshot.ts` with deterministic UTF-16 code-unit order so CJK workspaces stay stable across `LANG=zh_CN.UTF-8` and `C`/`en_US.UTF-8`.
+  - Capped Windows test concurrency (`--test-concurrency=2`) under CI as well as local runs and widened the `run_checks` concurrency test window; bumped `@types/node` to `22.20.8`.
+
+### 简体中文摘要（v0.4.1）
+
+- **工作区 `GEMINI.md` Swarm Worker CLI 规则改为默认开启（Beta，#247）**：默认开启 `--swarm-rules on` 让 `/swarm` Worker 开箱即享 `agy-fast-mcp --cli` 加速（随时可用 `config --swarm-rules off` 退出并自动清理）；补强插件仓库根跳过、`core.fsmonitor=false`、符号链接工作区 `realpath` 防误改已跟踪 `GEMINI.md`、`.git/info/exclude` 写失败即中止、嵌套路径 glob 转义、`config --reset` 保留活跃 `GEMINI.md` 以及跨 `GEMINI_HOME`/隔离 ACP 缓存回退与清理。
+- **全平台自动隔离 Antigravity ACP 为 `lazy` 模式（#252 感谢 `@tuandinh0801`；#257 感谢 `@1-pluto1`，关闭 #185）**：macOS / Linux / WSL2 / Windows 下的 T3 Code ACP 与 `$GEMINI_HOME/antigravity-acp` 默认以独立拷贝设为 `lazy`（主目录 Desktop 2.0 / IDE 保持 `eager`），自动迁移旧 POSIX ACP 软链，并在直指 `--target <ACP目录>`、后台自动更新与 `doctor` 检测中全链路保持一致。
+- **持久化自定义 `--tools` 工具子集与单文件多处编辑分流（#253/#254/#255 感谢 `@Lin830326`，关闭 #250）**：支持 `config --tools ...` 持久化自定义工具集（如保留 `run_checks` 同时仅排除 `apply_edits`），与 `--profile` 互斥且跨自动更新保留；无 `verify` 的单文件编辑（含 `edit_file(Edits)` 多处编辑）回归原生 `edit_file`；四语系 FAQ 明确区分 Desktop 2.0 会话级 Review Changes 抽屉与 IDE Git 侧边栏。
+- **新增 Objective-C / Lua / Makefile 大纲提取与 C/C++ 解析增强（#248/#249 感谢 `@At1xa`；#258 感谢 `@1-pluto1`）**：支持 `.m`/`.mm`/ObjC `.h`、`*.lua`、`Makefile`/`*.mk` 大纲及 `read_slices` 容器/`#-[::]` 简写、`batch_search` `fileType` 过滤，并支持 C/C++ 多行返回类型、模板特化与 C++20 `requires`。
+- **安全与稳定性加固（#242 感谢 `@yyyqqqgedfuyeg`；#243/#244/#245 感谢 `@UnnamedPeople-Chin`）**：更新器前置拦截非受管目录与软链接目标、Windows `.ps1` shim 防护、`path-suggest` 大小写去重与 fail-closed、`snapshot.ts` 全量替换 `localeCompare` 消除中文 locale 排序漂移、Windows CI 并发限流稳定测试、补齐 `assets/bottleneck-overview-zh.svg` 安装/更新拷贝与四语系 README / `SECURITY.md` / `package-lock.json` 同步。
+
+---
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

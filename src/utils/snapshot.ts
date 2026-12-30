@@ -211,6 +211,10 @@ const WORKSPACE_RULE_DIRS = [
   ".gemini/rules",
 ] as const;
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export async function detectOversizedWorkspaceRuleFiles(
   workspaceDir: string,
   options: { limitBytes?: number; scanTimeoutMs?: number } = {},
@@ -241,7 +245,7 @@ export async function detectOversizedWorkspaceRuleFiles(
       if (!res.ok) return [] as string[];
       return res.value
         .filter((e) => e.isFile() && /\.md$/i.test(e.name))
-        .sort((a, b) => a.name.localeCompare(b.name))
+        .sort((a, b) => compareCodeUnits(a.name, b.name))
         .slice(0, 16)
         .map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
     }),
@@ -270,7 +274,7 @@ export async function detectOversizedWorkspaceRuleFiles(
 
   return statResults
     .filter((item): item is OversizedRuleFile => item !== null)
-    .sort((a, b) => b.bytes - a.bytes || a.relPath.localeCompare(b.relPath));
+    .sort((a, b) => b.bytes - a.bytes || compareCodeUnits(a.relPath, b.relPath));
 }
 
 export function formatRuleLimitNotice(
@@ -983,7 +987,9 @@ function formatNestedRulesSummary(rulePaths: string[]): string | null {
     const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
     const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
     if (aPrio !== bPrio) return aPrio - bPrio;
-    return a.localeCompare(b);
+    // Use deterministic UTF-16 code-unit order so CJK/non-ASCII rule paths do not
+    // reshuffle across host locales (e.g. LANG=zh_CN.UTF-8 pinyin vs en_US.UTF-8).
+    return a < b ? -1 : a > b ? 1 : 0;
   });
 
   const prefix = "Rules: ";
@@ -1088,7 +1094,7 @@ async function getTwoLevelTree(
       const bCollapse =
         b.isDirectory() && SNAPSHOT_COLLAPSE_DIRS_LOWER.has(b.name.toLowerCase());
       if (aCollapse !== bCollapse) return aCollapse ? 1 : -1;
-      return a.name.localeCompare(b.name);
+      return compareCodeUnits(a.name, b.name);
     });
 
   if (filteredTop.length === 0) return { treeSummary: null, rulesSummary: null };
@@ -1189,7 +1195,7 @@ async function getTwoLevelTree(
               const bPrio = SNAPSHOT_PRIORITY_SUBDIRS.has(b.name);
               if (aPrio !== bPrio) return aPrio ? -1 : 1;
             }
-            return a.name.localeCompare(b.name);
+            return compareCodeUnits(a.name, b.name);
           });
         if (SNAPSHOT_COLLAPSE_DIRS_LOWER.has(entry.name.toLowerCase())) {
           subResults[idx] = {
@@ -1786,7 +1792,7 @@ async function formatWorkspacesAndPathsSummary(
             .filter(
               (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules",
             )
-            .sort((a, b) => a.name.localeCompare(b.name));
+            .sort((a, b) => compareCodeUnits(a.name, b.name));
           for (const d of subDirs) {
             if (performance.now() >= deadlineMs) break;
             const rel = `${simpleGlob[1]}/${d.name}`;
@@ -1830,7 +1836,7 @@ async function formatWorkspacesAndPathsSummary(
     }
 
     const topScope = [...scopes.entries()].sort(
-      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+      (a, b) => b[1] - a[1] || compareCodeUnits(a[0], b[0]),
     )[0]?.[0];
     const details: string[] = [];
     if (pkgCount > 0) details.push(`${pkgCount} pkg${pkgCount === 1 ? "" : "s"}`);
@@ -1881,7 +1887,7 @@ async function getProjectAndEnvSummary(
           !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase()) &&
           !(rootIgnoreRules.length > 0 && isGitignored(e.name, true, rootIgnoreRules)),
       )
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort((a, b) => compareCodeUnits(a.name, b.name))
       .slice(0, 8);
 
     let nextIdx = 0;
@@ -1928,7 +1934,7 @@ async function getProjectAndEnvSummary(
   }
 
   subHints.sort();
-  subCues.sort((a, b) => a.name.localeCompare(b.name));
+  subCues.sort((a, b) => compareCodeUnits(a.name, b.name));
   const allHints = [...rootHints, ...subHints];
   const projectSummary =
     allHints.length > 0

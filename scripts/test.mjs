@@ -67,7 +67,7 @@ try {
   const concurrencyArgs = supportsTestConcurrency
     ? Number.isInteger(envConcurrency) && envConcurrency > 0
       ? [`--test-concurrency=${envConcurrency}`]
-      : !process.env.CI && process.platform === "win32"
+      : process.platform === "win32"
         ? ["--test-concurrency=2"]
         : []
     : [];

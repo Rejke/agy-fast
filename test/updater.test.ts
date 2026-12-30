@@ -24,6 +24,7 @@ import {
   getHomeDir,
   getUpdaterPaths,
   parseAutoUpdateMode,
+  parseConfiguredTools,
   parseSha256Sums,
   parseUpdateChannel,
   pickLatestSemverTag,
@@ -58,6 +59,7 @@ describe("updater optional files", () => {
     const installSrc = await fs.readFile(INSTALL_SCRIPT, "utf8");
     for (const rel of [
       "docs/TERMUX.md",
+      "assets/bottleneck-overview-zh.svg",
       "assets/sponsor-qoder-light.svg",
       "assets/sponsor-qoder-dark.svg",
     ] as const) {
@@ -678,6 +680,60 @@ describe("auto-updater", () => {
       "quick_outline",
       "read_slices",
     ]);
+
+    // 9. Persisted custom tools array in config.json is preserved across copied auto-updates
+    assert.deepEqual(
+      parseConfiguredTools(["batch_search", "quick_outline", "batch_search"]),
+      ["batch_search", "quick_outline"],
+    );
+    assert.deepEqual(
+      parseConfiguredTools("batch_search, quick_outline, read_slices, run_checks"),
+      ["batch_search", "quick_outline", "read_slices", "run_checks"],
+    );
+    assert.equal(parseConfiguredTools([]), null);
+    assert.equal(parseConfiguredTools(["batch_search", "unknown_tool"]), null);
+    assert.equal(parseConfiguredTools("batch_search,"), null);
+
+    const customToolsDir = path.join(rootTmp, "custom-tools-copied-plugin");
+    const customToolsCacheDir = path.join(rootTmp, "custom-tools-copied-cache");
+    const customSubset = ["batch_search", "quick_outline", "read_slices", "run_checks"];
+    await copyRuntimeFixture(customToolsDir, "0.2.0", "release-0.2.0");
+    await fs.mkdir(customToolsCacheDir, { recursive: true });
+    await fs.writeFile(
+      path.join(customToolsCacheDir, "config.json"),
+      JSON.stringify({ tools: customSubset }),
+      "utf8",
+    );
+    const customToolsSettings = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: customToolsCacheDir,
+    });
+    assert.deepEqual(customToolsSettings.tools, customSubset);
+    const envOverridesCustomTools = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: customToolsCacheDir,
+      AGY_FAST_PROFILE: "minimal",
+    });
+    assert.equal(envOverridesCustomTools.tools, null);
+    assert.equal(envOverridesCustomTools.toolProfile, "minimal");
+
+    const customToolsUpdRes = await runPluginUpdate({
+      pluginDir: customToolsDir,
+      repoUrl: originRepoUrl,
+      env: { ...process.env, AGY_FAST_CACHE_DIR: customToolsCacheDir },
+    });
+    assert.equal(customToolsUpdRes.status, "updated");
+    const updatedCustomToolsMcpCfg = JSON.parse(
+      await fs.readFile(path.join(customToolsDir, "mcp_config.json"), "utf8"),
+    );
+    assert.deepEqual(updatedCustomToolsMcpCfg.mcpServers.fast.args.slice(-2), [
+      "--tools",
+      customSubset.join(","),
+    ]);
+    assert.deepEqual(
+      Object.keys(updatedCustomToolsMcpCfg.mcpServers.fast.tools).sort(),
+      [...customSubset].sort(),
+    );
   });
 
   it("blocks git option injection in repoUrl, avoids release->main error fallback, and handles verifyStagedPlugin EPIPE/stderr", async () => {
@@ -1253,6 +1309,44 @@ rl.on("line", (line) => {
       );
       assert.match(profileNoopOut, /already up to date/);
       assert.doesNotMatch(profileNoopOut, /Synced T3 Code ACP/);
+
+      // Up-to-date `update --tools ...` on Windows must NOT be skipped by alreadySyncedCopy
+      // and must persist custom tools (clearing toolProfile) and propagate to isolated copies.
+      const customToolsCsv = "batch_search,quick_outline,read_slices,run_checks";
+      const toolsUpdateOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--tools", customToolsCsv],
+        { env, encoding: "utf8" },
+      );
+      assert.match(toolsUpdateOut, /already up to date/);
+      assert.match(toolsUpdateOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      const primaryToolsMcp = JSON.parse(
+        await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+      );
+      const t3ToolsMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.deepEqual(primaryToolsMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        customToolsCsv,
+      ]);
+      assert.deepEqual(t3ToolsMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        customToolsCsv,
+      ]);
+      assert.equal(t3ToolsMcp.mcpServers.fast.tools, undefined);
+      const persistedAfterToolsUpdate = JSON.parse(
+        await fs.readFile(path.join(cacheDir, "config.json"), "utf8"),
+      );
+      assert.deepEqual(persistedAfterToolsUpdate.tools, customToolsCsv.split(","));
+      assert.equal(persistedAfterToolsUpdate.toolProfile, undefined);
+
+      // Restore profile minimal so the subsequent drift test keeps its original expectations
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--profile", "minimal"],
+        { env, encoding: "utf8" },
+      );
 
       // Drifting isolated mcp_config.json is detected and healed on plain up-to-date `update`
       const driftedMcp = structuredClone(t3MinimalMcp);
@@ -2358,5 +2452,227 @@ rl.on("line", (line) => {
       "utf8",
     );
     assert.ok(!afterBackup.includes(COMPACT_RULES_MARKER));
+  });
+
+  it("refuses updating unmanaged directories and symlinked subdirectories or files", async () => {
+    const cleanHome = path.join(rootTmp, "home-guard-unmanaged");
+    const makeGuardEnv = (name: string) => ({
+      ...process.env,
+      HOME: cleanHome,
+      USERPROFILE: cleanHome,
+      AGY_FAST_CACHE_DIR: path.join(rootTmp, `guard-cache-${name}`),
+    });
+
+    // 1. Arbitrary unmanaged directory without plugin.json
+    const unmanagedDir = path.join(rootTmp, "unmanaged-dir");
+    await fs.mkdir(unmanagedDir, { recursive: true });
+    await fs.writeFile(path.join(unmanagedDir, "README.md"), "keep-me\n", "utf8");
+    const unmanagedRes = await runPluginUpdate({
+      pluginDir: unmanagedDir,
+      repoUrl: originRepoUrl,
+      env: makeGuardEnv("unmanaged"),
+    });
+    assert.equal(unmanagedRes.status, "error");
+    assert.match(unmanagedRes.message, /unmanaged|plugin\.json/i);
+    assert.equal(await fs.readFile(path.join(unmanagedDir, "README.md"), "utf8"), "keep-me\n");
+    await assert.rejects(fs.access(path.join(unmanagedDir, "plugin.json")));
+
+    // 2. Foreign plugin directory (plugin.json belonging to another plugin)
+    const foreignDir = path.join(rootTmp, "foreign-plugin");
+    await fs.mkdir(foreignDir, { recursive: true });
+    await fs.writeFile(
+      path.join(foreignDir, "plugin.json"),
+      JSON.stringify({ name: "other-plugin", version: "0.1.0" }, null, 2),
+      "utf8",
+    );
+    const foreignRes = await runPluginUpdate({
+      pluginDir: foreignDir,
+      repoUrl: originRepoUrl,
+      env: makeGuardEnv("foreign"),
+    });
+    assert.equal(foreignRes.status, "error");
+    assert.match(foreignRes.message, /unmanaged|agy-fast/i);
+    const foreignManifest = JSON.parse(await fs.readFile(path.join(foreignDir, "plugin.json"), "utf8"));
+    assert.equal(foreignManifest.name, "other-plugin");
+
+    // 3. Copied agy-fast install with rules/ replaced by a symlink/junction outside pluginDir
+    const linkDirType = process.platform === "win32" ? "junction" : "dir";
+    const symlinkSubdirPlugin = path.join(rootTmp, "symlink-rules-plugin");
+    await copyRuntimeFixture(symlinkSubdirPlugin, "0.2.0", "symlink-rules-0.2.0");
+    await fs.rm(path.join(symlinkSubdirPlugin, "rules"), { recursive: true, force: true });
+    const outsideRulesDir = path.join(rootTmp, "outside-rules");
+    await fs.mkdir(outsideRulesDir, { recursive: true });
+    await fs.writeFile(path.join(outsideRulesDir, "AGENTS.md"), "outside-keep\n", "utf8");
+    await fs.symlink(outsideRulesDir, path.join(symlinkSubdirPlugin, "rules"), linkDirType);
+
+    const symlinkRulesRes = await runPluginUpdate({
+      pluginDir: symlinkSubdirPlugin,
+      repoUrl: originRepoUrl,
+      env: makeGuardEnv("symlink-rules"),
+    });
+    assert.equal(symlinkRulesRes.status, "error");
+    assert.match(symlinkRulesRes.message, /symbolic link/i);
+    assert.equal(await fs.readFile(path.join(outsideRulesDir, "AGENTS.md"), "utf8"), "outside-keep\n");
+    assert.equal(await readInstalledVersion(symlinkSubdirPlugin), "0.2.0");
+
+    // 4. Copied agy-fast install with compact rulesProfile and scripts/ replaced by a symlink/junction
+    const symlinkScriptsPlugin = path.join(rootTmp, "symlink-scripts-plugin");
+    await copyRuntimeFixture(symlinkScriptsPlugin, "0.2.0", "symlink-scripts-0.2.0");
+    await fs.rm(path.join(symlinkScriptsPlugin, "scripts"), { recursive: true, force: true });
+    const outsideScriptsDir = path.join(rootTmp, "outside-scripts");
+    await fs.mkdir(outsideScriptsDir, { recursive: true });
+    await fs.symlink(outsideScriptsDir, path.join(symlinkScriptsPlugin, "scripts"), linkDirType);
+
+    const compactHome = path.join(rootTmp, "home-guard-compact");
+    const compactPaths = getUpdaterPaths({ ...makeGuardEnv("symlink-scripts"), HOME: compactHome, USERPROFILE: compactHome });
+    await fs.mkdir(path.dirname(compactPaths.configFile), { recursive: true });
+    await fs.writeFile(compactPaths.configFile, JSON.stringify({ rulesProfile: "compact" }), "utf8");
+
+    const symlinkScriptsRes = await runPluginUpdate({
+      pluginDir: symlinkScriptsPlugin,
+      repoUrl: originRepoUrl,
+      env: {
+        ...makeGuardEnv("symlink-scripts"),
+        HOME: compactHome,
+        USERPROFILE: compactHome,
+      },
+    });
+    assert.equal(symlinkScriptsRes.status, "error");
+    assert.match(symlinkScriptsRes.message, /symbolic link/i);
+    await assert.rejects(fs.access(path.join(outsideScriptsDir, ".rules-default.md")));
+    assert.equal(await readInstalledVersion(symlinkScriptsPlugin), "0.2.0");
+  });
+
+  it("preserves lazy mcp_config.json when auto-updating copied isolated ACP profiles and migrates POSIX symlinked ACP profiles on update (#185)", async () => {
+    const acpHome = path.join(rootTmp, "acp-auto-update-home");
+    const primaryPluginDir = path.join(acpHome, ".gemini", "config", "plugins", "agy-fast");
+    const t3ProfileRoot = path.join(
+      acpHome,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "acpauto12345678",
+    );
+    const t3PluginDir = path.join(t3ProfileRoot, "config", "plugins", "agy-fast");
+    await fs.mkdir(path.join(t3ProfileRoot, "antigravity-acp"), { recursive: true });
+    await copyRuntimeFixture(primaryPluginDir, "0.2.0", "primary-0.2.0");
+    await copyRuntimeFixture(t3PluginDir, "0.2.0", "t3-0.2.0");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: acpHome,
+      USERPROFILE: acpHome,
+      AGY_FAST_REPO: originRepoUrl,
+    };
+    delete env.GEMINI_HOME;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+    delete env.AGY_FAST_TOOL_LOADING;
+    delete env.AGY_FAST_CACHE_DIR;
+    delete env.AGY_FAST_FORCE_ISOLATED_COPY;
+
+    // 1. Direct runPluginUpdate on an isolated T3 Code ACP copied dir keeps lazy mcp_config.json
+    //    when no explicit toolLoading override is saved, while primary Desktop keeps eager.
+    const isoRes = await runPluginUpdate({
+      pluginDir: t3PluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(isoRes.status, "updated");
+    assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+    const t3Mcp = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+    assert.equal(t3Mcp.mcpServers.fast.tools, undefined);
+
+    const primaryRes = await runPluginUpdate({
+      pluginDir: primaryPluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(primaryRes.status, "updated");
+    const primaryMcp = JSON.parse(
+      await fs.readFile(path.join(primaryPluginDir, "mcp_config.json"), "utf8"),
+    );
+    assert.equal(primaryMcp.mcpServers.fast.tools.batch_search.eager, true);
+
+    // 2. Up-to-date `install.mjs update` on POSIX migrates a legacy symlinked T3 Code ACP profile
+    //    into a lazy copied directory and then no-ops once already synced.
+    if (process.platform !== "win32") {
+      await fs.rm(t3PluginDir, { recursive: true, force: true });
+      await fs.symlink(primaryPluginDir, t3PluginDir, "dir");
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+
+      const migrateOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "update"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(migrateOut, /Synced T3 Code ACP \(acpauto1\) \(copied\)/);
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      const migratedMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(migratedMcp.mcpServers.fast.tools, undefined);
+
+      const noopOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "update"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(noopOut, /already up to date/);
+      assert.doesNotMatch(noopOut, /Synced T3 Code ACP/);
+    }
+
+    // 3. Cross-PR (#254 + #257): isolated ACP auto-update with persisted custom tools preserves
+    //    BOTH lazy mode (no mcpServers.fast.tools) AND --tools args, and infers preset toolProfile.
+    const cfgDir = path.join(acpHome, ".gemini", "cache", "agy-fast");
+    await fs.mkdir(cfgDir, { recursive: true });
+    await fs.writeFile(
+      path.join(cfgDir, "config.json"),
+      `${JSON.stringify({ tools: ["batch_search", "quick_outline", "read_slices"] }, null, 2)}\n`,
+      "utf8",
+    );
+    const resolvedSettings = await resolveUpdaterSettings(env);
+    assert.equal(resolvedSettings.toolProfile, "readonly");
+    assert.deepEqual(resolvedSettings.tools, ["batch_search", "quick_outline", "read_slices"]);
+
+    await copyRuntimeFixture(t3PluginDir, "0.2.0", "t3-custom-0.2.0");
+    const customIsoRes = await runPluginUpdate({
+      pluginDir: t3PluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(customIsoRes.status, "updated");
+    const customT3Mcp = JSON.parse(
+      await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+    );
+    assert.equal(customT3Mcp.mcpServers.fast.tools, undefined);
+    const toolsIdx = customT3Mcp.mcpServers.fast.args.indexOf("--tools");
+    assert.ok(toolsIdx >= 0);
+    assert.equal(customT3Mcp.mcpServers.fast.args[toolsIdx + 1], "batch_search,quick_outline,read_slices");
+
+    // 4. Unmanaged / foreign-plugin directories fail early even on --check or higher foreign version
+    const unmanagedCheckDir = path.join(rootTmp, "unmanaged-check-only");
+    await fs.mkdir(unmanagedCheckDir, { recursive: true });
+    const unmanagedCheckRes = await runPluginUpdate({
+      pluginDir: unmanagedCheckDir,
+      repoUrl: originRepoUrl,
+      checkOnly: true,
+      env,
+    });
+    assert.equal(unmanagedCheckRes.status, "error");
+    assert.match(unmanagedCheckRes.message, /unmanaged|plugin\.json/i);
+
+    const highForeignDir = path.join(rootTmp, "high-foreign-plugin");
+    await fs.mkdir(highForeignDir, { recursive: true });
+    await fs.writeFile(
+      path.join(highForeignDir, "plugin.json"),
+      JSON.stringify({ name: "other-plugin", version: "9.9.9" }),
+      "utf8",
+    );
+    const highForeignRes = await runPluginUpdate({
+      pluginDir: highForeignDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(highForeignRes.status, "error");
+    assert.match(highForeignRes.message, /unmanaged|agy-fast/i);
   });
 });

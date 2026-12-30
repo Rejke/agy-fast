@@ -23,7 +23,7 @@ export function splitSymbolShorthandSpec(
     if (hashBeforeSep >= 0 && hashBeforeSep > lastSlashBeforeSep) {
       const between = trimmed.slice(hashBeforeSep + 1, sepIdx).trim();
       const baseBeforeHash = trimmed.slice(lastSlashBeforeSep + 1, hashBeforeSep);
-      const betweenStartsLikeIdent = /^[A-Za-z_$]/.test(between);
+      const betweenStartsLikeIdent = /^(?:[A-Za-z_$]|[-+]\[(?:[A-Za-z_:]|$))/.test(between);
       const betweenHasDot = between.includes(".");
       const baseHasDot = baseBeforeHash.includes(".");
       if (betweenStartsLikeIdent && (!betweenHasDot || baseHasDot)) {

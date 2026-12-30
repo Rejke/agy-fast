@@ -4262,4 +4262,37 @@ describe("createSymbolClassifier C preprocessor lines", () => {
     assert.equal(classify("src/app.py", "# if MAX_SIZE > 8, shrink buffer"), "tests/comments");
     assert.equal(classify("config.yml", "# warning: MAX_SIZE is deprecated"), "tests/comments");
   });
+
+  it("supports fileType filters for objc, objcpp, lua, make, and makefile", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ft-objc-make-"));
+    try {
+      await fs.writeFile(path.join(dir, "App.m"), "const char *TAG = \"FT_MATCH_99\";\n", "utf8");
+      await fs.writeFile(path.join(dir, "Bridge.mm"), "const char *TAG = \"FT_MATCH_99\";\n", "utf8");
+      await fs.writeFile(path.join(dir, "init.lua"), "local TAG = \"FT_MATCH_99\"\n", "utf8");
+      await fs.writeFile(path.join(dir, "Makefile"), "TAG := FT_MATCH_99\n", "utf8");
+      await fs.writeFile(path.join(dir, "rules.mk"), "TAG := FT_MATCH_99\n", "utf8");
+      await fs.writeFile(path.join(dir, "other.txt"), "FT_MATCH_99\n", "utf8");
+
+      const res = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "FT_MATCH_99", fileType: "objc", outputMode: "files_with_matches" },
+          { type: "text", pattern: "FT_MATCH_99", fileType: "makefile", outputMode: "files_with_matches" },
+          { type: "text", pattern: "FT_MATCH_99", fileType: "lua", outputMode: "files_with_matches" },
+        ],
+      });
+      assert.equal(res.isError, false, res.text);
+      const sections = res.text.split("\n\n");
+      assert.match(sections[0]!, /App\.m/);
+      assert.match(sections[0]!, /Bridge\.mm/);
+      assert.doesNotMatch(sections[0]!, /other\.txt/);
+      assert.match(sections[1]!, /Makefile/);
+      assert.match(sections[1]!, /rules\.mk/);
+      assert.doesNotMatch(sections[1]!, /App\.m/);
+      assert.match(sections[2]!, /init\.lua/);
+      assert.doesNotMatch(sections[2]!, /Makefile/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

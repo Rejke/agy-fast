@@ -607,21 +607,27 @@ describe("installer", () => {
         env,
         encoding: "utf8",
       });
-      assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\)/);
+      assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\) \(copied\)/);
       assert.match(out, /Synced GEMINI_HOME/);
       assert.match(out, /T3 Code ACP \(ac0a3dfd\): OK/);
       assert.match(out, /GEMINI_HOME: OK/);
+      const t3Stat = await fs.lstat(t3PluginDir);
+      const envStat = await fs.lstat(envPluginDir);
+      assert.equal(t3Stat.isSymbolicLink(), false);
+      assert.equal(t3Stat.isDirectory(), true);
+      const t3McpAfter = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      const primaryMcpAfter = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpAfter.mcpServers.fast.tools, undefined);
+      assert.equal(primaryMcpAfter.mcpServers.fast.tools.batch_search.eager, true);
       if (process.platform === "win32") {
-        assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\) \(copied\)/);
-        const t3Stat = await fs.lstat(t3PluginDir);
-        const envStat = await fs.lstat(envPluginDir);
-        assert.equal(t3Stat.isSymbolicLink(), false);
-        assert.equal(t3Stat.isDirectory(), true);
         assert.equal(envStat.isSymbolicLink(), false);
         assert.equal(envStat.isDirectory(), true);
       } else {
-        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
-        assert.equal((await fs.lstat(envPluginDir)).isSymbolicLink(), true);
+        assert.equal(envStat.isSymbolicLink(), true);
       }
       assert.ok((await fs.stat(path.join(t3PluginDir, "dist", "mcp-server.mjs"))).isFile());
       assert.ok((await fs.stat(path.join(envPluginDir, "plugin.json"))).isFile());
@@ -856,13 +862,25 @@ describe("installer", () => {
           extraPrimaryRule,
         );
 
-        // 7. Windows isolated copy install --profile readonly propagates mcp_config.json tools to isolated profile
+        // 7. Windows isolated copy install --profile readonly propagates --tools while keeping T3 Code ACP lazy by default
         execFileSync(
           process.execPath,
           [INSTALL_SCRIPT, "install", "--no-enable", "--profile", "readonly"],
           { env, encoding: "utf8" },
         );
         assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+        const primaryRoMcp = JSON.parse(
+          await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+        );
+        assert.deepEqual(primaryRoMcp.mcpServers.fast.args.slice(-2), [
+          "--tools",
+          "batch_search,quick_outline,read_slices",
+        ]);
+        assert.deepEqual(Object.keys(primaryRoMcp.mcpServers.fast.tools).sort(), [
+          "batch_search",
+          "quick_outline",
+          "read_slices",
+        ]);
         const isoRoMcp = JSON.parse(
           await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
         );
@@ -870,14 +888,215 @@ describe("installer", () => {
           "--tools",
           "batch_search,quick_outline,read_slices",
         ]);
-        assert.deepEqual(Object.keys(isoRoMcp.mcpServers.fast.tools).sort(), [
+        assert.equal(isoRoMcp.mcpServers.fast.tools, undefined);
+
+        // 8. Windows isolated copy install --tools propagates custom subset while keeping T3 Code ACP lazy
+        execFileSync(
+          process.execPath,
+          [
+            INSTALL_SCRIPT,
+            "install",
+            "--no-enable",
+            "--tools",
+            "batch_search,quick_outline,read_slices,run_checks",
+          ],
+          { env, encoding: "utf8" },
+        );
+        const primaryToolsMcp = JSON.parse(
+          await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+        );
+        assert.deepEqual(primaryToolsMcp.mcpServers.fast.args.slice(-2), [
+          "--tools",
+          "batch_search,quick_outline,read_slices,run_checks",
+        ]);
+        assert.deepEqual(Object.keys(primaryToolsMcp.mcpServers.fast.tools).sort(), [
           "batch_search",
           "quick_outline",
           "read_slices",
+          "run_checks",
         ]);
+        const isoToolsMcp = JSON.parse(
+          await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+        );
+        assert.deepEqual(isoToolsMcp.mcpServers.fast.args.slice(-2), [
+          "--tools",
+          "batch_search,quick_outline,read_slices,run_checks",
+        ]);
+        assert.equal(isoToolsMcp.mcpServers.fast.tools, undefined);
       }
     } finally {
       await fs.rm(winHome, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults a copied T3 Code ACP profile to lazy while Desktop stays eager", async () => {
+    const acpHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-acp-lazy-"));
+    try {
+      const t3ProfileRoot = path.join(
+        acpHome,
+        ".t3",
+        "userdata",
+        "providers",
+        "antigravity",
+        "acp0lazy12345678",
+      );
+      await fs.mkdir(path.join(t3ProfileRoot, "config"), { recursive: true });
+      await fs.mkdir(path.join(t3ProfileRoot, "antigravity-acp"), { recursive: true });
+      const acpHomeEnv = makeIsolatedEnv(acpHome);
+      delete acpHomeEnv.AGY_FAST_FORCE_ISOLATED_COPY;
+      delete acpHomeEnv.AGY_FAST_TOOL_LOADING;
+      const env = acpHomeEnv;
+      const primaryDir = path.join(acpHome, ".gemini", "config", "plugins", "agy-fast");
+      const t3PluginDir = path.join(t3ProfileRoot, "config", "plugins", "agy-fast");
+
+      // Also verify isolated GEMINI_HOME with antigravity-acp/ defaults to a copied lazy profile on POSIX & Windows
+      const acpGeminiHome = path.join(acpHome, "custom-acp-gemini-home");
+      await fs.mkdir(path.join(acpGeminiHome, "config"), { recursive: true });
+      await fs.mkdir(path.join(acpGeminiHome, "antigravity-acp"), { recursive: true });
+      env.GEMINI_HOME = acpGeminiHome;
+      const geminiHomePluginDir = path.join(acpGeminiHome, "config", "plugins", "agy-fast");
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      assert.equal((await fs.lstat(geminiHomePluginDir)).isSymbolicLink(), false);
+      const acpCfg = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      const geminiHomeAcpCfg = JSON.parse(
+        await fs.readFile(path.join(geminiHomePluginDir, "mcp_config.json"), "utf8"),
+      );
+      const desktopCfg = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpCfg.mcpServers.fast.tools, undefined);
+      assert.equal(geminiHomeAcpCfg.mcpServers.fast.tools, undefined);
+      assert.equal(desktopCfg.mcpServers.fast.tools.batch_search.eager, true);
+
+      // Expected isolated MCP config matches the lazy ACP copy while Desktop stays eager (no force-copy env needed).
+      const installerMod = await import(pathToFileURL(INSTALL_SCRIPT).href);
+      const prevForceCopy = process.env.AGY_FAST_FORCE_ISOLATED_COPY;
+      const prevToolLoadingEnv = process.env.AGY_FAST_TOOL_LOADING;
+      try {
+        delete process.env.AGY_FAST_FORCE_ISOLATED_COPY;
+        delete process.env.AGY_FAST_TOOL_LOADING;
+        const isoMode = installerMod.isolatedAcpToolLoading(
+          { label: "T3 Code ACP (acp0lazy12345678)" },
+          "eager",
+          {},
+          "",
+        );
+        assert.equal(isoMode, "lazy");
+        assert.equal(
+          installerMod.isolatedAcpToolLoading({ label: "GEMINI_HOME", isAcp: true }, "eager", {}, ""),
+          "lazy",
+        );
+        if (process.platform !== "win32") {
+          assert.equal(
+            installerMod.isolatedAcpToolLoading({ label: "GEMINI_HOME", isAcp: false }, "eager", {}, ""),
+            "eager",
+          );
+        }
+        const expectedIsoMcp = installerMod.formatMcpConfigForMode(
+          desktopCfg,
+          isoMode,
+          "full",
+          desktopCfg.mcpServers.fast.command,
+        );
+        assert.equal(
+          expectedIsoMcp,
+          await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+        );
+        const expectedCustomIso = JSON.parse(
+          installerMod.formatMcpConfigForMode(
+            desktopCfg,
+            isoMode,
+            "custom",
+            desktopCfg.mcpServers.fast.command,
+            ["batch_search", "read_slices"],
+          )!,
+        );
+        assert.equal(expectedCustomIso.mcpServers.fast.tools, undefined);
+        assert.deepEqual(expectedCustomIso.mcpServers.fast.args.slice(-2), [
+          "--tools",
+          "batch_search,read_slices",
+        ]);
+      } finally {
+        if (prevForceCopy === undefined) delete process.env.AGY_FAST_FORCE_ISOLATED_COPY;
+        else process.env.AGY_FAST_FORCE_ISOLATED_COPY = prevForceCopy;
+        if (prevToolLoadingEnv === undefined) delete process.env.AGY_FAST_TOOL_LOADING;
+        else process.env.AGY_FAST_TOOL_LOADING = prevToolLoadingEnv;
+      }
+
+      // config --profile / --node-path / --reset must keep copied T3 Code ACP lazy.
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--profile", "readonly"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpAfterProfile = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      const desktopAfterProfile = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpAfterProfile.mcpServers.fast.tools, undefined);
+      assert.ok(acpAfterProfile.mcpServers.fast.args.includes("--tools"));
+      assert.equal(desktopAfterProfile.mcpServers.fast.tools.batch_search.eager, true);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--node-path", "auto"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpAfterNodePath = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpAfterNodePath.mcpServers.fast.tools, undefined);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpAfterReset = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      const desktopAfterReset = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpAfterReset.mcpServers.fast.tools, undefined);
+      assert.equal(desktopAfterReset.mcpServers.fast.tools.batch_search.eager, true);
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--tool-loading", "eager"],
+        { env, encoding: "utf8" },
+      );
+      const forced = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      assert.equal(forced.mcpServers.fast.tools.batch_search.eager, true);
+
+      // A later plain install or config --profile must keep the saved toolLoading: "eager".
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+      const kept = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      assert.equal(kept.mcpServers.fast.tools.batch_search.eager, true);
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--profile", "readonly"], {
+        env,
+        encoding: "utf8",
+      });
+      const keptAfterConfig = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(keptAfterConfig.mcpServers.fast.tools.batch_search.eager, true);
+      const saved = JSON.parse(
+        await fs.readFile(
+          path.join(acpHome, ".gemini", "cache", "agy-fast", "config.json"),
+          "utf8",
+        ),
+      );
+      assert.equal(saved.toolLoading, "eager");
+    } finally {
+      await fs.rm(acpHome, { recursive: true, force: true });
     }
   });
 
@@ -1594,11 +1813,11 @@ describe("installer", () => {
       );
       assert.throws(
         () =>
-          execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--tools", "batch_search"], {
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--tools", "batch_search"], {
             env,
             encoding: "utf8",
           }),
-        /only supported with the 'mcp-config' command/,
+        /--tools is only supported with 'install', 'update', 'config', 'mcp-config', or 'swarm-brief'/,
       );
     } finally {
       await fs.rm(cfgHome, { recursive: true, force: true });
@@ -1780,7 +1999,7 @@ describe("installer", () => {
         toolProfile: "full",
         rulesProfile: "default",
         spill: true,
-        swarmRules: false,
+        swarmRules: true,
       });
       assert.deepEqual(setJson.envOverrides, {});
       assert.match(
@@ -1840,7 +2059,7 @@ describe("installer", () => {
         toolProfile: "full",
         rulesProfile: "default",
         spill: true,
-        swarmRules: false,
+        swarmRules: true,
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
         lastCheckAt: "2026-06-03T10:00:00Z",
@@ -1901,6 +2120,13 @@ describe("installer", () => {
         [["config", "--profile="], /Invalid value after --profile/],
         [["config", "--profile", "--json"], /Invalid value after --profile/],
         [["config", "--profile=bogus"], /Invalid value after --profile/],
+        [["config", "--tools="], /Invalid --tools value/],
+        [["config", "--tools", "--json"], /Missing value after --tools/],
+        [["config", "--tools=bogus"], /Unknown tool\(s\) in --tools/],
+        [["config", "--tools=batch_search,"], /empty tool entry/i],
+        [["install", "--profile", "readonly", "--tools", "batch_search"], /Cannot combine --profile and --tools/],
+        [["config", "--profile", "readonly", "--tools", "batch_search"], /Cannot combine --profile and --tools/],
+        [["update", "--profile", "readonly", "--tools", "batch_search"], /Cannot combine --profile and --tools/],
         [["install", "--target="], /Missing directory path after --target/],
         [["install", "--target", "--no-enable"], /Missing directory path after --target/],
         [["install", "--project="], /Missing directory path after --project/],
@@ -1913,6 +2139,7 @@ describe("installer", () => {
         [["config", "--reset", "--auto-update", "off"], /--reset cannot be combined/],
         [["config", "--reset", "--tool-loading=lazy"], /--reset cannot be combined/],
         [["config", "--reset", "--profile=readonly"], /--reset cannot be combined/],
+        [["config", "--reset", "--tools=batch_search"], /--reset cannot be combined/],
         [["config", "--reset", "--spill=off"], /--reset cannot be combined/],
       ];
       for (const [args, pattern] of badInvocations) {
@@ -1995,6 +2222,8 @@ describe("installer", () => {
       [["uninstall", "--tool-loading", "lazy"], /--tool-loading is only supported/],
       [["doctor", "--profile", "readonly"], /--profile is only supported/],
       [["uninstall", "--profile=minimal"], /--profile is only supported/],
+      [["doctor", "--tools", "batch_search"], /--tools is only supported/],
+      [["uninstall", "--tools=batch_search"], /--tools is only supported/],
       [["update", "--link"], /--link is only supported with the 'install' command/],
       [["config", "--link"], /--link is only supported with the 'install' command/],
       [["doctor", "--no-enable"], /--no-enable is only supported with the 'install' or 'uninstall' commands/],
@@ -3015,6 +3244,239 @@ describe("installer", () => {
     }
   });
 
+  it("persists --tools across install, config, reset, profile switching, env overrides, and doctor drift diagnostics", async () => {
+    const toolsHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-tools-persist-"));
+    try {
+      const cacheDir = path.join(toolsHome, ".gemini", "cache", "agy-fast");
+      const cfgPath = path.join(cacheDir, "config.json");
+      const makeCleanEnv = (extra: Record<string, string | undefined> = {}) => {
+        const env = makeIsolatedEnv(toolsHome);
+        for (const key of Object.keys(env)) {
+          if (key.toUpperCase().startsWith("AGY_FAST_")) delete env[key];
+        }
+        env.AGY_FAST_CACHE_DIR = cacheDir;
+        for (const [k, v] of Object.entries(extra)) {
+          if (v === undefined) delete env[k];
+          else env[k] = v;
+        }
+        return env;
+      };
+      const env = makeCleanEnv();
+      const pluginDir = path.join(toolsHome, ".gemini", "config", "plugins", "agy-fast");
+      const mcpCfgPath = path.join(pluginDir, "mcp_config.json");
+      const noApplyEdits = ["batch_search", "quick_outline", "read_slices", "run_checks"];
+      const noApplyEditsCsv = noApplyEdits.join(",");
+
+      // 1. install --tools persists custom subset (without apply_edits) and passes doctor cleanly
+      const installOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--tools", noApplyEditsCsv],
+        { env, encoding: "utf8" },
+      );
+      assert.match(installOut, /Applied MCP tool subset: batch_search, quick_outline, read_slices, run_checks\./);
+      assert.match(installOut, /MCP server\s+: OK \(4 tools:/);
+      assert.match(
+        installOut,
+        /4\/4 tools eager in mcp_config\.json; tools=batch_search,quick_outline,read_slices,run_checks\)/,
+      );
+
+      const diskCfgAfterInstall = JSON.parse(await fs.readFile(cfgPath, "utf8"));
+      assert.deepEqual(diskCfgAfterInstall.tools, noApplyEdits);
+      assert.equal(diskCfgAfterInstall.toolProfile, undefined);
+
+      const installedMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(installedMcp.mcpServers.fast.args.slice(-2), ["--tools", noApplyEditsCsv]);
+      assert.deepEqual(Object.keys(installedMcp.mcpServers.fast.tools).sort(), [...noApplyEdits].sort());
+
+      const cfgText = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(cfgText, /toolProfile\s+: custom/);
+      assert.match(cfgText, /tools\s+: batch_search,quick_outline,read_slices,run_checks/);
+
+      const docJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(docJson.ok, true);
+      assert.deepEqual([...docJson.mcpTools].sort(), [...noApplyEdits].sort());
+      assert.equal(docJson.hostCompat.activeEditsSchemaType, "disabled");
+      assert.equal(docJson.toolLoading.profile, "custom");
+      assert.equal(docJson.toolLoading.installedProfile, "custom");
+      assert.equal(docJson.toolLoading.profileMismatch, false);
+      assert.equal(docJson.toolProfile.effective, "custom");
+      assert.equal(docJson.toolProfile.saved, null);
+      assert.deepEqual(docJson.toolProfile.savedTools, noApplyEdits);
+      assert.deepEqual(docJson.toolProfile.effectiveTools, noApplyEdits);
+      assert.deepEqual(docJson.toolProfile.expectedTools, noApplyEdits);
+      assert.deepEqual(docJson.toolProfile.configuredTools, noApplyEdits);
+      assert.equal(docJson.toolProfile.installed, "custom");
+      assert.equal(docJson.toolProfile.mismatch, false);
+
+      // 2. Plain re-install and unrelated config updates preserve persisted --tools
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      const afterReinstallMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(afterReinstallMcp.mcpServers.fast.args.slice(-2), ["--tools", noApplyEditsCsv]);
+
+      const lazyOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", "--tool-loading", "lazy"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(lazyOut, /Applied 'lazy' mode \(tools='batch_search,quick_outline,read_slices,run_checks'\)/);
+      const lazyMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(lazyMcp.mcpServers.fast.args.slice(-2), ["--tools", noApplyEditsCsv]);
+      assert.equal(lazyMcp.mcpServers.fast.tools, undefined);
+
+      // 3. Switching to --profile clears persisted tools; switching back to --tools clears persisted toolProfile
+      const switchProfileJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "config", "--no-acp", "--profile", "readonly", "--json"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.equal(switchProfileJson.saved.toolProfile, "readonly");
+      assert.equal(switchProfileJson.saved.tools, undefined);
+      assert.equal(switchProfileJson.effective.toolProfile, "readonly");
+      assert.equal(switchProfileJson.effective.tools, undefined);
+      const roMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.deepEqual(roMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+
+      const switchToolsJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "config", "--no-acp", "--tools", noApplyEditsCsv, "--tool-loading", "eager", "--json"],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.equal(switchToolsJson.saved.toolProfile, undefined);
+      assert.deepEqual(switchToolsJson.saved.tools, noApplyEdits);
+      assert.equal(switchToolsJson.effective.toolProfile, "custom");
+      assert.deepEqual(switchToolsJson.effective.tools, noApplyEdits);
+      assert.match(
+        switchToolsJson.appliedToolLoadingNote,
+        /Applied 'eager' mode \(tools='batch_search,quick_outline,read_slices,run_checks'\)/,
+      );
+
+      // 4. AGY_FAST_PROFILE env var overrides saved --tools cleanly
+      const envRoJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: makeCleanEnv({ AGY_FAST_PROFILE: "readonly" }),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(envRoJson.effective.toolProfile, "readonly");
+      assert.equal(envRoJson.effective.tools, undefined);
+      assert.equal(envRoJson.envOverrides.toolProfile, "AGY_FAST_PROFILE");
+
+      const envRoDocJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env: makeCleanEnv({ AGY_FAST_PROFILE: "readonly" }),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(envRoDocJson.toolProfile.effective, "readonly");
+      assert.equal(envRoDocJson.toolProfile.installed, "custom");
+      assert.equal(envRoDocJson.toolProfile.mismatch, true);
+
+      // 5. Drift diagnostics for custom --tools on copied & symlink targets
+      await fs.writeFile(
+        cfgPath,
+        `${JSON.stringify({ tools: ["batch_search", "quick_outline"] }, null, 2)}\n`,
+        "utf8",
+      );
+      const driftDocText = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(
+        driftDocText,
+        /4\/4 tools eager in mcp_config\.json; tools=batch_search,quick_outline, mcp_config\.json=custom\)/,
+      );
+      assert.match(
+        driftDocText,
+        /Hint: run 'node ".*install\.mjs" config --tools batch_search,quick_outline' to sync mcp_config\.json \(currently custom: 4 tools\)\./,
+      );
+
+      const linkedTarget = path.join(toolsHome, "linked-tools-plugin");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--link", "--target", linkedTarget, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const linkDriftText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", linkedTarget, "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(
+        linkDriftText,
+        /Hint: tools='batch_search,quick_outline' differs from mcp_config\.json \(full: 5 tools; skipped automatic rewrite for symlink install; edit mcp_config\.json manually or reinstall as a copied install\)\./,
+      );
+      assert.doesNotMatch(linkDriftText, /config --tools/);
+
+      // 6. Specifying all 5 tools (with duplicates) deduplicates cleanly and omits --tools from mcp_config.json
+      const allFiveJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            INSTALL_SCRIPT,
+            "config",
+            "--no-acp",
+            "--tools",
+            "batch_search,apply_edits,read_slices,quick_outline,run_checks,batch_search",
+            "--json",
+          ],
+          { env, encoding: "utf8" },
+        ),
+      );
+      assert.equal(allFiveJson.saved.tools.length, 5);
+      const allFiveMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.equal(allFiveMcp.mcpServers.fast.args.includes("--tools"), false);
+      const allFiveDoc = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(allFiveDoc.ok, true);
+      assert.equal(allFiveDoc.toolProfile.mismatch, false);
+
+      // 7. config --reset clears persisted tools and restores default 5/5 eager
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", "--tools", noApplyEditsCsv],
+        { env, encoding: "utf8" },
+      );
+      const resetJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(resetJson.saved.tools, undefined);
+      assert.equal(resetJson.saved.toolProfile, undefined);
+      assert.equal(resetJson.effective.tools, undefined);
+      assert.equal(resetJson.effective.toolProfile, "full");
+      assert.match(resetJson.appliedToolLoadingNote, /Applied 'eager' mode \(profile='full'\)/);
+      const resetMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
+      assert.equal(resetMcp.mcpServers.fast.args.includes("--tools"), false);
+      assert.equal(Object.keys(resetMcp.mcpServers.fast.tools).length, 5);
+    } finally {
+      await fs.rm(toolsHome, { recursive: true, force: true });
+    }
+  });
+
   it("persists --spill on|off across install/config/update/reset, displays [env: AGY_FAST_SPILL], resolves GEMINI_HOME fallback, blocks symlink writes, and stays fail-open on unreadable spill cache in doctor", async () => {
     const spillHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-spill-cfg-"));
     try {
@@ -3868,8 +4330,67 @@ describe("installer", () => {
         encoding: "utf8",
       });
 
-      // 1. ACP surface + eager + cli-1.5.25 (while agy --version reports 1.5.26): non-fatal ok=true, warns clearly
+      // 0. Default install already isolates T3 Code ACP as a lazy copy while Desktop stays eager:
+      //    no false-positive acpEagerRisk warning when only the isolated ACP profile is present.
       const lsEnv = buildEnv({ ANTIGRAVITY_LS_VERSION: "cli-1.5.25" });
+      const jsonDefaultSafe = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(jsonDefaultSafe.ok, true);
+      assert.equal(jsonDefaultSafe.agyCliVersion, "1.5.26");
+      assert.equal(jsonDefaultSafe.toolLoading.acpEagerRisk, false);
+      assert.equal(jsonDefaultSafe.isolatedProfiles[0]?.toolLoading, "lazy");
+      assert.equal(jsonDefaultSafe.isolatedProfiles[0]?.eagerCount, 0);
+      assert.equal(jsonDefaultSafe.isolatedProfiles[0]?.acpEagerRisk, false);
+
+      // 0b. If an isolated ACP profile actually has eager tools (e.g. legacy POSIX symlink to eager
+      //     primary or explicit --tool-loading eager), doctor flags per-profile + top-level acpEagerRisk,
+      //     and config --reset restores Desktop=eager + ACP=lazy (clearing acpEagerRisk).
+      const primaryDir = path.join(home, ".gemini", "config", "plugins", "agy-fast");
+      const t3PluginDir = path.join(t3Root, "config", "plugins", "agy-fast");
+      if (process.platform !== "win32") {
+        await fs.rm(t3PluginDir, { recursive: true, force: true });
+        await fs.symlink(primaryDir, t3PluginDir, "dir");
+        const jsonLegacyLink = JSON.parse(
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+            env: lsEnv,
+            encoding: "utf8",
+          }),
+        );
+        assert.equal(jsonLegacyLink.ok, true);
+        assert.equal(jsonLegacyLink.toolLoading.acpEagerRisk, true);
+        assert.equal(jsonLegacyLink.isolatedProfiles[0]?.mode, "symlink");
+        assert.equal(jsonLegacyLink.isolatedProfiles[0]?.toolLoading, "eager");
+        assert.equal(jsonLegacyLink.isolatedProfiles[0]?.acpEagerRisk, true);
+        const textLegacyLink = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+          env: lsEnv,
+          encoding: "utf8",
+        });
+        assert.match(textLegacyLink, /eager MCP tools may fail on agy 1\.5\.25\+/);
+        assert.match(textLegacyLink, /linked ACP profile\(s\) share eager mcp_config\.json/);
+
+        // config --reset migrates the legacy POSIX symlink into a lazy copy while keeping primary eager
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--quiet"], {
+          env: baseEnv,
+          encoding: "utf8",
+        });
+        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+        const jsonAfterMigrate = JSON.parse(
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+            env: lsEnv,
+            encoding: "utf8",
+          }),
+        );
+        assert.equal(jsonAfterMigrate.toolLoading.acpEagerRisk, false);
+        assert.equal(jsonAfterMigrate.isolatedProfiles[0]?.mode, "copied");
+        assert.equal(jsonAfterMigrate.isolatedProfiles[0]?.toolLoading, "lazy");
+      }
+
+      // 1. Shared primary ACP surface (~/.gemini/antigravity-acp) + eager + cli-1.5.25 (while agy --version reports 1.5.26): non-fatal ok=true, warns clearly
+      await fs.mkdir(path.join(home, ".gemini", "antigravity-acp"), { recursive: true });
       const json1525 = JSON.parse(
         execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
           env: lsEnv,
@@ -4041,6 +4562,9 @@ describe("installer", () => {
     );
     assert.ok(compactText.includes(COMPACT_RULES_MARKER));
     assert.match(compactText, /quick_outline\(mode: "skeleton"\)/);
+    assert.match(compactText, /Pack `>=2` files or edit \+ `<=45s` `verify`/);
+    assert.match(compactText, /1-file edits\/multi-hunk w\/o `verify` -> `edit_file\(Edits\)`/);
+    assert.doesNotMatch(compactText, /`>=2` hunks/);
     assert.match(compactText, /Omit `startLine`\/`endLine` on unique targets/);
     assert.match(compactText, />150k/);
     assert.match(compactText, /agy-fast-mcp --cli/);
@@ -4173,6 +4697,85 @@ describe("installer", () => {
       );
       assert.equal(isoRestoreRes.applied, true);
       assert.equal(await fs.readFile(path.join(isolatedCopy, "rules", "AGENTS.md"), "utf8"), defaultSource);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves lazy default on direct --target isolated ACP commands, avoids false acpEagerRisk under GEMINI_HOME, and warns on invalid AGY_FAST_TOOLS", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-acp-direct-target-"));
+    try {
+      const home = path.join(tmp, "home");
+      const t3Root = path.join(home, ".t3", "userdata", "providers", "antigravity", "direct01");
+      const t3PluginDir = path.join(t3Root, "config", "plugins", "agy-fast");
+      const customAcpHome = path.join(tmp, "gemini-acp-home");
+      await fs.mkdir(path.join(t3Root, "antigravity-acp"), { recursive: true });
+      await fs.mkdir(path.join(t3Root, "config"), { recursive: true });
+      await fs.mkdir(path.join(customAcpHome, "antigravity-acp"), { recursive: true });
+      await fs.mkdir(path.join(customAcpHome, "config"), { recursive: true });
+
+      const env = makeIsolatedEnv(home, { GEMINI_HOME: customAcpHome });
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+
+      // 1. Primary Desktop doctor under GEMINI_HOME=<isolated-lazy-acp> must NOT falsely report acpEagerRisk
+      const primaryDoc = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(primaryDoc.ok, true);
+      assert.equal(primaryDoc.toolLoading.acpEagerRisk, false);
+
+      // 2. Direct doctor / config / install --target <t3PluginDir> keeps lazy default (no mismatch, no overwrite to eager)
+      const directDoc = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--target", t3PluginDir, "--json"], {
+          env: makeIsolatedEnv(home),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(directDoc.toolLoading.effective, "lazy");
+      assert.equal(directDoc.toolLoading.mismatch, false);
+      assert.equal(directDoc.toolLoading.acpEagerRisk, false);
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--profile", "readonly", "--target", t3PluginDir, "--quiet"],
+        { env: makeIsolatedEnv(home), encoding: "utf8" },
+      );
+      const t3McpAfterCfg = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpAfterCfg.mcpServers.fast.tools, undefined);
+      assert.ok(t3McpAfterCfg.mcpServers.fast.args.includes("--tools"));
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", t3PluginDir, "--no-enable", "--no-acp", "--quiet"],
+        { env: makeIsolatedEnv(home), encoding: "utf8" },
+      );
+      const t3McpAfterInstall = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpAfterInstall.mcpServers.fast.tools, undefined);
+
+      // 3. Invalid AGY_FAST_TOOLS surfaces a clear warning in doctor & config
+      const badToolsEnv = makeIsolatedEnv(home, { AGY_FAST_TOOLS: "not_a_real_tool" });
+      const badDocOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: badToolsEnv,
+        encoding: "utf8",
+      });
+      assert.match(badDocOut, /Warning: AGY_FAST_TOOLS="not_a_real_tool" is invalid/);
+      const badCfgJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: badToolsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(badCfgJson.invalidEnvOverrides?.tools?.value, "not_a_real_tool");
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

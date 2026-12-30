@@ -2763,9 +2763,13 @@ export async function runApplyEdits(
       continue;
     }
 
-    const existing = mergedByPath.get(writeTargetPath);
+    const mergeKey =
+      process.platform === "win32" || process.platform === "darwin"
+        ? writeTargetPath.toLowerCase()
+        : writeTargetPath;
+    const existing = mergedByPath.get(mergeKey);
     if (!existing) {
-      mergedByPath.set(writeTargetPath, {
+      mergedByPath.set(mergeKey, {
         absPath,
         writeTargetPath,
         relPath,

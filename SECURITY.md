@@ -6,8 +6,8 @@ Security fixes are applied to the latest release and the `main` branch:
 
 | Version | Supported |
 | :--- | :---: |
-| `main` / latest `0.3.x` | :white_check_mark: |
-| `< 0.3.0` | :x: |
+| `main` / latest `0.4.x` | :white_check_mark: |
+| `< 0.4.0` | :x: |
 
 ## Security Model
 
@@ -27,7 +27,7 @@ Any developer can independently verify `agy-fast` locally without trusting pre-b
 1. **Confirm zero runtime dependencies**: Inspect `package.json` — only 3 build-time `devDependencies` (`esbuild`, `typescript`, `@types/node`), zero `dependencies`.
 2. **Verify reproducible bundles (`dist/` == `src/`)**:
    ```bash
-   git clone --branch v0.3.4 --depth 1 https://github.com/INK-Q/agy-fast.git
+   git clone --branch v0.4.1 --depth 1 https://github.com/INK-Q/agy-fast.git
    cd agy-fast && npm ci && npm run build && git diff --exit-code -- dist/
    ```
    Exit code `0` proves every line of `dist/*.mjs` matches the readable TypeScript source byte-for-byte.
@@ -47,8 +47,8 @@ Any developer can independently verify `agy-fast` locally without trusting pre-b
 5. **Lock down runtime surface (optional)**:
    - **Air-gapped / 0 network**: `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update off`
    - **Strict checksum enforcement on updates**: `AGY_FAST_REQUIRE_CHECKSUMS=1`
-   - **Read-only MCP**: `--tools batch_search,quick_outline,read_slices` (or `AGY_FAST_TOOLS`)
-   - **Pinned install**: clone a specific tag (`git checkout v0.3.4 && ./install.sh`) or run `npx agy-fast@0.3.4` instead of tracking `main`.
+   - **Read-only MCP**: `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --profile readonly` or `config --tools batch_search,quick_outline,read_slices` (or `AGY_FAST_TOOLS`)
+   - **Pinned install**: clone a specific tag (`git checkout v0.4.1 && ./install.sh`) or run `npx agy-fast@0.4.1` instead of tracking `main`.
 
 ## Reporting a Vulnerability
 

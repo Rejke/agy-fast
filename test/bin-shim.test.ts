@@ -1294,9 +1294,14 @@ describe("installer --bin-shim", () => {
     assert.match(asciiPs1, /^[\x20-\x7e\r\n]+$/);
     assert.match(asciiPs1, /^# agy-fast-bin-shim\r\n/);
     assert.match(asciiPs1, /\$nodeBin = 'C:\\Users\\O''Brien\\Volta\\tools\\image\\node\\24\.14\.1\\node\.exe'/);
-    assert.match(asciiPs1, /if \(-not \(Test-Path -LiteralPath \$nodeBin\)\) \{ \$nodeBin = 'node' \}/);
+    assert.match(
+      asciiPs1,
+      /if \(-not \(Test-Path -LiteralPath \$nodeBin -PathType Leaf\)\) \{ \$nodeBin = 'node' \}/,
+    );
+    assert.match(asciiPs1, /\$global:LASTEXITCODE = \$null/);
     assert.match(asciiPs1, /\$MyInvocation\.ExpectingInput/);
-    assert.match(asciiPs1, /exit \$LASTEXITCODE/);
+    assert.match(asciiPs1, /if \(\$null -eq \$global:LASTEXITCODE\) \{ exit 1 \}/);
+    assert.match(asciiPs1, /exit \$global:LASTEXITCODE/);
     assert.deepEqual(helpers.parseShimWrapper(asciiPs1), {
       hasMarker: true,
       targetPath: asciiTarget,
@@ -1517,6 +1522,49 @@ describe("installer --bin-shim", () => {
         "Write-Output 'FOREIGN_PS1'\r\n",
         "Must NOT delete foreign .ps1 when .ps1 shims are disabled",
       );
+
+      // 5e. Directory path at $nodeBin falls back cleanly to 'node' on PATH (-PathType Leaf)
+      const dirNodePath = path.join(tmpRoot, "case-win-ps1-dir-node");
+      await fs.mkdir(dirNodePath, { recursive: true });
+      const dirNodePs1 = path.join(guardBin, "dir-node-test.ps1");
+      await fs.writeFile(
+        dirNodePs1,
+        helpers.renderWindowsPs1Shim(path.join(pluginDir, "dist", "mcp-server.mjs"), dirNodePath),
+        "utf8",
+      );
+      const dirNodeRes = runPs(
+        `& '${dirNodePs1.replace(/'/g, "''")}' --cli --help; exit $LASTEXITCODE`,
+      );
+      assert.equal(dirNodeRes.status, 0, dirNodeRes.stderr + dirNodeRes.stdout);
+      assert.match(dirNodeRes.stdout, /agy-fast direct CLI mode/);
+      await fs.unlink(dirNodePs1);
+
+      // 5f. Missing node binary exits non-zero (1) even if prior $LASTEXITCODE was 0
+      const missingNodePs1 = path.join(guardBin, "missing-node-test.ps1");
+      await fs.writeFile(
+        missingNodePs1,
+        helpers.renderWindowsPs1Shim(
+          path.join(pluginDir, "dist", "mcp-server.mjs"),
+          "C:\\nonexistent-agy-node\\node.exe",
+        ),
+        "utf8",
+      );
+      const sys32Dir = path.join(systemRoot, "System32");
+      const noNodeEnv: NodeJS.ProcessEnv = {
+        ...enabledEnv,
+        PATH: sys32Dir,
+      };
+      delete noNodeEnv.Path;
+      const missingNodeRes = runPs(
+        `cmd /c "exit 0"; & '${missingNodePs1.replace(/'/g, "''")}'; exit $LASTEXITCODE`,
+        noNodeEnv,
+      );
+      assert.notEqual(
+        missingNodeRes.status,
+        0,
+        `Expected non-zero exit when node is missing, got 0 (stdout=${missingNodeRes.stdout}, stderr=${missingNodeRes.stderr})`,
+      );
+      await fs.unlink(missingNodePs1);
     }
   });
 });

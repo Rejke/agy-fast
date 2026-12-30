@@ -9,6 +9,7 @@ import {
   runQuickOutline,
   runReadSlices,
 } from "../src/tools/read-slices.js";
+import { splitSymbolShorthandSpec } from "../src/utils/symbol-shorthand.js";
 
 describe("read_slices", () => {
   let tmpDir: string;
@@ -4055,5 +4056,463 @@ describe("read_slices", () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("extracts multi-line C/C++ return-type functions without misclassifying struct variables or struct-pointer return types", () => {
+    const cDoc = [
+      "struct host_state {", // 1
+      "  int active;", // 2
+      "};", // 3
+      "", // 4
+      "union raw_val {", // 5
+      "  int i;", // 6
+      "  double d;", // 7
+      "};", // 8
+      "", // 9
+      "static struct host_state g_state = { 0 };", // 10 (variable, not struct def)
+      "static struct host_state *g_ptr;", // 11 (variable, not struct def)
+      "", // 12
+      "static void", // 13 (prototype, skipped)
+      "forward_proto(int x);", // 14
+      "", // 15
+      "static void", // 16
+      "host_close_windows(int count)", // 17
+      "{", // 18
+      "  if (count > 0) {", // 19
+      "    g_state.active = 0;", // 20
+      "  }", // 21
+      "}", // 22
+      "", // 23
+      "static struct host_state *", // 24
+      "host_get_state(void)", // 25
+      "{", // 26
+      "  return &g_state;", // 27
+      "}", // 28
+      "", // 29
+      "static const char", // 30
+      "*host_label(void)", // 31
+      "{", // 32
+      '  return "panel";', // 33
+      "}", // 34
+      "", // 35
+      '__attribute__((visibility("default"))) const char *', // 36
+      "host_export_call(const char *cmd)", // 37
+      "{", // 38
+      "  return cmd;", // 39
+      "}", // 40
+      "", // 41
+      "struct host_state *host_inline_ptr(void) {", // 42
+      "  return g_ptr;", // 43
+      "}", // 44
+      "", // 45
+      "__attribute__((constructor))", // 46
+      "static void", // 47
+      "host_ctor(void)", // 48
+      "{", // 49
+      "  g_state.active = 1;", // 50
+      "}", // 51
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("panel-host.c", cDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "struct:host_state:1-3:d0",
+        "union:raw_val:5-8:d0",
+        "function:host_close_windows:16-22:d0",
+        "function:host_get_state:24-28:d0",
+        "function:host_label:30-34:d0",
+        "function:host_export_call:36-40:d0",
+        "function:host_inline_ptr:42-44:d0",
+        "function:host_ctor:46-51:d0",
+      ],
+    );
+
+    const skel = extractSkeleton("panel-host.c", cDoc);
+    assert.match(skel, /static void\nhost_close_windows\(int count\) \{ \.\.\. \} \/\/ L16-L22/);
+    assert.match(skel, /static struct host_state \*\nhost_get_state\(void\) \{ \.\.\. \} \/\/ L24-L28/);
+
+    const cppMultiline = [
+      "template <typename T>", // 1
+      "static inline const T *", // 2
+      "find_item(const T *arr, int n)", // 3
+      "{", // 4
+      "  return n > 0 ? arr : nullptr;", // 5
+      "}", // 6
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("find.hpp", cppMultiline).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      ["function:find_item:1-6:d0"],
+    );
+
+    const t0 = performance.now();
+    const advC = `__attribute__(${"(".repeat(2000)}${")".repeat(2000)}) ${"a".repeat(20000)}\nfoo() {}`;
+    extractSymbols("adv.c", advC);
+    assert.ok(performance.now() - t0 < 200, "multi-line C attribute path stayed linear-time");
+  });
+
+  it("extracts Objective-C (.m/.mm), Lua (.lua), and Makefile/mk outlines accurately", () => {
+    const objcDoc = [
+      "@protocol ForwardProto;", // 1 (forward decl skipped)
+      "struct item_box {", // 2
+      "  int id;", // 3
+      "};", // 4
+      "static int helper_fn(int x) {", // 5
+      "  return x + 1;", // 6
+      "}", // 7
+      "@protocol MenuDelegate", // 8
+      "- (void)menuDidClose:(id)sender;", // 9
+      "@end", // 10
+      "@interface StatusView (Extras)", // 11
+      "+ (instancetype)sharedView;", // 12
+      "@end", // 13
+      "@implementation StatusView (Extras)", // 14
+      "{", // 15 (ivar block ignored)
+      "  int _count;", // 16
+      "}", // 17
+      "+ (instancetype)sharedView {", // 18
+      "  return nil;", // 19
+      "}", // 20
+      "- (void)popUpAt:(int)x inView:(id)view {", // 21
+      "  if (x > 0) {", // 22
+      "    helper_fn(x);", // 23
+      "  }", // 24
+      "}", // 25
+      "@end", // 26
+    ].join("\n");
+
+    const objcSyms = extractSymbols("status.m", objcDoc);
+    assert.deepEqual(extractSymbols("status.mm", objcDoc), objcSyms);
+    assert.deepEqual(
+      objcSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`),
+      [
+        "struct:item_box:2-4:d0",
+        "function:helper_fn:5-7:d0",
+        "protocol:MenuDelegate:8-10:d0",
+        "method:-[menuDidClose:]:9-9:d1",
+        "interface:StatusView(Extras):11-13:d0",
+        "method:+[sharedView]:12-12:d1",
+        "implementation:StatusView(Extras):14-26:d0",
+        "method:+[sharedView]:18-20:d1",
+        "method:-[popUpAt:inView:]:21-25:d1",
+      ],
+    );
+
+    const luaDoc = [
+      "--[[", // 1
+      "function fake_in_comment() end", // 2
+      "]]", // 3
+      "local raw = [=[", // 4
+      "local function fake_in_string() end", // 5
+      "]=]", // 6
+      "local function one_liner(x) return x end", // 7
+      "local M = {}", // 8
+      "function M.run(items)", // 9
+      "  local function inner(v)", // 10
+      "    repeat", // 11
+      "      v = v - 1", // 12
+      "    until v <= 0", // 13
+      "    return v", // 14
+      "  end", // 15
+      "  while #items > 0", // 16
+      "    and items[1] do", // 17
+      "    do", // 18
+      "      inner(1)", // 19
+      "    end", // 20
+      "    break", // 21
+      "  end", // 22
+      "end", // 23
+      "function M:close()", // 24
+      "  return true", // 25
+      "end", // 26
+      "M.helper = function(a)", // 27
+      "  return a", // 28
+      "end", // 29
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("runner.lua", luaDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "function:one_liner:7-7:d0",
+        "function:M.run:9-23:d0",
+        "function:inner:10-15:d1",
+        "method:M:close:24-26:d0",
+        "function:M.helper:27-29:d0",
+      ],
+    );
+
+    const makeDoc = [
+      "CC := cc", // 1
+      "CFLAGS = -O2 \\", // 2
+      "  -Wall", // 3
+      ".PHONY: all test clean", // 4
+      "test test-%: AUTO_INSTALL = 0", // 5 (target-specific var skipped)
+      "$(info building: arm64)", // 6 (Make function call skipped)
+      "", // 7
+      "define RUN_CHECK", // 8
+      "\t@echo checking", // 9
+      "endef", // 10
+      "", // 11
+      "all: build/app", // 12
+      "", // 13
+      "build/app: src/main.c \\", // 14
+      "  src/util.c", // 15
+      "\t$(CC) $(CFLAGS) -o $@ src/main.c", // 16
+      "# recipe comment", // 17
+      "\tchmod +x $@", // 18
+      "", // 19
+      "clean:", // 20
+      "\trm -rf build", // 21
+    ].join("\n");
+
+    const makeSyms = extractSymbols("Makefile", makeDoc);
+    assert.deepEqual(extractSymbols("rules.mk", makeDoc), makeSyms);
+    assert.deepEqual(
+      makeSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`),
+      [
+        "macro:RUN_CHECK:8-10:d0",
+        "target:all:12-12:d0",
+        "target:build/app:14-18:d0",
+        "target:clean:20-21:d0",
+      ],
+    );
+
+    // Linear-time guards on adversarial inputs
+    const t0 = performance.now();
+    extractSymbols("adv.lua", `[${"=".repeat(60000)}[\n${"x = 1\n".repeat(500)}`);
+    extractSymbols("adv.m", `@implementation A\n- (void)${"a:".repeat(10000)}\n@end`);
+    extractSymbols("Makefile", `${"a ".repeat(10000)}:\n\t@true`);
+    assert.ok(performance.now() - t0 < 250, "ObjC/Lua/Makefile outliners stayed linear-time");
+  });
+
+  it("handles ObjC parameter/Swift-name attributes & declaration bounds, Lua loop-header closures, Makefile double-colon/multiline recipes, and qualified read_slices lookups", async () => {
+    // 1. Objective-C: __unused / constant-sized array params, NS_SWIFT_NAME(foo(bar:)), comment/string semicolons in header,
+    //    and trailing macro after declaration `;` before @end must not corrupt selectors or swallow @implementation.
+    const objcEdgeDoc = [
+      "@interface AppController ()", // 1
+      "- (void)legacyReload; NS_ASSUME_NONNULL_END", // 2 (trailing token after `;` must stay at L2, never scan into @implementation)
+      "- (void)configureItem:(id)item", // 3
+      "    NS_SWIFT_NAME(configure(item:with:));", // 4 (colons inside NS_SWIFT_NAME(...) must not pollute selector)
+      "@end", // 5
+      "@implementation AppController", // 6
+      "- (BOOL)application:(id)app __unused", // 7
+      "    openBytes:(const char)buf[MAX_LEN] /* note; semicolon in block comment */", // 8
+      "    options:(id)opts {", // 9
+      "  return YES;", // 10
+      "}", // 11
+      "- (int)add:(int)a :(int)b {", // 12
+      "  return a + b;", // 13
+      "}", // 14
+      "@end", // 15
+      "@implementation OtherController (Helpers)", // 16
+      "- (int)add:(int)a :(int)b {", // 17
+      "  return a - b;", // 18
+      "}", // 19
+      "@end", // 20
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("AppController.m", objcEdgeDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "interface:AppController:1-5:d0",
+        "method:-[legacyReload]:2-2:d1",
+        "method:-[configureItem:]:3-4:d1",
+        "implementation:AppController:6-15:d0",
+        "method:-[application:openBytes:options:]:7-11:d1",
+        "method:-[add::]:12-14:d1",
+        "implementation:OtherController(Helpers):16-20:d0",
+        "method:-[add::]:17-19:d1",
+      ],
+    );
+
+    // 2. Lua: closure with inner `for ... do ... end` inside an outer `for`/`while` header must not
+    //    clobber outer `awaitDo` or corrupt outer function endLine / subsequent top-level depths.
+    const luaEdgeDoc = [
+      "function M.outer(rows)", // 1
+      "  for row in filter(rows, function(r)", // 2
+      "    for _, v in ipairs(r) do", // 3
+      "      if v > 0 then return true end", // 4
+      "    end", // 5
+      "    return false", // 6
+      "  end) do", // 7
+      "    consume(row)", // 8
+      "  end", // 9
+      "  return true", // 10
+      "end", // 11
+      "function M.after()", // 12
+      "  return 42", // 13
+      "end", // 14
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("filter.lua", luaEdgeDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "function:M.outer:1-11:d0",
+        "function:M.after:12-14:d0",
+      ],
+    );
+
+    // 3. Makefile: POSIX `::=` / `:::=` assignments skipped, double-colon rules `clean::` outlined,
+    //    and backslash-continued multiline recipe lines indented with spaces included in target span.
+    const makeEdgeDoc = [
+      "POSIX_VAR ::= one", // 1
+      "POSIX24_VAR :::= two", // 2
+      "bundle: src/index.ts", // 3
+      "\tesbuild src/index.ts \\", // 4
+      "    --bundle \\", // 5
+      "    --outfile=dist/out.js", // 6
+      "", // 7
+      "clean::", // 8
+      "\trm -rf dist \\", // 9
+      "    .cache", // 10
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("Makefile", makeEdgeDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "target:bundle:3-6:d0",
+        "target:clean:8-10:d0",
+      ],
+    );
+
+    // 4. End-to-end read_slices symbol resolution for ObjC @implementation / category / `#` anonymous-colon selectors & Makefile targets
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-objc-make-slice-"));
+    try {
+      await fs.writeFile(path.join(tmp, "AppController.m"), objcEdgeDoc, "utf8");
+      await fs.writeFile(path.join(tmp, "Makefile"), makeEdgeDoc, "utf8");
+
+      const sliceRes = await runReadSlices({
+        cwd: tmp,
+        symbols: [
+          "AppController.m::AppController.-[add::]",
+          "AppController.m::OtherController.-[add::]",
+          "AppController.m::OtherController(Helpers).-[add::]",
+          "AppController.m#-[legacyReload]",
+          "AppController.m#-[add::]",
+          "Makefile::bundle,clean",
+        ],
+      });
+      assert.equal(sliceRes.isError, false);
+      assert.equal(sliceRes.allSectionsFailed, false);
+      assert.match(sliceRes.text, /\[method\] AppController\.-\[add::\] L12-L14/);
+      assert.match(sliceRes.text, /return a \+ b;/);
+      assert.match(sliceRes.text, /\[method\] OtherController\(Helpers\)\.-\[add::\] L17-L19/);
+      assert.match(sliceRes.text, /return a - b;/);
+      assert.match(sliceRes.text, /\[method\] AppController\.-\[legacyReload\] L2-L2/);
+      assert.match(sliceRes.text, /\[target\] bundle L3-L6/);
+      assert.match(sliceRes.text, /--outfile=dist\/out\.js/);
+      assert.match(sliceRes.text, /\[target\] clean L8-L10/);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles C++ template specializations/requires/multi-arg return types, ObjC .h/unterminated/@end/generic categories, Makefile bounds/vpath, and anonymous ObjC shorthand", () => {
+    // 1. C++ template specializations, C++20 requires types, and multi-arg template return types
+    const cppTemplateDoc = [
+      "template <typename T>", // 1
+      "struct Serializer<std::vector<T>> {", // 2
+      "  void write() {}", // 3
+      "};", // 4
+      "", // 5
+      "template <typename T>", // 6
+      "struct Buf requires Copyable<T> {", // 7
+      "  int size() const { return 0; }", // 8
+      "};", // 9
+      "", // 10
+      "static std::pair<int, int>", // 11
+      "make_pair_fn(int a, int b) {", // 12
+      "  return {a, b};", // 13
+      "}", // 14
+    ].join("\n");
+    assert.deepEqual(
+      extractSymbols("serializer.hpp", cppTemplateDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "struct:Serializer:1-4:d0",
+        "method:write:3-3:d1",
+        "struct:Buf:6-9:d0",
+        "method:size:8-8:d1",
+        "function:make_pair_fn:11-14:d0",
+      ],
+    );
+
+    // 2. ObjC: unterminated method inside @implementation does not swallow sibling or overshoot @end,
+    //    `/* ... */ @end` closes container cleanly, lightweight generics preserve category name, and `.h` routes to ObjC.
+    const objcRobustDoc = [
+      "@interface Cache<KeyType, ObjectType> (Subscript)", // 1
+      "- (ObjectType)objectForKeyedSubscript:(KeyType)key;", // 2
+      "/* close */ @end", // 3
+      "", // 4
+      "@implementation Foo", // 5
+      "- (void)unfinishedMethod", // 6
+      "- (void)realMethod {", // 7
+      "  int x = 1;", // 8
+      "}", // 9
+      "- (void)macroBackedAtEnd", // 10
+      "@end", // 11
+      "", // 12
+      "static void helper_c_fn(void) {", // 13
+      "  int y = 2;", // 14
+      "}", // 15
+    ].join("\n");
+    assert.deepEqual(
+      extractSymbols("Cache.h", objcRobustDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "interface:Cache(Subscript):1-3:d0",
+        "method:-[objectForKeyedSubscript:]:2-2:d1",
+        "implementation:Foo:5-11:d0",
+        "method:-[unfinishedMethod]:6-6:d1",
+        "method:-[realMethod]:7-9:d1",
+        "method:-[macroBackedAtEnd]:10-10:d1",
+        "function:helper_c_fn:13-15:d0",
+      ],
+    );
+
+    // 3. Makefile: EOF backslash clamped to lines.length, unclosed define does not drop later targets, vpath skipped
+    assert.deepEqual(
+      extractSymbols("Makefile", "build: foo \\").map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      ["target:build:1-1"],
+    );
+    const makeRobustDoc = [
+      "define BROKEN", // 1
+      "  echo hi", // 2
+      "vpath %.c src:include", // 3
+      "all:", // 4
+      "\techo ok", // 5
+    ].join("\n");
+    assert.deepEqual(
+      extractSymbols("Makefile", makeRobustDoc).map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      ["macro:BROKEN:1-1", "target:all:4-5"],
+    );
+
+    // 4. Shorthand split preserves leading-colon anonymous ObjC selectors
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#-[::]"), {
+      filePath: "Foo.m",
+      namesPart: "-[::]",
+    });
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#-[::bar:]"), {
+      filePath: "Foo.m",
+      namesPart: "-[::bar:]",
+    });
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#+[::]"), {
+      filePath: "Foo.m",
+      namesPart: "+[::]",
+    });
   });
 });

@@ -183,8 +183,8 @@ Clone https://github.com/INK-Q/agy-fast.git to ~/.gemini/config/plugins/agy-fast
 | :--- | :--- | :--- |
 | **プラグインマニフェスト** | [`plugin.json`](plugin.json) | 標準の Antigravity マニフェスト。`agy plugin validate --strict` を通過 |
 | **ローカル Stdio MCP サーバー** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | `agy-fast_fast` の下で、eager に読み込まれる5つの複合ツール（`"eager": true`）を公開する永続的なローカルプロセス |
-| **起動スナップショット＆Swarm フック** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | `SessionStart` 時に1回だけ実行（`~35–50 ms`、`250 ms` のスキャンサーキットブレーカー＋OS／ホームディレクトリのスキップリスト）。`≤1.5 KB` のワークスペーススナップショットを出力し、任意で **Beta** の Swarm ワーカー用 CLI ルールを `<workspace>/GEMINI.md` に自動注入（`--swarm-rules on`） |
-| **ルーティング＆衛生ルール** | [`rules/AGENTS.md`](rules/AGENTS.md) | スキーマをインライン化したコンパクトな（`~6.3 KB`）ルーティングガイド（ユーザー所有の `rules/AGENTS.local.md` に対応。`trigger: always_on` フロントマター付きで、更新後も保持される） |
+| **起動スナップショット＆Swarm フック** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | `SessionStart` 時に1回だけ実行（`~35–50 ms`、`250 ms` のスキャンサーキットブレーカー＋OS／ホームディレクトリのスキップリスト）。`≤1.5 KB` のワークスペーススナップショットを出力し、ワークスペースの `GEMINI.md` へ Git を汚さない Swarm ワーカー用 CLI ルールをデフォルトで自動注入（`--swarm-rules off` で無効化可） |
+| **ルーティング＆衛生ルール** | [`rules/AGENTS.md`](rules/AGENTS.md) | スキーマをインライン化したルーティングガイド（デフォルト `~8.3 KB`、`--rules-profile compact` で `~2.5 KB`。ユーザー所有の `rules/AGENTS.local.md` に対応し、`trigger: always_on` フロントマター付きで更新後も保持） |
 | **バックグラウンド更新チェッカー** | [`dist/updater.mjs`](dist/updater.mjs) | デタッチされた4時間ごとのリリースチェッカー（デフォルトは **`notify` のみ**。ステージングされた MCP スモーク検証付きの任意オプトイン `auto` も可） |
 | **オフライン ベンチマーク CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | ローカルの `transcript.jsonl` アナライザーと導入前後の A/B 比較ツール |
 
@@ -213,7 +213,7 @@ Clone https://github.com/INK-Q/agy-fast.git to ~/.gemini/config/plugins/agy-fast
 
 - **論理アクションの正規化：** クエリ5件の `batch_search` 1回は5アクション、6ハンクに触れる `apply_edits` ＋ `verify` は7アクション、組み込みの `read_file`／`edit_file`／`run_command` は1アクションとして数えます。これにより、生のツール呼び出し回数ではなく、作業単位あたりの公平な比較が保証されます。
 - **クォータ重み付けの感度：** 標準の重み付け（キャッシュされていない入力 `1.0×`、キャッシュ読み取り `0.1×`、出力 `5.0×`）ではメインセッションで **-31.5%**（`≥150k` セッションでは **-36.5%**）となります。結果は、保守的なキャッシュ割引（`1 : 0.25 : 4` → **-25.8%**）でも、高出力の重み付け（`1 : 0.1 : 8` → **-29.4%**）でも維持されます。
-- **固定プロンプトオーバーヘッド：** `rules/AGENTS.md`（`~6.3 KB`）＋ 5つの eager MCP スキーマ（`~5.2 KB`）＋ `SessionStart` スナップショット（`≤1.5 KB`）で、セッションごとに1回 **~3k トークン** が追加されます（2ターン目以降はキャッシュされ、1ターンあたり `~300` eq トークン）。冗長なターン1回（`~44k` eq トークン）や無計画なファイル全体の読み取りを1回避けるだけで、このオーバーヘッドは **10倍以上** 回収できます。
+- **固定プロンプトオーバーヘッド：** `rules/AGENTS.md`（デフォルト `~8.3 KB`、`--rules-profile compact` で `~2.5 KB`）＋ 5つの eager MCP スキーマ（`~5.6 KB`）＋ `SessionStart` スナップショット（`≤1.5 KB`）で、セッションごとに1回 **~3.5k トークン** が追加されます（2ターン目以降はキャッシュされ、1ターンあたり `~350` eq トークン）。冗長なターン1回（`~44k` eq トークン）や無計画なファイル全体の読み取りを1回避けるだけで、このオーバーヘッドは **10倍以上** 回収できます。
 
 </details>
 
@@ -260,20 +260,22 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 | シナリオ | 推奨ツール | 理由 |
 | :--- | :--- | :--- |
-| テキスト、正規表現、glob、fuzzy、または読み取り専用の git クエリを2件以上実行 | **`batch_search`** | 最大20件の並行クエリを1回の呼び出しで（ローカルで `<70 ms`） |
+| テキスト、正規表現、symbol、related、glob、fuzzy、または読み取り専用の git クエリを2件以上実行 | **`batch_search`** | 最大20件の並行クエリを1回の呼び出しで（ローカルで `<70 ms`） |
 | 未知の大きなファイル（`>800` 行、または `>300` 行のファイルが `≥3` 件）を把握 | **`quick_outline`** *（または **`read_slices`**）* | ファイル全体のダンプなしに、最大40ファイル分のフラットな `paths` のみのシンボルアウトライン |
 | `1–2` ファイル（`<=800` 行）または既知の行範囲を読む | 組み込み `read_file` | ローカルで許可リスト登録済み（`~7 ms`、`46 KB / 800 行`、安全性チェック0） |
-| 1ターンで2つ以上のハンク／ファイルを編集、または編集＋検証 | **`apply_edits`** | アトミックまたは `bestEffort` な複数ファイル編集＋任意のインライン `verify` |
+| 1ターンで2つ以上のファイルを編集、または編集＋インライン `verify` *（`verify` なしの単一ファイル編集は組み込み `edit_file`）* | **`apply_edits`** | アトミックまたは `bestEffort` な複数ファイル編集＋任意のインライン `verify` |
 | 独立したビルド、lint、テスト、診断コマンドを2件以上実行 | **`run_checks`** | 並行実行と、head-tail 折りたたみによるエラー重視の出力 |
 
 > [!NOTE]
-> **Antigravity の eager 読み込み：** Antigravity は第一級のプラグイン対象です — `agy-fast` はそのために `hooks.json` フック、`rules/AGENTS.md` ルール、インストーラー、ゼロレイテンシの自動アップデーターを同梱しています。eager 読み込みでは、ホストがすべての `mcp_agy-fast_fast_*` 呼び出しに必須の `toolSummary` 引数を注入します（[`rules/AGENTS.md` の Rule 1](rules/AGENTS.md) を参照）。この注入は Antigravity の eager 読み込みの挙動であり、遅延読み込みの `call_mcp_tool` 呼び出しやスタンドアロンの MCP ホストには適用されません。これ（その呼び出しが何をするかの短い要約）を含めないと、最初の呼び出しが `missing property 'toolSummary'` で失敗します。
+> **Antigravity の eager 読み込み：** Antigravity は第一級のプラグイン対象です — `agy-fast` はそのために `hooks.json` フック、`rules/AGENTS.md` ルール、インストーラー、ゼロレイテンシの自動アップデーターを同梱しています。eager 読み込みでは、ホストがすべての `mcp_agy-fast_fast_*` 呼び出しに必須の `toolSummary` 引数を注入します（[`rules/AGENTS.md` の Rule 1](rules/AGENTS.md) を参照）。この注入は Antigravity の eager 読み込みの挙動であり、遅延読み込みの `call_mcp_tool` 呼び出しやスタンドアロンの MCP ホストには適用されません。これ（その呼び出しが何をするかの短い要約）を含めないと、最初の呼び出しが `missing property 'toolSummary'` で失敗します。*（Antigravity ACP / T3 Code `1.5.25+` では、隔離された ACP プロファイル — T3 Code ACP や `antigravity-acp/` を含む独立 `$GEMINI_HOME` — は macOS・Linux・Windows 全環境で自動的に `lazy` コピーとして構成され、Desktop 2.0 / IDE は `eager` のまま維持されます。共有メインプロファイルや `--link` の ACP 環境のみ `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` を実行してください。）*
 >
 > **標準 MCP ホスト（Codex、Claude Code など）：** `npx -y agy-fast mcp`（または `node <plugin-dir>/scripts/install.mjs mcp`）で同じサーバーをマウントし、`npx -y agy-fast mcp-config --rules` でホストに依存しないルーティングルールを表示します（またはクイックスタートのスタンドアロン MCP の節を参照）。`dist/mcp-server.mjs` を手作業で配線する必要はありません。任意で `--tools`（ツールのサブセット）や `--schema-compat=minimal`（厳格な JSON Schema サブセットホスト向け。ランタイム検証は不変）を渡せます。
+>
+> **Claude Code：** `claude mcp add agy-fast -- npx -y agy-fast mcp` で登録します。Claude Code は MCP ツールを tool search の背後に遅延読み込みするため、`agy-fast` は `clientInfo.name = "claude-code"` を検出すると自動的に `_meta["anthropic/alwaysLoad"]` を付与して最初から一覧に表示します（起動時に最大5秒接続待機）。無効化するには `AGY_FAST_ALWAYS_LOAD=0`（任意クライアントへ強制するには `1`）を設定してください。`_meta` を無視する旧版 Claude Code では `.mcp.json`（または `~/.claude.json`）の `mcpServers.agy-fast` に `"alwaysLoad": true` を追加します。
 
 ### 1. `batch_search` — コード・パス・読み取り専用 Git 検索の並行実行
-- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
-- **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`）や `glob` でフィルタ、`outputMode`（`content` | `files_with_matches` | `count`）の切り替え、行をまたぐ `multiline: true` の有効化（`count` はファイルごとの出現回数を報告）、大文字小文字を区別しないパス照合のための `type: "fuzzy"`、`glob` クエリで新しい順に結果を得る `sortBy: "mtime"` の指定ができます。
+- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`symbol`（定義優先）、`related`（インポート／テスト／共変更）、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`ls-tree`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`、`grep`、`rev-list`、`cat-file`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
+- **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`、`objc`、`lua`、`makefile`）や `glob` でフィルタ、`outputMode`（`content` | `files_with_matches` | `count`）の切り替え、`enclosing: true` による関数／クラス単位の文脈展開、行をまたぐ `multiline: true` の有効化（`count` はファイルごとの出現回数を報告）、大文字小文字を区別しないパス照合のための `type: "fuzzy"`、`glob` クエリで新しい順に結果を得る `sortBy: "mtime"` の指定ができます。
 - **堅牢でインライン安全：** `rg` がインストールされていればそれを使い、自動的に Node.js にフォールバックします。LLM がよくする `glob` の間違い（`|` による選択肢や裸のキーワード）を自動復旧し、`≤8.8 KB` の UTF-8 上限を強制します。
 
 ### 2. `apply_edits` — アトミックな複数ハンク・複数ファイル編集＋検証
@@ -282,10 +284,10 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 - **インライン `verify`：** 書き込み直後にビルド／型チェック／テストコマンドを任意で実行し、ノイズの多いログ（例：Pino/Bunyan の info JSON、Maven のフッター）を除去して、根本原因を予算内に収めます。
 
 ### 3. `quick_outline` — フラットな多言語シンボルアウトライン
-- **1回の呼び出しで最大40ファイル** *（中〜大規模ファイルは1バッチあたり5–8件を推奨。小規模ファイルや `mode: "skeleton"` ではより多く可）*：フラットな `paths: string[]` 配列（および本体なしのシグネチャ骨格を返す任意の `mode: "outline" | "skeleton"`）を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
+- **1回の呼び出しで最大40ファイル** *（中〜大規模ファイルは1バッチあたり5–8件を推奨。小規模ファイルや `mode: "skeleton"` ではより多く可）*：フラットな `paths: string[]` 配列（および本体なしのシグネチャ骨格を返す任意の `mode: "outline" | "skeleton"`）を受け取り、正確な `[startLine, endLine]` のシンボル／セクションマップを抽出します。対象は **TypeScript / JavaScript** *（Fastify/Express のルートやテストブロックを含む）*、**HTML / Vue / Svelte / Astro**、**CSS / SCSS / Less**、**Python**、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**C / C++ / Objective-C (`.m`/`.mm`/`.h`) / C# / Java / Kotlin / Swift**、**Lua**、**Shell**、**Makefile (`Makefile`/`*.mk`)**、**Dockerfile**、**SQL**、**Protobuf**、**GraphQL**、**Terraform/HCL**、**Markdown**、**JSON / YAML** です。組み込み `read_file` の並列実行の前に、アウトライン優先の探索が容易になります。*（依存関係ゼロの正規表現／字句ヒューリスティクスによるインデックスであり、完全な AST/LSP ではありません。複雑なマクロや動的構文ではシンボルを取りこぼす場合があるため、完全な文脈には `read_file` と併用する高速な地図として使ってください。）*
 
 ### 4. `read_slices` — シンボルアウトライン＋対象行スライス
-- **アウトライン＋便乗スライス：** 同じ15形式のアウトライン（ファイルごとに幅優先のウォーターフィリング）に対応し、さらに任意の小さな `[startLine, endLine]` スライスを、`≤8.8 KB` UTF-8 予算の範囲内で1回の呼び出しに含められます。一方で、大きな範囲の読み取り（`>150` 行）は組み込み `read_file` の並列実行へ誘導します。
+- **アウトライン＋シンボル本体＋便乗スライス：** 同じ多言語アウトライン（ファイルごとに幅優先のウォーターフィリング）、シンボル名による本体取得（`symbols: ["path::Sym,Cls.method"]`）、および任意の小さな `[startLine, endLine]` スライスを、`≤8.8 KB` UTF-8 予算の範囲内で1回の呼び出しに含められます。一方で、大きな範囲の読み取り（`>150` 行）は組み込み `read_file` の並列実行へ誘導します。
 
 ### 5. `run_checks` — ビルド・Lint・テスト・診断の並行ランナー
 - **1回の呼び出しで最大12コマンド：** 独立した非対話型シェルコマンドを、有界なワーカープール（`concurrency: 1..8`）で実行します。コマンドごとのタイムアウト（`1..150 s`、Antigravity の `180 s` MCP 上限の下で呼び出し予算 `150 s` を共有）、ANSI エスケープの除去、許可リスト登録済みバイナリ（`git`、`npm`、`node`、`rg`、`pytest`、`cargo` など）を包む自明な `powershell -Command "..."` ラッパーの透過的な Windows アンラップを行い、PowerShell のコールドスタートのオーバーヘッドを回避します（PowerShell のコマンドレット／エイリアスには触れません）。
@@ -320,24 +322,22 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 </details>
 
-## Swarm ワーカー CLI 自動高速化（Beta）
+## Swarm ワーカー CLI 自動高速化（Beta・デフォルト有効）
 
-> **Beta 機能（`v0.4.0+`）**：現在は `--swarm-rules on` によるオプトイン提供です（実環境フィードバックを集めたうえで次期リリースにてデフォルト有効化を予定）。Issues でのフィードバックを歓迎します。
+Antigravity は `/swarm` ワーカーを起動する際に**プラグイン構成要素**（`plugins/*/rules/`、MCP サーバー、フック、プラグインスキル）を外しますが、**ワークスペースの `GEMINI.md`** はすべてのワーカーの `<user_rules>` にそのまま読み込みます。ワークスペース注入がない場合、`agy-fast` が導入済みでも Swarm ワーカーは遅い直列の `rg`／`grep`／`edit_file` にフォールバックしてしまいます。
 
-Antigravity は `/swarm` ワーカーを起動する際に**プラグイン構成要素**（`plugins/*/rules/`、MCP サーバー、フック、プラグインスキル）を外しますが、**ワークスペースの `GEMINI.md`** はすべてのワーカーの `<user_rules>` にそのまま読み込みます。ワークスペース注入がない場合、`agy-fast` が導入済みでも Swarm ワーカーは直列の `rg`／`grep`／`edit_file` にフォールバックしてしまいます。
+そこで `agy-fast` は**デフォルトで Swarm ワークスペースルール自動注入（`--swarm-rules on`）を有効**にしており、追加設定なしで Swarm ワーカーを高速化できます：
 
-`agy-fast` は **直接 `--cli` モード** と **`SessionStart` による `<workspace>/GEMINI.md` 自動注入** でこの課題を解決します：
-
-- **`SessionStart` による自動注入**：`config --swarm-rules on` を有効にすると、新規メインセッション開始時に `dist/session-start.mjs` がワークスペース直下の `GEMINI.md` へコンパクトな（~926 B）`<!-- agy-fast:swarm-cli:start -->` マーカーブロックを書き込みます。以降そのワークスペースで起動されるすべての Swarm ワーカーが、`agy-fast-mcp --cli`（`--bin-shim` 導入時）またはフォールバックの `node "<plugin>/dist/mcp-server.mjs" --cli` を自動継承します。
+- **ゼロ設定で `SessionStart` 時に自動注入**：メインセッション開始時、`dist/session-start.mjs` がワークスペース直下の `GEMINI.md` にコンパクトな（~926 B）`<!-- agy-fast:swarm-cli:start -->` マーカーブロックを書き込みます。以降そのワークスペースで起動されるすべての Swarm ワーカーが、`agy-fast-mcp --cli`（`--bin-shim` 導入時）またはフォールバックの `node "<plugin>/dist/mcp-server.mjs" --cli` を自動継承します。
 - **Git を汚さない安全設計**：
-  - `GEMINI.md` が存在しない Git リポジトリでは、作成前に `<gitCommonDir>/info/exclude` へ管理ブロック `/GEMINI.md` を追加するため、`git status` はクリーンに保たれ `git add -A` による誤コミットを防ぎます。
+  - `GEMINI.md` が存在しない Git リポジトリでは、作成前に `<gitCommonDir>/info/exclude` へ管理ブロック `/GEMINI.md` を追加するため、`git status` は常にクリーンで `git add -A` による誤コミットを防ぎます。
   - `GEMINI.md` が**すでに Git 追跡済み**の場合は自動スキップし、作業ツリーを汚しません。
-  - `$HOME`、ルートディレクトリ、プラグインディレクトリ、`~/.gemini`、シンボリックリンク、バイナリ／UTF-16 ファイル、Antigravity の 24,000 B ルール上限を超えるファイルは安全にスキップします。
-- **いつでも無効化＆自動清掃**：`config --swarm-rules off`、`config --reset`、または `uninstall` 実行時に、追跡中の全ワークスペースからマーカーブロックを自動除去（`agy-fast` が新規作成しユーザー追記がない場合のみ `GEMINI.md` を削除）し、`.git/info/exclude` の管理エントリも清掃します。
+  - `$HOME`、ルートディレクトリ、プラグインディレクトリ、`~/.gemini`、シンボリックリンク、バイナリ／UTF-16 ファイル、Antigravity の 24,000 B ルール上限を超えるファイルはすべて安全にスキップします。
+- **いつでも無効化＆自動清掃**：`config --swarm-rules off`（または `AGY_FAST_SWARM_RULES=off`）や `uninstall` 実行時、追跡中の全ワークスペースからマーカーブロックを自動除去（`agy-fast` が新規作成しユーザー追記がない場合のみ `GEMINI.md` を削除）し、`.git/info/exclude` の管理エントリも清掃します。
 
 ```bash
-# Swarm ワーカー CLI 自動注入（Beta）を有効化し、PATH 上に agy-fast-mcp を配置
-node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim --swarm-rules on
+# 任意：PATH 上に短縮コマンド agy-fast-mcp を配置
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim
 
 # 無効化および注入済みワークスペース GEMINI.md ブロックの自動清掃
 node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off
@@ -356,8 +356,8 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 | **今すぐ更新** *（ステージングし、入れ替え前に MCP スモークテストを実行）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
 | **対話的な更新／バージョンのスキップ** *（`[y]es/[n]o/[s]kip`、または解除するには `none`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（または `update --skip-version <ver\|none>`）* |
 | **自動更新の有効化／設定** *（`auto` \| `notify` [デフォルト] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（または `--auto-update notify --interval 24`）* |
-| **読み込み方法／編集形式／ルールプリセット切替** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`、`--rules-profile default\|compact`。更新後も保持）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *（または `--tool-loading lazy` / `--edits-format array`）* |
-| **ワークスペース `GEMINI.md` への Swarm CLI ルール自動注入（Beta）** *（現在オプトイン、`SessionStart` で注入。Git リポジトリは `.git/info/exclude` で汚さず、追跡済み `GEMINI.md` はスキップ、無効化／アンインストール時に自動清掃）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *（`install --bin-shim` と併用すると `PATH` 上の `agy-fast-mcp` が利用可能）* |
+| **ツール集合／読み込み方法／編集形式／ルールプリセット切替** *（`--profile full\|readonly\|minimal`、`--tools <list>`、`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`、`--rules-profile default\|compact`。更新後も保持）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *（または `--tools batch_search,quick_outline,read_slices,run_checks` / `--tool-loading lazy`）* |
+| **ワークスペース `GEMINI.md` への Swarm CLI ルール自動注入の切替** *（**デフォルト有効**、`SessionStart` で注入。Git リポジトリは `.git/info/exclude` で汚さず、追跡済み `GEMINI.md` はスキップ、無効化／アンインストール時に自動清掃）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off` *（`install --bin-shim` と併用すると `PATH` 上の `agy-fast-mcp` が利用可能）* |
 | **直接 CLI モード** *（Swarm ワーカーや非 MCP スクリプト向け）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **スタンドアロン MCP stdio サーバー** *（標準 MCP ホスト。`--tools`、`--schema-compat=minimal`、`--cli` を転送）* | `npx -y agy-fast mcp` *（または `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **MCP 設定／汎用ルールの生成** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（または `node .../scripts/install.mjs mcp-config`）* |
@@ -385,13 +385,15 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 | `AGY_FAST_TOOL_LOADING` | `eager` *（デフォルト）* \| `lazy` | インストール／更新時に `mcp_config.json` に書き込まれる MCP ツールの読み込みモードを上書き（`config --tool-loading` でも可） |
 | `AGY_FAST_CACHE_DIR` | ディレクトリパス *（デフォルト：`~/.gemini/cache/agy-fast`）* | `config.json`、更新状態、ロックファイル、あふれた `spills/` のためのローカルキャッシュディレクトリを上書き |
 | `AGY_FAST_SPILL` | `1` *（デフォルト）* \| `0` \| `off` | 切り詰められた `run_checks` / `apply_edits(verify)` / `batch_search` 呼び出しの全出力を `<cache>/spills/` に保存する、依存関係ゼロのスピル・オン・オーバーフローを有効／無効化（上限は1ファイル 2 MiB、20ファイルの FIFO ローテーション） |
-| `AGY_FAST_RULES_PROFILE` | `default` *（デフォルト）* \| `compact` | 同梱 `rules/AGENTS.md` のプリセットを上書き（`compact` は約 2.5 KB でデフォルト約 8.1 KB 比 ~68% 削減。`config --rules-profile` でも可） |
-| `AGY_FAST_SWARM_RULES` | `off` *（デフォルト）* \| `on` | `SessionStart` 時にワークスペースの `GEMINI.md` へ Swarm ワーカー用 CLI ルールを自動注入（`.git/info/exclude` で Git を汚さず追跡済み `GEMINI.md` はスキップ。`config --swarm-rules on\|off` でも可） |
+| `AGY_FAST_RULES_PROFILE` | `default` *（デフォルト）* \| `compact` | 同梱 `rules/AGENTS.md` のプリセットを上書き（`compact` は約 2.5 KB でデフォルト約 8.3 KB 比 ~69% 削減。`config --rules-profile` でも可） |
+| `AGY_FAST_PROFILE` | `full` *（デフォルト）* \| `readonly` \| `minimal` | 有効な MCP ツールプリセットを上書き（`readonly` は `batch_search,quick_outline,read_slices`。`config --profile` でも可） |
+| `AGY_FAST_NODE_PATH` | `auto` *（デフォルト）* \| `node` \| `<path>` | コピー版 `mcp_config.json`・`hooks.json` に書き込む Node.js 実行ファイルを固定（`config --node-path` でも可） |
+| `AGY_FAST_SWARM_RULES` | `on` *（デフォルト）* \| `off` | `SessionStart` 時のワークスペース `GEMINI.md` への Swarm ワーカー用 CLI ルール自動注入を制御（`.git/info/exclude` で Git を汚さず追跡済み `GEMINI.md` はスキップ。`config --swarm-rules on\|off` でも可） |
 | `AGY_FAST_ALWAYS_LOAD` | 自動 *（Claude Code は `1`）* \| `0` \| `1` | `tools/list` の `_meta["anthropic/alwaysLoad"]` を制御（`0` で無効化、`1` で任意のクライアントに強制） |
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *（デフォルト）* \| `1` | デフォルトでは `apply_edits` はワークスペースの `cwd` の外へのファイル書き込みと `verify.cwd` をブロックします（シンボリックリンクによる脱出を含む）。ワークスペース横断の書き込みが意図的な場合のみ `1` に設定してください |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *（デフォルト）* \| `array` \| `string` | `apply_edits.edits` のスキーマを制御（`auto` は eager 対応の CLI ≥1.5.8、Desktop 2.0、IDE、サードパーティホストではトークン節約のネイティブ配列を使い、eager 以前の CLI 1.5.0–1.5.7 では JSON 配列文字列に切り替えます。サーバーは常に両方を受け付けます） |
 | `AGY_FAST_HOST` | 例：`cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 自動検出された Antigravity のホストサーフェスとバージョンを上書き |
-| `AGY_FAST_TOOLS` | カンマ区切りのツール名 *（デフォルト：全5つ）* | 指定した MCP ツールのサブセットだけを公開（`--tools <list>` でも可。例：読み取り専用モードの `batch_search,quick_outline,read_slices`） |
+| `AGY_FAST_TOOLS` | カンマ区切りのツール名 *（デフォルト：全5つ）* | 指定した MCP ツールのサブセットだけを公開（永続化できる `config --tools <list>` / `install --tools <list>` でも可。例：読み取り専用モードの `batch_search,quick_outline,read_slices`） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（デフォルト）* \| `minimal` | 厳格な JSON Schema サブセットホスト向けに、`tools/list` から数値／配列の範囲キーワード（`minimum`／`maximum`／`minItems`／`maxItems`）を除去（`--schema-compat=minimal` でも可。ランタイム検証は不変） |
 | `AGY_FAST_SEARCH_ENGINE` | `auto` *（デフォルト）* \| `rg` \| `node` | `batch_search` の検索エンジンを指定（`node` は純 Node エンジンを強制、`auto` と `rg` は `ripgrep` を優先し利用不可時は自動で Node にフォールバック） |
 
@@ -404,7 +406,7 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 - **公式インターフェースのみ：** ドキュメント化された Antigravity 拡張 API（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`）だけで構築されています。
 - **ワークスペース書き込み境界、`.git` ガード、安全なアトミックコミット：** `apply_edits` はデフォルトで書き込みと `verify.cwd` をワークスペースの `cwd` 内に強制し（`../`、外部の絶対パス、シンボリックリンク／ディレクトリ・シンボリックリンクによる脱出、`.git` の内部メタデータをブロック。`AGY_FAST_ALLOW_OUTSIDE_CWD=1` で明示的にオプトアウト可）、プロセス内のコミットを直列化して書き込み前の外部変更やシンボリックリンクすり替えを拒否します。さらに `rules/AGENTS.md` は読み取り専用の Plan Mode での書き込みツールの呼び出しを禁止します。
 - **タグ乗っ取り対策、`SHA256SUMS.txt` 検証、SLSA ビルド来歴（`v0.3.4+`）：** バックグラウンド更新チェックはデフォルトで **`notify` のみ**（`auto` はオプトイン、`off` はすべてのネットワーク確認を無効化）とし、対象コミット SHA と GitHub 比較 diff URL を表示します。更新時は注釈付きタグ（`^{}`）を展開し `knownTagCommits` を固定して強制再タグ／乗っ取りリリースを拒否（`--force` でも拒否）、クローン後の `HEAD` をフェイルクローズ検証、Release の `SHA256SUMS.txt` ダイジェストを定数時間 `timingSafeEqual` で照合します（Windows でも LF 固定クローン。厳格モードは `AGY_FAST_REQUIRE_CHECKSUMS=1`）。CI／Release ワークフローは全 GitHub Actions を40文字のコミット SHA に固定し、SLSA ビルド来歴証明（`actions/attest-build-provenance`）を公開します。
-- **最小権限の読み取り専用＆プロジェクト単位の分離：** `--tools batch_search,quick_outline,read_slices`（または `AGY_FAST_TOOLS`）で MCP サーバーをいつでも読み取り専用に制限でき、`--project` で単一リポジトリのみにスコープ可能です。
+- **最小権限の読み取り専用＆プロジェクト単位の分離：** `config --profile readonly` または `config --tools batch_search,quick_outline,read_slices`（更新後も永続保持。または `AGY_FAST_TOOLS`）で MCP サーバーをいつでも読み取り専用に制限でき、`--project` で単一リポジトリのみにスコープ可能です。
 - **安全性やバイナリの改変なし：** クライアントバイナリへのパッチ、認証の変更、Antigravity に組み込まれた安全性評価のバイパスは行いません。
 - **ステップごとのブロックフックはゼロ＆フェイルオープン起動：** `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`、`Stop` のフックは登録しません。ディレクトリが読めない場合や stdin が不正な場合、`SessionStart` は `{}` を返してクリーンに終了し、セッションをブロックすることは決してありません。
 - **ローカルファースト、ランタイム依存ゼロ、2分で独立監査可能：** 5つの MCP ツールとベンチマーク CLI はすべて100%ローカルで動作し、コードやトランスクリプトのアップロードはゼロ、ランタイム `dependencies` もゼロです。同梱の `dist/*.mjs` バンドルは非圧縮の ESM で、`src/` からバイト単位で再現可能です。2分で確認できる独立検証手順（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt`、`gh attestation verify`）は [`SECURITY.md`](SECURITY.md) を参照してください。
@@ -412,13 +414,16 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 ## FAQ
 
 ### `agy-fast` は Antigravity のネイティブ UI、diff ビューア、変更ファイル一覧、チェックポイントに影響しますか？
-- **ネイティブ UI、Git diff ビューア、変更ファイル一覧：** `agy-fast` は Antigravity のバイナリや UI にパッチを当てることは決してありません。編集はディスクへクリーンに書き込まれるため、Antigravity の Git／ファイルシステムベースの **変更ファイル一覧** と **Git diff ビューア** には、すべての変更が通常どおり反映されます。
-- **ステップごとの `edit_file` インライン diff とツールレベルのチェックポイント（トレードオフ）：** `apply_edits` は標準の外部 MCP Node プロセス内で書き込むため（`fs.writeFile` ＋ アトミックな `fs.rename`）、組み込み `edit_file` のステップごとのインライン diff カード、ハンク単位の承認／却下 UI、ツールステップのチェックポイントには、同じ粒度では接続しません。ネイティブのハンク単位レビューや読み取り専用 MCP を好む場合は、`--tools batch_search,quick_outline,read_slices`（または `batch_search,quick_outline,read_slices,run_checks`）を渡し、すべての編集をネイティブ `edit_file` に残してください。
+- **IDE の Git Source Control サイドバーと Git diff ビューア：** `agy-fast` は Antigravity のバイナリや UI にパッチを当てることは決してありません。編集はディスクへクリーンに書き込まれるため、ファイルシステムと Git に基づく **IDE の Git Source Control サイドバー** と **Git diff ビューア** には、すべての変更が漏れなく反映されます。
+- **Desktop 2.0 セッション単位の「Review Changes」ドロワー、ステップごとのインライン diff、チェックポイント（重要なトレードオフ・特に Worktree 環境で注意）：** `apply_edits` は標準の外部 MCP Node プロセス内で書き込むため（`fs.writeFile` ＋ アトミックな `fs.rename`）、組み込みの `edit_file`／`write_file` によるステップごとのインライン diff カード、ハンク単位の承認／却下 UI、ツールステップのチェックポイント、および **Desktop 2.0 セッション単位の Review Changes ドロワー**（組み込み `write_file`／`edit_file` 経由の変更のみを追跡）には連携しません。同一セッション内でネイティブ編集ツールと `apply_edits` が混在すると、Review Changes ドロワーが **空ではないが不完全な一覧**（ネイティブ編集ファイルだけが表示され、`apply_edits` で変更したファイルが黙って抜ける状態）になるため、**Worktree** ワークフローでは特に注意が必要です。
+- **確認方法と無効化オプション：**
+  - **すべての変更を確認する：** Desktop 2.0 のセッション Review Changes ドロワーだけに頼らず、対象ワークツリーでの `git status`／`git diff` または **IDE の Git Source Control サイドバー** で確認してください。
+  - **すべての編集をネイティブ `edit_file`／`write_file` に留める：** 読み取り専用プリセットは `config --profile readonly`（`batch_search,quick_outline,read_slices`）へ切り替え、`run_checks` を残しつつ `apply_edits` だけ除外したい場合は `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tools batch_search,quick_outline,read_slices,run_checks` で永続設定できます（更新後も保持され、`install --tools ...`・`mcp-config --tools ...`・`AGY_FAST_TOOLS` でも指定可能）。アップデート後も保持される `<plugin-dir>/rules/AGENTS.local.md` に個人用オーバーライドを書き、編集はネイティブツールのみを使うよう指示することもできます。
 
 ### 既知のトレードオフとセキュリティ境界 — `agy-fast` を使うべき（またはカスタマイズすべき）なのはどんな人？
 `agy-fast` は**複数ファイルのコーディングセッション**のために設計され、明示的なエンジニアリング上のトレードオフを意図的に取っています：
-- **常時有効なプロンプトオーバーヘッド（`~11.5 KB` / ~3k トークン）：** `rules/AGENTS.md`（`~6.3 KB`）＋ 5つの eager MCP スキーマ（`~5.2 KB`）がシステムコンテキストに常駐します。Antigravity をコーディングではなくカジュアルな Q&A や文章作成に主に使う場合は、グローバルではなく**プロジェクト単位**（`--project /path/to/repo`）でインストールするか、`--tool-loading lazy` / `--tools` のサブセットに切り替えてください。
-- **読み取り専用の最小権限オプション：** ファイルを書いたりシェルコマンドを実行したりする MCP サーバーが不要な場合は、`--tools batch_search,quick_outline,read_slices` で読み取り専用ツールだけを公開します（`AGY_FAST_TOOLS` または `mcp-config --tools` 経由）。
+- **常時有効なプロンプトオーバーヘッド（デフォルト `~13.9 KB`、compact ルール時は `~8.1 KB`）：** `rules/AGENTS.md`（`~8.3 KB`、`config --rules-profile compact` で `~2.5 KB` へ ~69% 削減可）＋ 5つの eager MCP スキーマ（`~5.6 KB`）がシステムコンテキストに常駐します。Antigravity をコーディングではなくカジュアルな Q&A や文章作成に主に使う場合は、グローバルではなく**プロジェクト単位**（`--project /path/to/repo`）でインストールするか、`--rules-profile compact` / `--tool-loading lazy` / `--tools` のサブセットに切り替えてください。
+- **読み取り専用の最小権限オプション：** ファイルを書いたりシェルコマンドを実行したりする MCP サーバーが不要な場合は、`config --profile readonly` または `config --tools batch_search,quick_outline,read_slices` で読み取り専用ツールだけを永続公開できます（`AGY_FAST_TOOLS` や `mcp-config --tools` も可）。
 - **ヒューリスティクスなアウトライン対 AST/LSP と、ログの折りたたみ：** `quick_outline` は高速な依存関係ゼロの正規表現／字句インデックスです（完全な AST/LSP ではありません。複雑なマクロや結合には `read_file` と併用してください）。`run_checks`／`verify`／`batch_search` が `8.8 KB` のインライン上限を超えると、切り詰められていない全出力が `<cache>/spills/` に自動保存され（`Full output saved:`）、ログ途中のエラーが失われることはありません。
 - **無言の自動更新なし：** 更新はデフォルトで `notify` のみです。`update` を実行するか、`config --auto-update auto` で明示的にオプトインしない限り、リモートのものがローカルコードを置き換えることはありません。
 
@@ -426,12 +431,12 @@ node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules 
 はい。サニタイズされた実際のコーディングトランスクリプト10日分を通じて、MCP 呼び出し1回あたり約4.9件の操作のバッチ化により、LLM ターン数は **33.7%**、推定課金トークンクォータは **31.5%**（`≥150k` トークンのセッションでは **36.5%**、サブエージェントでは **54.0%**）、ツール戻り値のアップロードバイト数は **39.7%** 削減され、`>60s` のストールターンは **31.2% → 7.4%** になりました。
 
 ### `agy-fast` は Antigravity 組み込みの `read_file` や `edit_file` ツールを置き換えますか？
-いいえ — ハイブリッドなワークフローでそれらを補完します。組み込み `read_file` はローカルで許可リスト登録済み（`~7 ms`、`46 KB / 800 行/呼び出し`、リモート／安全性チェックなし）であるため、`agy-fast` は単一ファイル（`<=800` 行）と既知の行範囲を組み込み `read_file` の並列実行へそのまま流し、一方で複数クエリの検索、大きなファイルのアウトライン、インライン `verify` 付きの複数ハンク／複数ファイル編集、並行チェックを MCP で処理します。
+いいえ — ハイブリッドなワークフローでそれらを補完します。組み込み `read_file` はローカルで許可リスト登録済み（`~7 ms`、`46 KB / 800 行/呼び出し`、リモート／安全性チェックなし）であるため、`agy-fast` は単一ファイル（`<=800` 行）と既知の行範囲を組み込み `read_file` の並列実行へ、`verify` なしの単一ファイル編集（`edit_file(Edits)` の複数ハンクを含む）はネイティブ `edit_file` へそのまま流し、一方で複数クエリの検索、大きなファイルのアウトライン、複数ファイル編集／インライン `verify` 付き編集、並行チェックを MCP で処理します。
 
 ### `agy-fast` はカスタムエージェントの4倍クォータ課金や、追加の安全性レビューのオーバーヘッドを引き起こしますか（そして、なぜ小さなタスクでは MCP ツールが使われなかったのですか）？
 - **カスタムエージェントの4倍乗数なし**：`agy-fast` は**カスタムエージェントをゼロ**（`agents 0`）で出荷します — あるのは5つの MCP ツール、チェックなしの `SessionStart` フック、ルーティングルールだけです。
 - **逐次安全性レビューを `1/N` に削減（Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity は3層の安全性パイプライン（`agy_tool_safety` ローカル・マイクロ秒許可リスト → `sir_flash_lite` クラウドレビュー `~1.1–1.5 s` → フラグされた高リスクアクションに対する `severe_internal_risks_agy` ディープレビュー `~5–6 s`）を実行します。組み込み `read_file` はローカル許可リストにヒットします（クラウド呼び出し `0`）が、ファーストパーティの変更系ツール（`edit_file`、`write_file`、`webview_browser`、`invoke_subagent`）と MCP ツールはいずれも Tier 1 では `unsupported_tool` と報告され、Tier 2（`sir_flash_lite`）で完全に理解・レビューされます。N 件の編集／チェックを1回の `apply_edits` または `run_checks` 呼び出しにまとめることで、レイテンシ、クラウドレビューの回数、Tier 3 へのエスカレーション露出を `1/N` に削減します。サニタイズされた実証監査については [`docs/SAFETY_MONITOR_ANALYSIS.md`](docs/SAFETY_MONITOR_ANALYSIS.md) を参照してください。
-- **小さなタスクと複数ファイルのタスク**：小さな1–2ファイルのタスク（ツール呼び出し5–6回）では、ルールは意図的にチェックなしの `read_file` と単一のネイティブツールに留まり、効果は `SessionStart` スナップショットと並列読み取りから得られます。MCP のバッチ化は、複数ファイル、複数クエリ、複数ハンクのセッションで自動的に有効になります。
+- **小さなタスクと複数ファイルのタスク**：小さな1–2ファイルのタスク（ツール呼び出し5–6回）では、ルールは意図的にチェックなしの `read_file` と単一のネイティブツール（`verify` なしの単一ファイル `edit_file(Edits)` を含む）に留まり、効果は `SessionStart` スナップショットと並列読み取りから得られます。MCP のバッチ化は、複数ファイル、複数クエリ、編集＋検証のセッションで自動的に有効になります。
 
 ### フロントエンド＆UI 開発者向けの注意：`agy-fast` はメインエージェントがスクリーンショットやデザイン仕様を見ることを止めますか？
 いいえ — Rule 3 は一律の禁止ではなく、**階層化された画像衛生**を使います：
@@ -447,7 +452,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 ```
 
 ### 対応している Antigravity のエディションと OS は？
-`agy-fast` は **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0**、**Antigravity IDE** に対応し、**macOS、Linux、Windows** で動作します。**Node.js >= 20** が必要で、ランタイム依存関係はゼロです（任意の `ripgrep`／`rg` には自動的に純粋な Node.js フォールバックがあります）。
+`agy-fast` は **Antigravity CLI（`agy`）**、**Antigravity ACP** *（T3 Code；隔離 ACP プロファイルは全 OS で自動的に `lazy` となり Desktop/IDE は `eager` を維持。共有または `--link` の ACP `1.5.25+` のみ `--tool-loading lazy` を使用）*、**Antigravity Desktop 2.0**、**Antigravity IDE** に対応し、**macOS、Linux、Windows** で動作します。**Node.js >= 20** が必要で、ランタイム依存関係はゼロです（任意の `ripgrep`／`rg` には自動的に純粋な Node.js フォールバックがあります）。
 
 ### `agy-fast` はコードやトランスクリプトのデータを外部サーバーに送信しますか？
 いいえ。すべての MCP ツール、`SessionStart` スナップショットフック、トランスクリプト用ベンチマーク CLI は100%ローカルで動作します。任意のネットワークリクエストは、4時間に1回、公開されている GitHub リリースタグを確認する通知専用（`notify` デフォルト）のバックグラウンド更新チェッカーだけであり（手動で `update` を実行するか `config --auto-update auto` を有効にしない限りローカルファイルは書き換えません）、`config --auto-update off` または `AGY_FAST_AUTO_UPDATE=off` で完全に無効化できます。

@@ -20,6 +20,28 @@ export const SWARM_RULES_MAX_TRACKED = 200;
 export const ANTIGRAVITY_RULE_CAP_BYTES = 24_000;
 const SWARM_RULES_CONFIG_MAX_BYTES = 64 * 1024;
 const GIT_CHECK_TIMEOUT_MS = 350;
+const HARDENED_GIT_BASE_ARGS = [
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "gpg.openpgp.program=false",
+  "-c",
+  "gpg.ssh.program=false",
+  "-c",
+  "gpg.x509.program=false",
+];
+const PLUGIN_ROOT_MANIFESTS = [
+  "plugin.json",
+  path.join(".antigravity-plugin", "plugin.json"),
+  path.join(".gemini-plugin", "plugin.json"),
+];
 
 const DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
 const ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
@@ -188,12 +210,22 @@ function verifyRealDirSync(dirPath: string, platform: NodeJS.Platform): boolean 
   }
 }
 
-function readSafeSwarmRulesFlag(
+function resolveDefaultGeminiCachePaths(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+): ResolvedCachePaths | null {
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  const base = path.join(path.resolve(home), ".gemini");
+  const cacheParent = path.join(base, "cache");
+  const cacheDir = path.join(cacheParent, "agy-fast");
+  return { cacheDir, strictDirs: [cacheParent, cacheDir] };
+}
+
+function readSafeSwarmRulesFlagFromPaths(
+  resolved: ResolvedCachePaths,
+  platform: NodeJS.Platform,
 ): boolean | null {
-  const resolved = resolveCachePaths(env, platform);
-  if (!resolved) return null;
   for (const dir of resolved.strictDirs) {
     if (!verifyRealDirSync(dir, platform)) return null;
   }
@@ -257,6 +289,25 @@ function readSafeSwarmRulesFlag(
   }
 }
 
+function readSafeSwarmRulesFlag(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean | null {
+  const resolved = resolveCachePaths(env, platform);
+  if (!resolved) return null;
+  const primary = readSafeSwarmRulesFlagFromPaths(resolved, platform);
+  if (primary !== null) return primary;
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (!customCache && geminiHome) {
+    const fallback = resolveDefaultGeminiCachePaths(env, platform);
+    if (fallback && path.resolve(fallback.cacheDir) !== path.resolve(resolved.cacheDir)) {
+      return readSafeSwarmRulesFlagFromPaths(fallback, platform);
+    }
+  }
+  return null;
+}
+
 export function isSwarmRulesEnabled(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -266,7 +317,8 @@ export function isSwarmRulesEnabled(
     if (ENABLED_VALUES.has(rawEnv)) return true;
     if (DISABLED_VALUES.has(rawEnv)) return false;
   }
-  return readSafeSwarmRulesFlag(env, platform) === true;
+  const cfgVal = readSafeSwarmRulesFlag(env, platform);
+  return cfgVal !== null ? cfgVal : true;
 }
 
 function isExecutableBinOnPath(
@@ -458,8 +510,24 @@ function isGitTrackedFile(
   return new Promise((resolve) => {
     execFile(
       "git",
-      ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relPosixPath],
-      { timeout: timeoutMs, windowsHide: true },
+      [
+        ...HARDENED_GIT_BASE_ARGS,
+        "-C",
+        repoRoot,
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        relPosixPath,
+      ],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+        },
+      },
       (err) => {
         if (!err) {
           resolve("tracked");
@@ -496,7 +564,8 @@ export async function ensureGitInfoExcludeEntry(
   gitCommonDir: string,
   relPosixPath: string,
 ): Promise<{ excludePath: string; entry: string; added: boolean } | null> {
-  const entry = `/${relPosixPath.replace(/^\/+/, "")}`;
+  const escapedRel = relPosixPath.replace(/^\/+/, "").replace(/([*?[\]\\])/g, "\\$1");
+  const entry = `/${escapedRel}`;
   const infoDir = path.join(gitCommonDir, "info");
   const excludePath = path.join(infoDir, "exclude");
 
@@ -640,10 +709,19 @@ async function isSafeSwarmRulesWorkspace(
 
   if (
     isPluginInstallDir(resolved, pluginDir, env, {
-      allowLinkedDevCheckout: true,
+      allowLinkedDevCheckout: false,
     })
   ) {
     return false;
+  }
+
+  // Skip Antigravity plugin repository roots: plugins load rules only from rules/
+  // and root GEMINI.md triggers strict `agy plugin validate --strict` warnings.
+  for (const relManifest of PLUGIN_ROOT_MANIFESTS) {
+    const manifestStat = await fs.lstat(path.join(resolved, relManifest)).catch(() => null);
+    if (manifestStat && manifestStat.isFile()) {
+      return false;
+    }
   }
 
   const geminiBase = resolveGeminiBaseDir(env, platform);
@@ -756,7 +834,9 @@ export async function syncWorkspaceSwarmRules(options: {
     }
 
     const resolvedWs = path.resolve(options.workspaceDir);
+    const realWs = await fs.realpath(resolvedWs).catch(() => resolvedWs);
     const geminiPath = path.join(resolvedWs, "GEMINI.md");
+    const realGeminiPath = path.join(realWs, "GEMINI.md");
 
     let existingText: string | null = null;
     const stat = await fs.lstat(geminiPath).catch(() => null);
@@ -792,23 +872,23 @@ export async function syncWorkspaceSwarmRules(options: {
       return { status: "skipped-size-cap", filePath: geminiPath };
     }
 
-    const gitInfo = await resolveGitRepoInfo(resolvedWs);
+    const gitInfo = await resolveGitRepoInfo(realWs);
     let excludePath: string | undefined;
     let excludeEntry: string | undefined;
     let excludeUpdated = false;
 
     if (gitInfo) {
-      const relPosix = path.relative(gitInfo.repoRoot, geminiPath).split(path.sep).join("/");
+      const relPosix = path.relative(gitInfo.repoRoot, realGeminiPath).split(path.sep).join("/");
       const tracked = await isGitTrackedFile(gitInfo.repoRoot, relPosix);
-      if (tracked === "tracked") {
-        return { status: "skipped-tracked", filePath: geminiPath };
-      }
-      if (existingText !== null && tracked === "unknown") {
+      if (tracked !== "untracked") {
         return { status: "skipped-tracked", filePath: geminiPath };
       }
       if (existingText === null) {
         const exRes = await ensureGitInfoExcludeEntry(gitInfo.gitCommonDir, relPosix);
-        if (exRes?.added) {
+        if (!exRes) {
+          return { status: "error", filePath: geminiPath };
+        }
+        if (exRes.added) {
           excludePath = exRes.excludePath;
           excludeEntry = exRes.entry;
           excludeUpdated = true;
@@ -840,28 +920,26 @@ export async function syncWorkspaceSwarmRules(options: {
   }
 }
 
-export async function cleanupTrackedSwarmRules(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): Promise<SwarmRulesCleanupResult> {
-  const result: SwarmRulesCleanupResult = {
-    cleanedFiles: 0,
-    deletedFiles: 0,
-    cleanedExcludes: 0,
-    remainingEntries: 0,
-  };
-  const resolved = resolveCachePaths(env, platform);
-  if (!resolved) return result;
+async function cleanupTrackedSwarmRulesFromCachePaths(
+  resolved: ResolvedCachePaths,
+  platform: NodeJS.Platform,
+  result: SwarmRulesCleanupResult,
+): Promise<void> {
   for (const dir of resolved.strictDirs) {
-    if (!verifyRealDirSync(dir, platform)) return result;
+    if (!verifyRealDirSync(dir, platform)) return;
   }
-  const realCache = fsSync.realpathSync(resolved.cacheDir);
+  let realCache: string;
+  try {
+    realCache = fsSync.realpathSync(resolved.cacheDir);
+  } catch {
+    return;
+  }
   const statePath = path.join(realCache, SWARM_RULES_STATE_FILENAME);
   let state: SwarmRulesStateFile | null = null;
   try {
     const st = await fs.lstat(statePath);
     if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform)) {
-      return result;
+      return;
     }
     const parsed = JSON.parse(await fs.readFile(statePath, "utf8")) as unknown;
     if (
@@ -872,9 +950,9 @@ export async function cleanupTrackedSwarmRules(
       state = parsed as SwarmRulesStateFile;
     }
   } catch {
-    return result;
+    return;
   }
-  if (!state) return result;
+  if (!state) return;
 
   const remaining: SwarmRulesTrackedEntry[] = [];
   for (const entry of state.entries) {
@@ -904,7 +982,7 @@ export async function cleanupTrackedSwarmRules(
     }
   }
 
-  result.remainingEntries = remaining.length;
+  result.remainingEntries += remaining.length;
   if (remaining.length === 0) {
     await fs.unlink(statePath).catch(() => {});
   } else {
@@ -912,6 +990,30 @@ export async function cleanupTrackedSwarmRules(
       statePath,
       `${JSON.stringify({ version: 1, entries: remaining }, null, 2)}\n`,
     ).catch(() => {});
+  }
+}
+
+export async function cleanupTrackedSwarmRules(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<SwarmRulesCleanupResult> {
+  const result: SwarmRulesCleanupResult = {
+    cleanedFiles: 0,
+    deletedFiles: 0,
+    cleanedExcludes: 0,
+    remainingEntries: 0,
+  };
+  const resolved = resolveCachePaths(env, platform);
+  if (!resolved) return result;
+  await cleanupTrackedSwarmRulesFromCachePaths(resolved, platform, result);
+
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (!customCache && geminiHome) {
+    const fallback = resolveDefaultGeminiCachePaths(env, platform);
+    if (fallback && path.resolve(fallback.cacheDir) !== path.resolve(resolved.cacheDir)) {
+      await cleanupTrackedSwarmRulesFromCachePaths(fallback, platform, result);
+    }
   }
   return result;
 }

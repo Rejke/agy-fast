@@ -26,9 +26,48 @@ export interface PathSuggestOptions {
   allowDirs?: boolean;
 }
 
+const CASE_INSENSITIVE_FS =
+  process.platform === "win32" || process.platform === "darwin";
+
+function normPathKey(p: string): string {
+  return CASE_INSENSITIVE_FS ? p.toLowerCase() : p;
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function relativeNormalized(rootDir: string, candidatePath: string): string {
+  if (!CASE_INSENSITIVE_FS) return path.relative(rootDir, candidatePath);
+  return path.relative(rootDir.toLowerCase(), candidatePath.toLowerCase());
+}
+
+function relativePreservingTargetCase(rootDir: string, candidatePath: string): string {
+  if (!CASE_INSENSITIVE_FS) return path.relative(rootDir, candidatePath);
+  const relNorm = path.relative(rootDir.toLowerCase(), candidatePath.toLowerCase());
+  if (
+    relNorm === "" ||
+    relNorm === ".." ||
+    relNorm.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relNorm)
+  ) {
+    return relNorm;
+  }
+  const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
+  if (candidatePath.toLowerCase().startsWith(rootPrefix.toLowerCase())) {
+    return candidatePath.slice(rootPrefix.length);
+  }
+  return path.relative(rootDir, candidatePath);
+}
+
 function isWithinResolvedDir(rootDir: string, candidatePath: string): boolean {
-  const rel = path.relative(rootDir, candidatePath);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  const rel = relativeNormalized(rootDir, candidatePath);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isSameOrWithinResolvedDir(rootDir: string, candidatePath: string): boolean {
+  const rel = relativeNormalized(rootDir, candidatePath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function stripExt(name: string): string {
@@ -255,14 +294,16 @@ async function resolveNearestAncestorRealpath(
 ): Promise<{ exactExists: boolean; realPath: string } | null> {
   let cur = startDir;
   let exact = true;
-  while (cur === resolvedCwd || isWithinResolvedDir(resolvedCwd, cur)) {
+  while (isSameOrWithinResolvedDir(resolvedCwd, cur)) {
     try {
       const rp = await fs.realpath(cur);
+      const st = await fs.stat(rp);
+      if (!st.isDirectory()) return null;
       return { exactExists: exact, realPath: rp };
     } catch (err) {
       if (!isEnoentError(err)) return null;
       exact = false;
-      if (cur === resolvedCwd) return null;
+      if (path.relative(resolvedCwd, cur) === "") return null;
       const next = path.dirname(cur);
       if (next === cur) return null;
       cur = next;
@@ -291,10 +332,11 @@ export async function suggestSimilarPaths(
     return [];
   }
 
-  const relPosix = toPosixPath(path.relative(resolvedCwd, resolvedTarget));
+  const relPosix = toPosixPath(relativePreservingTargetCase(resolvedCwd, resolvedTarget));
   if (!relPosix || isGitInternalRel(relPosix)) {
     return [];
   }
+  const relPosixKey = normPathKey(relPosix);
 
   const targetBase = path.basename(resolvedTarget);
   if (!targetBase || targetBase === "." || targetBase === "..") {
@@ -315,11 +357,7 @@ export async function suggestSimilarPaths(
   // Abort immediately on boundary escape without falling through to Tier 2.
   const parentDir = path.dirname(resolvedTarget);
   const ancestorInfo = await resolveNearestAncestorRealpath(parentDir, resolvedCwd);
-  if (
-    ancestorInfo &&
-    ancestorInfo.realPath !== realCwd &&
-    !isWithinResolvedDir(realCwd, ancestorInfo.realPath)
-  ) {
+  if (!ancestorInfo || !isSameOrWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
     return [];
   }
 
@@ -329,14 +367,22 @@ export async function suggestSimilarPaths(
     try {
       const realParent = ancestorInfo.realPath;
       const entries = await fs.readdir(realParent, { withFileTypes: true });
-      const parentRel = toPosixPath(path.relative(resolvedCwd, parentDir));
+      const rawParentRel = toPosixPath(relativePreservingTargetCase(resolvedCwd, parentDir));
+      const realParentRel = isSameOrWithinResolvedDir(realCwd, realParent)
+        ? toPosixPath(relativePreservingTargetCase(realCwd, realParent))
+        : rawParentRel;
+      // Prefer canonical on-disk directory casing when no in-workspace symlink changed the path.
+      const parentRel =
+        normPathKey(rawParentRel) === normPathKey(realParentRel)
+          ? realParentRel
+          : rawParentRel;
       const symlinkChecks: Array<Promise<{ path: string; score: number } | null>> = [];
 
       for (const ent of entries) {
         if (ent.name.toLowerCase() === ".git") continue;
         if (!includeHidden && ent.name.startsWith(".") && ent.name !== ".agents") continue;
         const relCand = parentRel ? `${parentRel}/${ent.name}` : ent.name;
-        if (relCand === relPosix || isGitInternalRel(relCand)) continue;
+        if (normPathKey(relCand) === relPosixKey || isGitInternalRel(relCand)) continue;
 
         if (ent.isSymbolicLink()) {
           const score = scoreBasenameSimilarity(targetBase, ent.name);
@@ -374,7 +420,7 @@ export async function suggestSimilarPaths(
 
   if (tier1Candidates.length > 0) {
     tier1Candidates.sort(
-      (a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path),
+      (a, b) => b.score - a.score || a.path.length - b.path.length || compareCodeUnits(a.path, b.path),
     );
     // Strong sibling hit avoids scanning the workspace
     if (tier1Candidates[0]!.score >= 1650) {
@@ -390,33 +436,44 @@ export async function suggestSimilarPaths(
     timeoutMs,
   });
 
-  const merged = new Map<string, number>();
+  const merged = new Map<string, { path: string; score: number }>();
   for (const item of tier1Candidates) {
-    merged.set(item.path, item.score);
+    const key = normPathKey(item.path);
+    const prev = merged.get(key);
+    if (!prev || item.score > prev.score) {
+      merged.set(key, { path: item.path, score: item.score });
+    }
   }
 
   const seenDirs = allowDirs ? new Set<string>() : null;
   for (const fileRel of index.files) {
-    if (fileRel === relPosix || isGitInternalRel(fileRel)) continue;
+    const fileKey = normPathKey(fileRel);
+    if (fileKey === relPosixKey || isGitInternalRel(fileRel)) continue;
     const score = scoreFullPathCandidate(relPosix, targetBase, fileRel);
     if (score >= 0) {
-      const prev = merged.get(fileRel);
-      if (prev === undefined || score > prev) {
-        merged.set(fileRel, score);
+      const prev = merged.get(fileKey);
+      if (!prev || score > prev.score) {
+        merged.set(fileKey, { path: fileRel, score });
+      } else if (prev.path !== fileRel && prev.path.toLowerCase() === fileRel.toLowerCase()) {
+        // Prefer canonical on-disk casing from Tier 2 walk while keeping the higher score.
+        merged.set(fileKey, { path: fileRel, score: prev.score });
       }
     }
     if (seenDirs) {
       let cur = fileRel;
       while (cur.includes("/")) {
         cur = cur.slice(0, cur.lastIndexOf("/"));
-        if (seenDirs.has(cur)) break;
-        seenDirs.add(cur);
-        if (cur === relPosix || isGitInternalRel(cur)) continue;
+        const curKey = normPathKey(cur);
+        if (seenDirs.has(curKey)) break;
+        seenDirs.add(curKey);
+        if (curKey === relPosixKey || isGitInternalRel(cur)) continue;
         const dirScore = scoreFullPathCandidate(relPosix, targetBase, cur);
         if (dirScore >= 0) {
-          const prev = merged.get(cur);
-          if (prev === undefined || dirScore > prev) {
-            merged.set(cur, dirScore);
+          const prev = merged.get(curKey);
+          if (!prev || dirScore > prev.score) {
+            merged.set(curKey, { path: cur, score: dirScore });
+          } else if (prev.path !== cur && prev.path.toLowerCase() === cur.toLowerCase()) {
+            merged.set(curKey, { path: cur, score: prev.score });
           }
         }
       }
@@ -424,10 +481,10 @@ export async function suggestSimilarPaths(
   }
 
   if (merged.size === 0) return [];
-  return [...merged.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].length - b[0].length || a[0].localeCompare(b[0]))
+  return [...merged.values()]
+    .sort((a, b) => b.score - a.score || a.path.length - b.path.length || compareCodeUnits(a.path, b.path))
     .slice(0, maxSuggestions)
-    .map(([p]) => p);
+    .map((item) => item.path);
 }
 
 export function isEnoentError(err: unknown): boolean {

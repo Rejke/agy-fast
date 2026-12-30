@@ -437,6 +437,33 @@ function stripLeadingCLikeAttributes(code: string): { rest: string; offset: numb
       continue;
     }
 
+    if (
+      code.startsWith("__attribute__", pos) &&
+      (pos + 13 >= len || !isIdentPartCode(code.charCodeAt(pos + 13)))
+    ) {
+      let nextPos = pos + 13;
+      while (nextPos < len && isSpaceCode(code.charCodeAt(nextPos))) nextPos++;
+      if (nextPos < len && code[nextPos] === "(") {
+        let pDepth = 0;
+        let closed = false;
+        for (let m = nextPos; m < len; m++) {
+          if (code[m] === "(") pDepth++;
+          else if (code[m] === ")") {
+            pDepth--;
+            if (pDepth === 0) {
+              pos = m + 1;
+              closed = true;
+              break;
+            }
+          }
+        }
+        if (!closed) {
+          return { rest: "", offset: len };
+        }
+        continue;
+      }
+    }
+
     break;
   }
 
@@ -572,6 +599,7 @@ function matchCLikeCallableHeader(
   code: string,
   inTypeScope: boolean,
   currentTypeName: string | null,
+  allowBareReturnType = false,
 ): { name: string; openParenCol: number; isConstructor: boolean } | null {
   const trimmed = code.trimStart();
   if (
@@ -680,9 +708,14 @@ function matchCLikeCallableHeader(
     currentTypeName !== null &&
     rawName === currentTypeName;
 
-  if (rem.length === 0) {
-    // Callable without return type: destructor (`~Foo` / `A::~A`) or constructor (`Foo` inside `Foo` or `Foo::Foo`)
-    if (!isDestructor && !isQualifiedCtor && !isInClassCtor) {
+  const isBareOrPtrOnly =
+    rem.length === 0 || (allowBareReturnType && /^[*&\s]+$/.test(rem));
+
+  if (isBareOrPtrOnly) {
+    // Callable without return type on the same line: destructor (`~Foo` / `A::~A`),
+    // constructor (`Foo` inside `Foo` or `Foo::Foo`), or a C/C++ function whose
+    // return type appeared on the immediately preceding line (`static void\nfoo(...) {`).
+    if (!isDestructor && !isQualifiedCtor && !isInClassCtor && !allowBareReturnType) {
       return null;
     }
   } else {
@@ -890,6 +923,96 @@ function findCLikeKwFuncEnd(
   return { endLine: lastSigLine, hasBrace: false };
 }
 
+const CLIKE_RETURN_LINE_EXCLUDED_LEAD = new Set(
+  "return goto break continue else case default do try catch throw delete typedef using namespace friend static_assert".split(
+    " ",
+  ),
+);
+
+function skipBalancedAngles(s: string, start: number): number | null {
+  if (s[start] !== "<") return start;
+  let depth = 0;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "<") depth++;
+    else if (ch === ">") {
+      depth--;
+      if (depth === 0) return i + 1;
+    } else if (ch === ";" || ch === "{") {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Determine whether a matched C/C++ `struct`/`enum`/`union`/`class` line is an
+ * actual type definition rather than a variable declaration or return type
+ * (`static struct host_state *`, `struct config cfg = {0};`, `struct foo *fn()`).
+ */
+function isCppTypeDefinitionLine(
+  code: string,
+  matchEnd: number,
+  lines: string[],
+  lineIdx: number,
+): boolean {
+  let after = code.slice(matchEnd).trim();
+  if (after.startsWith("<")) {
+    const closed = skipBalancedAngles(after, 0);
+    if (closed === null) return false;
+    after = after.slice(closed).trim();
+  }
+  if (after.length > 0) {
+    if (
+      after.startsWith("{") ||
+      after.startsWith(":") ||
+      after.startsWith("[[") ||
+      /^(?:final|alignas|__attribute__|requires)\b/.test(after)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const peekState = createCLikeScanState();
+  const limit = Math.min(lines.length, lineIdx + 5);
+  for (let j = lineIdx + 1; j < limit; j++) {
+    const peek = scanCLikeLine(lines[j]!, peekState);
+    if (peek.isPreprocessor) continue;
+    const t = peek.code.trim();
+    if (!t) continue;
+    return t.startsWith("{") || t.startsWith(":") || /^requires\b/.test(t);
+  }
+  return false;
+}
+
+/**
+ * Detect standalone C/C++ return-type / storage-class lines preceding a
+ * K&R / GNU / BSD / suckless function header (`static void\nfoo(int x)\n{`).
+ */
+function isStandaloneCppReturnTypeLine(code: string): boolean {
+  const trimmed = code.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (/[;{}()=?]/.test(trimmed) || trimmed.endsWith(":")) return false;
+  let angleDepth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === "<") angleDepth++;
+    else if (ch === ">") {
+      if (angleDepth === 0) return false;
+      angleDepth--;
+    } else if (ch === "," && angleDepth === 0) {
+      return false;
+    }
+  }
+  if (angleDepth !== 0) return false;
+  const cleaned = trimmed.replace(/^extern\s+"C"\s*/, "").trim();
+  if (!cleaned || !/[A-Za-z_]/.test(cleaned)) return false;
+  if (!/^[A-Za-z0-9_:*&<>[\],\s]+$/.test(cleaned)) return false;
+  const leadWord = /^([A-Za-z_]\w*)/.exec(cleaned)?.[1];
+  if (leadWord && CLIKE_RETURN_LINE_EXCLUDED_LEAD.has(leadWord)) return false;
+  return true;
+}
+
 export function extractCLikeSymbols(
   lines: string[],
   dialect: CLikeDialect = "c-cpp",
@@ -902,8 +1025,8 @@ export function extractCLikeSymbols(
   const typedefBlockRe =
     /^\s*typedef\s+(struct|enum|union)(?:\s+([A-Za-z_]\w*))?\s*\{/;
   const typeRe =
-    /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|protocol)\s+([A-Za-z_]\w*))/;
-  const bareForwardDeclRe = /^\s*(?:class|struct)\s+[A-Za-z_]\w*\s*;/;
+    /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|union|protocol)\s+([A-Za-z_]\w*))/;
+  const bareForwardDeclRe = /^\s*(?:class|struct|union)\s+[A-Za-z_]\w*\s*;/;
 
   const activeContainers: Array<{
     kind: "namespace" | "type";
@@ -912,6 +1035,9 @@ export function extractCLikeSymbols(
   }> = [];
   let bodyEndLine = -1;
   let pendingTemplateStartLine: number | null = null;
+  let pendingAttrStartLine: number | null = null;
+  let pendingReturnStartLine: number | null = null;
+  let pendingReturnLastLine = -1;
   let templateAngleDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -967,6 +1093,9 @@ export function extractCLikeSymbols(
     for (let pass = 0; pass < 4; pass++) {
       const attr = stripLeadingCLikeAttributes(code);
       if (attr.offset > 0) {
+        if (dialect === "c-cpp" && pendingAttrStartLine === null) {
+          pendingAttrStartLine = pendingTemplateStartLine ?? ln;
+        }
         code = attr.rest;
         codeOffset += attr.offset;
         if (!code.trim()) {
@@ -999,7 +1128,10 @@ export function extractCLikeSymbols(
     }
     if (consumedPrefixOnly || !code.trim()) continue;
 
-    const symStartLine = pendingTemplateStartLine ?? ln;
+    if (pendingReturnStartLine !== null && ln - pendingReturnLastLine > 2) {
+      pendingReturnStartLine = null;
+    }
+    const symStartLine = pendingTemplateStartLine ?? pendingAttrStartLine ?? ln;
     const curDepth = Math.min(2, activeContainers.length);
     const inTypeScope = activeContainers.some((c) => c.kind === "type");
     const currentTypeName =
@@ -1013,6 +1145,8 @@ export function extractCLikeSymbols(
     const nm = namespaceRe.exec(code);
     if (nm && nm[1]) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const normalizedNs = nm[1];
       if (nm[2] === ";") {
         symbols.push({
@@ -1046,6 +1180,8 @@ export function extractCLikeSymbols(
     const tdm = typedefBlockRe.exec(code);
     if (tdm && tdm[1]) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeBlockEnd(lines, i);
       const aliasMatch = /\}\s*([A-Za-z_]\w*)\s*;/.exec(blk.closeLineCode);
       const tdName = aliasMatch?.[1] || tdm[2];
@@ -1064,15 +1200,23 @@ export function extractCLikeSymbols(
     // 3. Skip bare C/C++ forward declarations (`class Foo;`, `struct Bar;`)
     if (bareForwardDeclRe.test(code)) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       continue;
     }
 
-    // 4. `class` / `struct` / `enum` / `interface` / `record` / `protocol`
+    // 4. `class` / `struct` / `union` / `enum` / `interface` / `record` / `protocol`
     const tm = typeRe.exec(code);
     const typeKind = tm?.[1] || tm?.[3] || tm?.[5];
     const typeName = tm?.[2] || tm?.[4] || tm?.[6];
-    if (typeKind && typeName) {
+    if (
+      typeKind &&
+      typeName &&
+      (dialect !== "c-cpp" || isCppTypeDefinitionLine(code, tm![0].length, lines, i))
+    ) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeBlockEnd(lines, i);
       symbols.push({
         kind: typeKind,
@@ -1095,6 +1239,8 @@ export function extractCLikeSymbols(
     const kwFunc = matchCLikeKwFuncHeader(code);
     if (kwFunc) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeKwFuncEnd(
         lines,
         i,
@@ -1116,7 +1262,8 @@ export function extractCLikeSymbols(
     }
 
     // 6. C / C++ / C# / Java function, method, constructor, destructor definitions
-    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName);
+    const allowBareReturn = dialect === "c-cpp" && pendingReturnStartLine !== null;
+    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName, allowBareReturn);
     if (cm) {
       const allowCxxInitList = dialect === "c-cpp" && cm.isConstructor;
       const endLine = findCLikeCallableBodyEnd(
@@ -1127,12 +1274,15 @@ export function extractCLikeSymbols(
         allowCxxInitList,
       );
       if (endLine !== null) {
+        const fnStartLine = pendingReturnStartLine ?? symStartLine;
         pendingTemplateStartLine = null;
+        pendingAttrStartLine = null;
+        pendingReturnStartLine = null;
         const isMethod = inTypeScope || cm.name.includes("::");
         symbols.push({
           kind: isMethod ? "method" : "function",
           name: cm.name,
-          startLine: symStartLine,
+          startLine: fnStartLine,
           endLine,
           depth: curDepth,
         });
@@ -1141,7 +1291,17 @@ export function extractCLikeSymbols(
       }
     }
 
+    if (dialect === "c-cpp" && isStandaloneCppReturnTypeLine(code)) {
+      if (pendingReturnStartLine === null) {
+        pendingReturnStartLine = symStartLine;
+      }
+      pendingReturnLastLine = ln;
+      continue;
+    }
+
     pendingTemplateStartLine = null;
+    pendingAttrStartLine = null;
+    pendingReturnStartLine = null;
   }
 
   return symbols;
